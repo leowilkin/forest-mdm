@@ -33,11 +33,16 @@ func (c *channel) Guide(ctx context.Context) (*app.Guide, error) {
 		app.Text("For a new certificate or renewal, generate a certificate signing request (CSR). Forest keeps the private key encrypted. Generating again replaces the pending key and invalidates your previous request."),
 		app.FormBlock(app.Form{Operation: "apple.csr.generate", Method: "POST", Path: "/api/v1/apple/csr", Submit: "Generate a new key and request", Fields: []app.Field{}}),
 	}
-	if s.CSRReady {
+	if s.CSRReady && op.ActorFrom(ctx).Role.Allows(op.Admin) {
+		csr, err := c.download(ctx, op.Empty{})
+		if err != nil {
+			return nil, err
+		}
+		request = append(request, app.Copy("Certificate signing request (PEM)", string(csr.Data)))
 		request = append(request, app.Download("Download the CSR", "/api/v1/apple/csr", "forest.csr"))
 	}
 	request = append(request,
-		app.Text("Ask your MDM vendor to sign forest.csr for Apple. Legally recognized organizations using open source MDM can also use the independent mdmcert.download service. Review its terms, sign in with GitHub or GitLab, open Sign, upload the CSR and download the signed request bundle. Forest sends nothing to this site. Share only the CSR, never your private key."),
+		app.Text("Ask your MDM vendor to sign forest.csr for Apple. Legally recognized organizations using open source MDM can also use the independent mdmcert.download service. Review its terms, sign in with GitHub or GitLab, open Sign, choose “Or paste PEM text” and paste the copied request, or upload forest.csr. Download the signed request bundle. Forest sends nothing to this site. Share only the CSR, never your private key."),
 		app.Link("Open the community signing service", "https://mdmcert.download/"),
 		app.Text("Sign in to Apple with an Apple Account your organization can keep. Record which account you use. For the first certificate choose Create a Certificate and accept the terms. Upload the vendor-signed bundle and download the resulting PEM certificate."),
 		app.Note("warning", "Renew every year before expiry. Use the same Apple Account and choose Renew next to the original certificate. Upload a fresh vendor-signed request there. Creating another certificate changes the topic and would require devices to enroll again."),

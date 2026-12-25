@@ -10,3 +10,6 @@ node_modules/
 *.db-wal
 .DS_Store
 .env
+
+# Added by ggshield
+.cache_ggshield

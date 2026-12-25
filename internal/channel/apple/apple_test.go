@@ -29,6 +29,7 @@ import (
 	"forestmdm/internal/api"
 	"forestmdm/internal/app"
 	"forestmdm/internal/core"
+	"forestmdm/internal/op"
 	"forestmdm/internal/testdb"
 )
 
@@ -504,6 +505,34 @@ func TestMacAndReplica(t *testing.T) {
 	h.api("GET", "/commands/"+leave.ID, nil, &leave)
 	if leave.Status != core.CmdSucceeded {
 		t.Fatal(leave.Status)
+	}
+}
+
+func TestGuideCSR(t *testing.T) {
+	h := boot(t)
+	h.api("POST", "/apple/csr", dict{}, nil)
+	want := h.request("GET", "/api/v1/apple/csr", nil, "", 200)
+	var guide app.Guide
+	h.api("GET", "/setup/guides/apple", nil, &guide)
+	copied := func(g *app.Guide) string {
+		for _, step := range g.Steps {
+			if step.ID == "certificate" {
+				for _, b := range step.Blocks {
+					if b.Kind == app.BlockCopy {
+						return b.Value
+					}
+				}
+			}
+		}
+		return ""
+	}
+	if len(want) == 0 || copied(&guide) != string(want) {
+		t.Fatal("copy field must match the downloaded CSR")
+	}
+	viewer, err := h.c.Guide(op.WithActor(t.Context(), &op.Actor{Role: op.Viewer}))
+	check(t, err)
+	if copied(viewer) != "" {
+		t.Fatal("viewer received the admin-only CSR")
 	}
 }
 
