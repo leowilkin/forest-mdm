@@ -20,7 +20,7 @@ import type { MenuItem } from "../ui/Menu";
 import { TabPanel, Tabs } from "../ui/Tabs";
 import { useToast } from "../ui/Toast";
 import { Badge, Button, Card, CopyField, EmptyState, ErrorNote, Facts, Loading, Note, PageHeader, RawDisclosure } from "../ui/core";
-import { TextArea, TextField } from "../ui/form";
+import { SelectField, TextArea, TextField } from "../ui/form";
 import { MethodList } from "./EnrollPage";
 import { NotFound } from "./NotFound";
 import { ADMIN_COMMANDS, CommandDialog, CommandList, anyActive } from "./commands";
@@ -37,14 +37,18 @@ function EditDialog({ device, open, onClose }: { device: Device; open: boolean; 
   const qc = useQueryClient();
   const toast = useToast();
   const [name, setName] = useState(device.name);
+  const [personId, setPersonId] = useState(device.person_id ?? "");
   const [owner, setOwner] = useState(device.assigned_user ?? "");
   const [notes, setNotes] = useState(device.notes ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  const people = useQuery({ queryKey: ["people", "all"], queryFn: () => api.people({ limit: 1000 }), enabled: open, staleTime: 15_000 });
+  const peopleList = people.data?.items ?? [];
 
   useEffect(() => {
     if (open) {
       setName(device.name);
+      setPersonId(device.person_id ?? "");
       setOwner(device.assigned_user ?? "");
       setNotes(device.notes ?? "");
       setError(null);
@@ -56,7 +60,8 @@ function EditDialog({ device, open, onClose }: { device: Device; open: boolean; 
     setBusy(true);
     setError(null);
     try {
-      await api.updateDevice(device.id, { name: name.trim(), assigned_user: owner.trim(), notes });
+      // Choosing a person replaces the older label; the server clears it.
+      await api.updateDevice(device.id, { name: name.trim(), person_id: personId, ...(personId ? {} : { assigned_user: owner.trim() }), notes });
       await qc.invalidateQueries({ queryKey: ["devices"] });
       toast.ok("Saved");
       onClose();
@@ -84,7 +89,18 @@ function EditDialog({ device, open, onClose }: { device: Device; open: boolean; 
       }
     >
       <TextField label="Name" value={name} onChange={(e) => setName(e.target.value)} error={fe.name} required help="The name shown in Forest. It does not rename the device itself." />
-      <TextField label="Owner" optional value={owner} onChange={(e) => setOwner(e.target.value)} error={fe.assigned_user} help="Who uses this device: a name, an email or a room." />
+      <SelectField
+        label="Assigned to"
+        value={personId}
+        onChange={(e) => setPersonId(e.target.value)}
+        error={fe.person_id}
+        disabled={people.isLoading}
+        help={peopleList.length ? "The device follows this person's teams into groups and policies." : "Nobody to choose yet. Add people with people_create in the API or MCP."}
+        options={[{ value: "", label: "Nobody" }, ...peopleList.map((p) => ({ value: p.id, label: p.email ? `${p.name} (${p.email})` : p.name }))]}
+      />
+      {!personId && device.assigned_user ? (
+        <TextField label="Older owner label" optional value={owner} onChange={(e) => setOwner(e.target.value)} error={fe.assigned_user} help="Free text from before people existed. Choose a person above to replace it." />
+      ) : null}
       <TextArea label="Notes" optional value={notes} onChange={(e) => setNotes(e.target.value)} error={fe.notes} rows={4} />
       {error && Object.keys(fe).length === 0 ? <ErrorNote error={error} /> : null}
     </Dialog>
@@ -291,7 +307,7 @@ function Overview({ device }: { device: Device }) {
       <Card title="Management">
         <Facts
           rows={[
-            ["Owner", device.assigned_user],
+            ["Assigned to", device.person ? (device.person.email ? `${device.person.name} (${device.person.email})` : device.person.name) : device.assigned_user],
             ["Enrolled", device.enrolled_at ? formatDateTime(device.enrolled_at) : null],
             ["Last seen", device.last_seen_at ? formatDateTime(device.last_seen_at) : "Never"],
             ["First recorded", formatDateTime(device.created_at)],

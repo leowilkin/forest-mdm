@@ -15,7 +15,7 @@ import { useToast } from "../ui/Toast";
 import { Badge, Button, Card, EmptyState, ErrorNote, Loading, PageHeader, Pagination } from "../ui/core";
 import { CheckGroup, Segmented, TextField } from "../ui/form";
 import { NotFound } from "./NotFound";
-import { ComplianceBadge, DeviceName, DevicePicker, Presence, useGroups } from "./shared";
+import { ComplianceBadge, DeviceName, DevicePicker, Presence, ownerOf, useGroups, useTeams } from "./shared";
 
 interface RuleForm {
   platforms: Platform[];
@@ -25,6 +25,9 @@ interface RuleForm {
   os_version_max: string;
   supervised: "any" | "yes" | "no";
   assigned_user_contains: string;
+  team_ids: string[];
+  /** Kept as is: the console has no person picker yet, and dropping them would change the group. */
+  person_ids: string[];
 }
 
 export function ruleToForm(rule: GroupRule | null | undefined): RuleForm {
@@ -36,6 +39,8 @@ export function ruleToForm(rule: GroupRule | null | undefined): RuleForm {
     os_version_max: rule?.os_version_max ?? "",
     supervised: rule?.supervised === true ? "yes" : rule?.supervised === false ? "no" : "any",
     assigned_user_contains: rule?.assigned_user_contains ?? "",
+    team_ids: arr(rule?.team_ids),
+    person_ids: arr(rule?.person_ids),
   };
 }
 
@@ -46,11 +51,13 @@ export function formToRule(f: RuleForm): GroupRule {
     if (f[k].trim()) rule[k] = f[k].trim();
   }
   if (f.supervised !== "any") rule.supervised = f.supervised === "yes";
+  if (f.team_ids.length) rule.team_ids = f.team_ids;
+  if (f.person_ids.length) rule.person_ids = f.person_ids;
   return rule as GroupRule;
 }
 
 /** A rule in a sentence, for lists and headers. */
-export function describeRule(rule: GroupRule | null | undefined): string {
+export function describeRule(rule: GroupRule | null | undefined, teamNames: Map<string, string> = new Map()): string {
   if (!rule) return "";
   const parts: string[] = [];
   if (arr(rule.platforms).length) parts.push(`runs ${platformList(arr(rule.platforms)).replace(/ and /, " or ")}`);
@@ -62,12 +69,24 @@ export function describeRule(rule: GroupRule | null | undefined): string {
   if (rule.supervised === true) parts.push("is supervised");
   if (rule.supervised === false) parts.push("is not supervised");
   if (rule.assigned_user_contains) parts.push(`owner contains “${rule.assigned_user_contains}”`);
+  const teams = arr(rule.team_ids).map((t) => teamNames.get(t) ?? "a deleted team");
+  if (teams.length) parts.push(`belongs to someone on ${teams.length === 1 ? "the team" : "any of the teams"} ${teams.join(", ")}`);
+  const people = arr(rule.person_ids).length;
+  if (people) parts.push(`is assigned to ${people === 1 ? "a chosen person" : `one of ${people} chosen people`}`);
   if (parts.length === 0) return "Every device";
   return "Every device that " + parts.join(", and ");
 }
 
+export function useTeamNames(): Map<string, string> {
+  const teams = useTeams();
+  return new Map((teams.data?.items ?? []).map((t) => [t.id, t.name]));
+}
+
 function RuleBuilder({ value, onChange }: { value: RuleForm; onChange: (f: RuleForm) => void }) {
   const set = <K extends keyof RuleForm>(k: K, v: RuleForm[K]) => onChange({ ...value, [k]: v });
+  const teams = useTeams();
+  const teamNames = useTeamNames();
+  const teamOptions = (teams.data?.items ?? []).map((t) => ({ value: t.id, label: t.name }));
   return (
     <fieldset className="rulebox">
       <legend>A device joins when all of these are true</legend>
@@ -77,8 +96,13 @@ function RuleBuilder({ value, onChange }: { value: RuleForm; onChange: (f: RuleF
         <TextField label="Model contains" optional value={value.model_contains} onChange={(e) => set("model_contains", e.target.value)} />
         <TextField label="OS version at least" optional value={value.os_version_min} onChange={(e) => set("os_version_min", e.target.value)} placeholder="14.0" />
         <TextField label="OS version at most" optional value={value.os_version_max} onChange={(e) => set("os_version_max", e.target.value)} placeholder="15.9" />
-        <TextField label="Owner contains" optional value={value.assigned_user_contains} onChange={(e) => set("assigned_user_contains", e.target.value)} placeholder="@example.test" />
+        <TextField label="Owner contains" optional help="Matches the assigned person's name or email, or an older owner label." value={value.assigned_user_contains} onChange={(e) => set("assigned_user_contains", e.target.value)} placeholder="@example.test" />
       </div>
+      {teamOptions.length ? (
+        <CheckGroup legend="Owner is on any of these teams" help="Leave all unticked to ignore teams. A device follows its person: when they join or leave a team, the device joins or leaves this group." values={value.team_ids} onChange={(v) => set("team_ids", v)} options={teamOptions} />
+      ) : (
+        <p className="field__help">To match devices by team, first create teams and put people on them (teams_create and teams_add_people in the API or MCP).</p>
+      )}
       <Segmented
         legend="Supervised"
         value={value.supervised}
@@ -90,7 +114,7 @@ function RuleBuilder({ value, onChange }: { value: RuleForm; onChange: (f: RuleF
         ]}
       />
       <p className="rulebox__summary" aria-live="polite">
-        {describeRule(formToRule(value))}
+        {describeRule(formToRule(value), teamNames)}
       </p>
     </fieldset>
   );
@@ -174,6 +198,7 @@ export function GroupsPage() {
   useTitle("Groups");
   const can = useCan();
   const groups = useGroups();
+  const teamNames = useTeamNames();
   const navigate = useNavigate();
   const [creating, setCreating] = useState(false);
   const items = groups.data?.items ?? [];
@@ -214,7 +239,7 @@ export function GroupsPage() {
                         <Link className="table__main" to={`/groups/${g.id}`}>
                           {g.name}
                         </Link>
-                        <div className="table__sub">{g.description || (g.builtin ? "Every device in Forest, always." : g.dynamic ? describeRule(g.rule) : "")}</div>
+                        <div className="table__sub">{g.description || (g.builtin ? "Every device in Forest, always." : g.dynamic ? describeRule(g.rule, teamNames) : "")}</div>
                       </td>
                       <td>{plural(g.device_count, "device")}</td>
                       <td className="col-md">{g.builtin ? <Badge tone="muted">Built in</Badge> : g.dynamic ? <Badge tone="info">A rule</Badge> : <Badge tone="muted">By hand</Badge>}</td>
@@ -247,6 +272,7 @@ const LIMIT = 25;
 export function GroupPage() {
   const { id = "" } = useParams();
   const can = useCan();
+  const teamNames = useTeamNames();
   const qc = useQueryClient();
   const toast = useToast();
   const navigate = useNavigate();
@@ -316,7 +342,7 @@ export function GroupPage() {
       <div className="stack stack--lg">
         {group.dynamic ? (
           <Card title="Rule">
-            <p>{describeRule(group.rule)}.</p>
+            <p>{describeRule(group.rule, teamNames)}.</p>
             <p className="muted">Devices join and leave on their own as their details change.</p>
           </Card>
         ) : null}
@@ -390,7 +416,7 @@ export function GroupPage() {
                         <DeviceName device={d} />
                         <div className="table__sub">{[platformLabel(d.platform), d.os_version].filter(Boolean).join(" ")}</div>
                       </td>
-                      <td className="col-md">{d.assigned_user}</td>
+                      <td className="col-md">{ownerOf(d)}</td>
                       <td className="col-md">{d.status === "enrolled" ? <ComplianceBadge compliant={d.compliant} /> : null}</td>
                       <td>
                         <Presence device={d} />

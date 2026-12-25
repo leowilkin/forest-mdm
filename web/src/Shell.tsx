@@ -10,6 +10,7 @@ import { Icon, Logo, Rings } from "./ui/Icon";
 import type { IconName } from "./ui/Icon";
 import { IconButton, cx } from "./ui/core";
 import { guideProgress } from "./guide/GuideView";
+import { ownerOf } from "./screens/shared";
 
 interface NavItem {
   to: string;
@@ -131,7 +132,7 @@ function Palette({ onClose }: { onClose: () => void }) {
     .filter((it) => !needle || it.label.toLowerCase().includes(needle) || (it.keywords ?? "").includes(needle));
   const devs = needle ? (devices.data?.items ?? []) : [];
   const results = [
-    ...devs.map((d) => ({ key: "d" + d.id, to: `/devices/${d.id}`, label: d.name, hint: [platformLabel(d.platform), d.model, d.assigned_user].filter(Boolean).join(", "), icon: platformIcon(d.platform) })),
+    ...devs.map((d) => ({ key: "d" + d.id, to: `/devices/${d.id}`, label: d.name, hint: [platformLabel(d.platform), d.model, ownerOf(d)].filter(Boolean).join(", "), icon: platformIcon(d.platform) })),
     ...screens.map((s) => ({ key: "s" + s.to, to: s.to, label: s.label, hint: "Screen", icon: s.icon })),
   ];
   const idx = Math.min(active, Math.max(results.length - 1, 0));

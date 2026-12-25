@@ -47,6 +47,9 @@ export const api = {
 
   software: (q: Query<"software.list"> = {}) => page<T.SoftwareTitle>("/software", q),
 
+  people: (q: Query<"people.list"> = {}) => page<T.Person>("/people", q),
+  teams: () => page<T.Team>("/teams"),
+
   groups: () => page<T.Group>("/groups"),
   group: (groupId: string) => get<T.Group>(`/groups/${id(groupId)}`),
   createGroup: (b: Body<"groups.create">) => send<T.Group>("POST", "/groups", b),

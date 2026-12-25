@@ -25,6 +25,7 @@ func registerCore(s *Server) {
 	registerPassword(s)
 	registerDevices(a, r)
 	registerGroups(a, r)
+	registerPeople(a, r)
 	registerPolicies(a, r)
 	registerEnrollment(a, r)
 	registerScripts(a, r)
@@ -323,7 +324,9 @@ func registerDevices(a *app.App, r *op.Registry) {
 
 	type listIn struct {
 		op.Paging
-		Search    string `json:"search,omitempty" query:"search" jsonschema:"matches name, serial, model and assigned user"`
+		Search    string `json:"search,omitempty" query:"search" jsonschema:"matches name, serial, model, the assigned person's name and email, and the older owner label"`
+		PersonID  string `json:"person_id,omitempty" query:"person_id" jsonschema:"devices assigned to this person; none for devices assigned to nobody"`
+		TeamID    string `json:"team_id,omitempty" query:"team_id" jsonschema:"devices whose person is on this team"`
 		Platform  string `json:"platform,omitempty" query:"platform" jsonschema:"macos, ios, ipados, tvos, android, windows or linux"`
 		Status    string `json:"status,omitempty" query:"status" jsonschema:"pending, enrolled or unenrolled"`
 		GroupID   string `json:"group_id,omitempty" query:"group_id"`
@@ -339,7 +342,7 @@ func registerDevices(a *app.App, r *op.Registry) {
 				return op.Page[deviceOut]{}, op.Invalid("sort", "must be one of %s, optionally prefixed with -", strings.Join(store.DeviceSortKeys, ", "))
 			}
 			devs, total, err := a.Store.Devices(ctx, store.DeviceFilter{Search: in.Search, Platform: core.Platform(in.Platform),
-				Status: in.Status, GroupID: in.GroupID, Channel: in.Channel, Compliant: in.Compliant, Sort: in.Sort, Limit: limit, Offset: offset})
+				Status: in.Status, GroupID: in.GroupID, PersonID: in.PersonID, TeamID: in.TeamID, Channel: in.Channel, Compliant: in.Compliant, Sort: in.Sort, Limit: limit, Offset: offset})
 			if err != nil {
 				return op.Page[deviceOut]{}, err
 			}
@@ -384,11 +387,13 @@ func registerDevices(a *app.App, r *op.Registry) {
 	type updateIn struct {
 		ID           string  `json:"id" path:"id"`
 		Name         *string `json:"name,omitempty"`
-		AssignedUser *string `json:"assigned_user,omitempty"`
+		PersonID     *string `json:"person_id,omitempty" jsonschema:"assign the device to this person; an empty string assigns it to nobody"`
+		AssignedUser *string `json:"assigned_user,omitempty" jsonschema:"older free-text owner label; prefer person_id"`
 		Notes        *string `json:"notes,omitempty"`
 	}
 	op.Register(r, op.Meta{ID: "devices.update", Method: "PATCH", Path: "/devices/{id}", Tag: "devices", Role: op.Operator,
-		Summary: "Rename a device or change its owner label and notes"},
+		Summary:     "Rename a device, assign it to a person, or change its notes",
+		Description: "Assigning a person (person_id) clears the older free-text owner label. The device then belongs to that person's teams, which dynamic groups can match on."},
 		func(ctx context.Context, in updateIn) (deviceOut, error) {
 			d, err := a.Store.Device(ctx, in.ID)
 			if err != nil {
@@ -403,6 +408,11 @@ func registerDevices(a *app.App, r *op.Registry) {
 			if in.AssignedUser != nil {
 				d.AssignedUser = strings.TrimSpace(*in.AssignedUser)
 			}
+			if in.PersonID != nil {
+				if err := a.AssignDevice(ctx, d, strings.TrimSpace(*in.PersonID)); err != nil {
+					return deviceOut{}, err
+				}
+			}
 			if in.Notes != nil {
 				d.Notes = *in.Notes
 			}
@@ -410,6 +420,9 @@ func registerDevices(a *app.App, r *op.Registry) {
 				return deviceOut{}, err
 			}
 			if err := a.DeviceChanged(ctx, d.ID); err != nil {
+				return deviceOut{}, err
+			}
+			if d, err = a.Store.Device(ctx, d.ID); err != nil { // with the person and teams attached
 				return deviceOut{}, err
 			}
 			return wrap(d), nil
@@ -596,6 +609,9 @@ func registerGroups(a *app.App, r *op.Registry) {
 			if err := check(ctx, in.Name, ""); err != nil {
 				return nil, err
 			}
+			if err := a.CheckRule(ctx, in.Rule); err != nil {
+				return nil, err
+			}
 			g := &core.Group{ID: app.NewID(), Name: strings.TrimSpace(in.Name), Description: in.Description, Dynamic: in.Rule != nil, Rule: in.Rule, CreatedAt: core.Now()}
 			if err := a.Store.InsertGroup(ctx, g); err != nil {
 				return nil, err
@@ -634,6 +650,9 @@ func registerGroups(a *app.App, r *op.Registry) {
 			if in.Rule != nil {
 				if !g.Dynamic {
 					return nil, op.Conflict("a static group cannot be turned into a dynamic one; create a new group")
+				}
+				if err := a.CheckRule(ctx, in.Rule); err != nil {
+					return nil, err
 				}
 				g.Rule = in.Rule
 			}

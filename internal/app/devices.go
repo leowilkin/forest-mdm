@@ -245,7 +245,11 @@ func (a *App) MergeDevices(ctx context.Context, sourceID, targetID string) (*cor
 	fill(&dst.HardwareUUID, src.HardwareUUID)
 	fill(&dst.Model, src.Model)
 	fill(&dst.Manufacturer, src.Manufacturer)
+	fill(&dst.PersonID, src.PersonID)
 	fill(&dst.AssignedUser, src.AssignedUser)
+	if dst.PersonID != "" {
+		dst.AssignedUser = "" // the person replaces the older label
+	}
 	if src.Notes != "" && src.Notes != dst.Notes {
 		dst.Notes = strings.TrimSpace(dst.Notes + "\n" + src.Notes)
 	}
@@ -383,7 +387,22 @@ func MatchRule(r *core.GroupRule, d *core.Device) bool {
 	if len(r.Platforms) > 0 && !contains(r.Platforms, d.Platform) {
 		return false
 	}
-	if !has(d.Name, r.NameContains) || !has(d.Model, r.ModelContains) || !has(d.AssignedUser, r.AssignedUserContains) {
+	if !has(d.Name, r.NameContains) || !has(d.Model, r.ModelContains) {
+		return false
+	}
+	if r.AssignedUserContains != "" {
+		owner := has(d.AssignedUser, r.AssignedUserContains)
+		if d.Person != nil {
+			owner = owner || has(d.Person.Name, r.AssignedUserContains) || has(d.Person.Email, r.AssignedUserContains)
+		}
+		if !owner {
+			return false
+		}
+	}
+	if len(r.PersonIDs) > 0 && (d.PersonID == "" || !contains(r.PersonIDs, d.PersonID)) {
+		return false
+	}
+	if len(r.TeamIDs) > 0 && len(intersect(r.TeamIDs, d.TeamIDs)) == 0 {
 		return false
 	}
 	if r.OSVersionMin != "" && (d.OSVersion == "" || CompareVersions(d.OSVersion, r.OSVersionMin) < 0) {
