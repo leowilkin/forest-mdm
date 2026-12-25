@@ -40,7 +40,13 @@ Dependencies point one way: `core` ← `store` ← `app` ← `channel/*`, `api`.
 
 A **device** is one machine. It is connected through one or more **channels**
 (`agent`, `apple`, `windows`, `android`); a Mac with Apple MDM and the agent is
-still one device, merged by serial number or hardware UUID.
+still one device.
+
+Forest never merges two records on its own. A serial number or hardware UUID
+is something the device says about itself, so a new enrollment always gets its
+own record. `devices.get` lists other records that report the same hardware
+(`same_hardware`) and an administrator joins them with `devices.merge`, which
+only accepts two records of the same platform that do not share a channel.
 
 Everything an admin does is expressed once, platform-neutrally, and each
 channel translates:
@@ -103,7 +109,7 @@ the core only through `*app.App`:
 
 | Call | When |
 |---|---|
-| `a.Enroll(ctx, app.EnrollRequest{...})` | a device joins; returns the device |
+| `a.Enroll(ctx, app.EnrollRequest{...})` | a device joins; returns the device. A channel + external id that is already linked is refused with 409 unless `Reenroll` is set |
 | `a.UpdateFacts(ctx, deviceID, channel, facts)` | fresh inventory; merges non-empty fields |
 | `a.Store.ReplaceSoftware(ctx, deviceID, list)` | fresh software inventory |
 | `a.Seen(ctx, deviceID, channel)` | the device checked in |
@@ -115,6 +121,12 @@ the core only through `*app.App`:
 | `a.Setting / a.SetSetting(ctx, key, value, secret)` | channel configuration; `secret` encrypts at rest |
 | `a.Store.KVGet/KVSet/KVDelete/KVKeys(ctx, bucket, key)` | channel-private state (protocol state, certificates) |
 | `a.PublicURL(ctx)`, `a.OrgName(ctx)` | instance facts |
+
+Set `EnrollRequest.Reenroll` only after the channel has proved the caller is
+the device that holds the existing link: the agent's previous secret, the
+client certificate issued at the first enrollment, a signed check-in. An
+enrollment token alone proves nothing about which device is asking; it is
+shared by everyone who was given the link.
 
 The core calls the channel's `Notify(ctx, device, link)` whenever the device has
 queued commands or its desired policies changed. Push-capable channels send a
@@ -169,3 +181,15 @@ Run the suite on PostgreSQL with `FOREST_TEST_DATABASE_URL=postgres://...`.
 - Devices authenticate per channel (agent secret, MDM client certificate ...).
   Device-facing endpoints never accept console credentials and vice versa.
 - Secrets at rest are sealed with the instance key (`FOREST_SECRET_KEY`).
+  Policy specs are sealed whole, because they carry Wi-Fi passwords and custom
+  payloads.
+- Reading a policy never returns a Wi-Fi password: the network comes back with
+  `password_set: true`, and saving it with an empty password keeps the stored
+  one. Custom payloads are returned to administrators only; everyone else gets
+  `custom: {"redacted": true}`.
+- Commands that run code or cannot be undone (`run_script`, `raw`,
+  `install_app`, `wipe`, `unenroll`) need the administrator role. Operators
+  can run scripts an administrator saved, not ones they type.
+- Changing a password ends every other session of that user.
+- Failed sign-ins are limited per address and per email (10 in 15 minutes),
+  counted in memory on each replica.
