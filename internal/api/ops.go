@@ -236,6 +236,8 @@ func checkCommandRole(ctx context.Context, cmdType string) error {
 //     type: scripts and native payloads often embed credentials.
 //   - Output of scripts and native commands, including the error text of a
 //     failed one, is shown to operators and up.
+//   - Secret-looking fields in a result (the PIN a locked Mac asks for) are
+//     shown only to people who could have sent that command type.
 func readCommand(ctx context.Context, c *core.Command) *core.Command {
 	if c == nil {
 		return nil
@@ -246,19 +248,14 @@ func readCommand(ctx context.Context, c *core.Command) *core.Command {
 		if !role.Allows(commandRole(out.Type)) {
 			out.Payload, out.PayloadHidden = nil, true
 		} else {
-			var m map[string]any
-			if json.Unmarshal(out.Payload, &m) == nil {
-				changed := false
-				for k, v := range m {
-					if s, ok := v.(string); ok && s != "" && secretField(k) {
-						m[k], changed = "(hidden)", true
-					}
-				}
-				if changed {
-					out.Payload, _ = json.Marshal(m)
-				}
-			}
+			out.Payload = hideSecretFields(out.Payload)
 		}
+	}
+	// A result can carry a secret the device needs later, such as the PIN
+	// that unlocks a Mac after a lock or erase. It is for the people who
+	// could have sent the command, not for everyone who can read history.
+	if len(out.Result) > 0 && !role.Allows(commandRole(out.Type)) {
+		out.Result = hideSecretFields(out.Result)
 	}
 	// What a script or native command printed, on success or failure, can hold
 	// anything; the error text is part of that output.
@@ -276,7 +273,26 @@ func readCommands(ctx context.Context, list []*core.Command) []*core.Command {
 	return out
 }
 
-// secretField reports whether a payload field name holds a secret.
+// hideSecretFields replaces the values of secret-looking top-level fields.
+func hideSecretFields(raw json.RawMessage) json.RawMessage {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return raw
+	}
+	changed := false
+	for k, v := range m {
+		if s, ok := v.(string); ok && s != "" && secretField(k) {
+			m[k], changed = "(hidden)", true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	out, _ := json.Marshal(m)
+	return out
+}
+
+// secretField reports whether a payload or result field name holds a secret.
 func secretField(name string) bool {
 	n := strings.ToLower(name)
 	for _, part := range []string{"passcode", "password", "secret"} {

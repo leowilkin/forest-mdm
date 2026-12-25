@@ -950,6 +950,33 @@ func TestCommandSecrets(t *testing.T) {
 		t.Fatal("the channel must still be able to read the passcode")
 	}
 
+	// A PIN in a result is for the people who could have sent the command.
+	lock, wipe := *c, *c
+	lock.ID, lock.Type, lock.Payload = app.NewID(), core.CmdLock, nil
+	wipe.ID, wipe.Type, wipe.Payload = app.NewID(), core.CmdWipe, nil
+	for _, x := range []*core.Command{&lock, &wipe} {
+		if err := h.app.Store.InsertCommand(ctx, x); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.app.Store.FinishCommand(ctx, x.ID, core.CmdSucceeded, json.RawMessage(`{"pin":"246802","note":"locked"}`), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sees := func(token, id string) bool {
+		var one json.RawMessage
+		h.do("GET", "/api/v1/commands/"+id, nil, token, &one)
+		if !strings.Contains(string(one), "locked") {
+			t.Fatalf("the rest of the result should stay readable: %s", one)
+		}
+		return strings.Contains(string(one), "246802")
+	}
+	if sees(viewer.Token, lock.ID) || !sees(operator.Token, lock.ID) || !sees(h.token, lock.ID) {
+		t.Fatal("a lock PIN is for operators and administrators")
+	}
+	if sees(viewer.Token, wipe.ID) || sees(operator.Token, wipe.ID) || !sees(h.token, wipe.ID) {
+		t.Fatal("an erase PIN is for administrators")
+	}
+
 	// Policy scripts are for administrators to read.
 	var pol core.Policy
 	h.must("POST", "/api/v1/policies", map[string]any{"name": "S", "group_ids": []string{"all"},
