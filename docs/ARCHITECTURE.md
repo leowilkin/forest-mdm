@@ -28,6 +28,10 @@ internal/api/          HTTP server: REST binding, OpenAPI, MCP, core operations,
 internal/channel/      one package per channel: agent, apple, windows, android
 internal/agentd/       the agent program itself (collectors, executor, service install);
                        docs/agent.md describes what it does and its protocol
+android/               app/: the Forest agent for Android, a device-owner app speaking
+                       the agent protocol (docs/android.md); Kotlin, no dependencies.
+                       companion/: the companion app that installs library APKs on
+                       Android Enterprise devices through Google's AMAPI SDK
 internal/webui/        embeds the built console (web/ -> internal/webui/dist)
 web/                   the console (React + TypeScript + Vite)
 deploy/                compose files, Helm chart, plain Kubernetes manifest
@@ -77,6 +81,7 @@ channel translates:
 | Inventory | `core.Facts` | each channel fills the fields it can see |
 | Policy | `core.PolicySpec` | configuration profiles / DDM, CSP SyncML, Android policy JSON, agent checks |
 | Command | `core.Command` (`lock`, `wipe`, `run_script` ...) | MDM commands, SyncML Exec, AMAPI commands, agent actions |
+| Library app | `core.App` / `core.AppVersion` | `InstallApplication` with a manifest (iOS), `InstallEnterpriseApplication` (signed Mac packages), the agents' own installers (Android, macOS), AMAPI custom apps; see docs/apps.md |
 | Setup | `app.Guide` | steps and blocks rendered as a wizard |
 | Enrollment | `app.EnrollmentMethod` | profile download, QR code, install command |
 
@@ -111,6 +116,10 @@ Rules:
   the URL over REST; the rest is the JSON body. Over MCP all fields are tool
   arguments. Every field needs a `json` tag; use `jsonschema:"..."` for the
   description people and models will read.
+- A file upload is one input field of type `*op.Upload` tagged `json:"-"`.
+  Over REST the raw request body is streamed into it and the other fields
+  come from the path and query string. Over MCP it is nil, so the operation
+  must also take another way in (`apps.upload` takes a `source_url`).
 - Outputs are structs (use `op.Page[T]` for lists, `op.Empty` for nothing,
   `*op.File` for downloads). Never return a nil slice: use `[]T{}`.
 - Return `*op.Error` for anything the caller can fix (`op.NotFound`,
@@ -141,6 +150,9 @@ the core only through `*app.App`:
 | `a.Unenrolled(ctx, channel, externalID)` | the device left this channel |
 | `a.Setting / a.SetSetting(ctx, key, value, secret)` | channel configuration; `secret` encrypts at rest |
 | `a.Store.KVGet/KVSet/KVDelete/KVKeys(ctx, bucket, key)` | channel-private state (protocol state, certificates) |
+| `a.DesiredApps(ctx, deviceID, channel)` | the library apps (and versions) the device's policies give it |
+| `a.ReportAppInstall(ctx, deviceID, appID, versionID, status, detail)` | installing, installed or failed |
+| `a.AppDownloadURL(ctx, version)` | where a device downloads a library file |
 | `a.PublicURL(ctx)`, `a.OrgName(ctx)` | instance facts |
 
 Set `EnrollRequest.Reenroll` only after the channel has proved the caller is
@@ -195,6 +207,8 @@ SQL must run unchanged on SQLite and PostgreSQL:
 - No dialect functions, no `RETURNING *` tricks, no implicit type coercion.
 - Finish reading a result set before issuing another query (use `collect`).
 - Schema changes are new files in `internal/store/migrations/`, never edits.
+- Large files (app uploads) go in `blobs` / `blob_chunks`, 4 MB a row, written
+  one statement per chunk (`Store.WriteBlob`) and read through `Store.OpenBlob`.
 
 Run the suite on PostgreSQL with `FOREST_TEST_DATABASE_URL=postgres://...`.
 In each test harness, use `testdb.URL(t)` from `forestmdm/internal/testdb`.
@@ -244,6 +258,12 @@ connections close before the schema is dropped.
 - Commands that run code or cannot be undone (`run_script`, `raw`,
   `install_app`, `wipe`, `unenroll`) need the administrator role. Operators
   can run scripts an administrator saved, not ones they type.
+- Library app files are downloaded at `/dl/apps/{version}/{token}/...`
+  (and the Apple manifest at `/mdm/apple/apps/...`). The token is an HMAC of
+  the version id with the instance key, because the iOS installer presents
+  no device identity. Agents check every download against the size and
+  SHA-256 they received over their authenticated check-in. Uploading and deleting apps needs the administrator
+  role; `apps.upload` with a `source_url` only reaches public HTTPS addresses.
 - Changing a password ends every other session of that user.
 - Failed sign-ins are limited per address and per email (10 in 15 minutes),
   counted in memory on each replica.

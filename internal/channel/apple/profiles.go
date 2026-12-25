@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"forestmdm/internal/safeplist"
 	"github.com/google/uuid"
 	"github.com/micromdm/plist"
 
@@ -24,6 +25,8 @@ func (*channel) Info() app.ChannelInfo {
 			"Minimum OS versions are checked in inventory. Classic update deferrals and Mac automatic updates work through OS 26. Deadlines and mobile automatic installation require declarative management.",
 			"Use a custom profile for enterprise Wi-Fi. Forest keeps custom payloads inside one system profile per policy. Acknowledgement means the device accepted a profile, not that every OS version honors each setting.",
 			"For install_app supply id (bundle identifier), itunes_store_id (number) or url (HTTPS manifest). Installation may need a license or consent. For raw supply plist (XML command dictionary).",
+			"On iPhone and iPad, apps.required installs apps from the Forest app library (uploaded .ipa files signed for Enterprise or Ad Hoc distribution) and moves devices to each new version. Supervised devices install silently; on others the person must agree. App Store apps by identifier are not installed by policy yet. Taking an app out of a policy leaves it on the device; it is removed with its data when the device leaves management. Forest needs a public URL with a certificate devices trust, because iOS downloads apps only over trusted HTTPS.",
+			"On a Mac, apps.required installs Mac packages (.pkg) from the library that are signed with a Developer ID Installer certificate and put an app in /Applications, and checks the app's version afterwards; macOS does not report install errors to MDM. Disk images, unsigned packages and packages without an app need the Forest agent, which installs them on Macs it runs on; on a Mac that has the agent, the agent installs every Mac app instead of MDM.",
 		}}
 	for _, p := range info.Platforms {
 		commands := []string{core.CmdRestart, core.CmdWipe, core.CmdRefresh, core.CmdUnenroll, core.CmdInstallApp, core.CmdRaw}
@@ -34,11 +37,11 @@ func (*channel) Info() app.ChannelInfo {
 		}
 		switch p {
 		case core.MacOS:
-			settings = append(settings, "firewall", "disk_encryption")
+			settings = append(settings, "firewall", "disk_encryption", "apps")
 		case core.TVOS:
 			settings = append(settings, "kiosk")
 		default:
-			settings = append(settings, "restrictions.usb_storage", "restrictions.cloud_backup", "kiosk")
+			settings = append(settings, "restrictions.usb_storage", "restrictions.cloud_backup", "kiosk", "apps")
 			commands = append(commands, core.CmdClearPasscode, core.CmdLostModeOn, core.CmdLostModeOff, core.CmdLocate)
 		}
 		info.Commands[p], info.Settings[p] = commands, settings
@@ -190,7 +193,7 @@ func compile(p *core.Policy, d *core.Device) ([]byte, error) {
 				PayloadType    string
 				PayloadContent []dict
 			}
-			if plist.Unmarshal([]byte(xml), &doc) != nil || doc.PayloadType != "Configuration" || len(doc.PayloadContent) == 0 {
+			if safeplist.Unmarshal([]byte(xml), &doc) != nil || doc.PayloadType != "Configuration" || len(doc.PayloadContent) == 0 {
 				return nil, errors.New("provide a complete XML configuration profile with payloads")
 			}
 			content = append(content, doc.PayloadContent...)

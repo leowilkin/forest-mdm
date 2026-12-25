@@ -78,8 +78,9 @@ type Agent struct {
 
 	statusMu sync.Mutex // held while status.json is written or the state is deleted
 
-	work sync.Mutex // one command or policy run at a time; guards pol
+	work sync.Mutex // one command or policy run at a time; guards pol and apps
 	pol  *policyStore
+	apps *appStore
 
 	jobs         chan job
 	flush        chan struct{}
@@ -92,6 +93,7 @@ type Agent struct {
 type job struct {
 	cmd      *wire.Command
 	policies *[]wire.Policy // a new desired set
+	apps     *[]wire.App    // library apps, sent with the policies to agents that install them
 	hash     string
 	verify   bool
 }
@@ -103,10 +105,11 @@ type outbox struct {
 	softwareHash string
 	results      []wire.CommandResult
 	policies     map[string]wire.PolicyReport
+	apps         map[string]wire.AppReport
 }
 
 func (o *outbox) empty() bool {
-	return o.facts == nil && o.software == nil && len(o.results) == 0 && len(o.policies) == 0
+	return o.facts == nil && o.software == nil && len(o.results) == 0 && len(o.policies) == 0 && len(o.apps) == 0
 }
 
 // New loads the enrollment from the state directory.
@@ -132,6 +135,7 @@ func New(o Options) (*Agent, error) {
 	a.cl = newClient(st.ServerURL, st.InstallID, st.Secret)
 	a.pol = loadPolicyStore(filepath.Join(o.StateDir, policyFile))
 	a.policyHash = a.pol.Hash
+	a.apps = loadAppStore(filepath.Join(o.StateDir, appsFile))
 	a.status = Status{Version: Version, PID: os.Getpid(), StartedAt: time.Now().UTC()}
 	return a, nil
 }
@@ -282,6 +286,9 @@ func (a *Agent) checkin(ctx context.Context, waitSeconds int, reportsOnly bool) 
 	for _, p := range sent.policies {
 		req.Policies = append(req.Policies, p)
 	}
+	for _, r := range sent.apps {
+		req.Apps = append(req.Apps, r)
+	}
 	a.mu.Unlock()
 
 	resp, err := a.cl.checkin(ctx, req)
@@ -301,6 +308,14 @@ func (a *Agent) checkin(ctx context.Context, waitSeconds int, reportsOnly bool) 
 					a.out.policies = map[string]wire.PolicyReport{}
 				}
 				a.out.policies[id] = p
+			}
+		}
+		for id, r := range sent.apps {
+			if _, newer := a.out.apps[id]; !newer {
+				if a.out.apps == nil {
+					a.out.apps = map[string]wire.AppReport{}
+				}
+				a.out.apps[id] = r
 			}
 		}
 		a.mu.Unlock()
@@ -333,7 +348,7 @@ func (a *Agent) checkin(ctx context.Context, waitSeconds int, reportsOnly bool) 
 		a.policyHash = resp.PolicyHash
 		a.mu.Unlock()
 		select {
-		case a.jobs <- job{policies: resp.Policies, hash: resp.PolicyHash}:
+		case a.jobs <- job{policies: resp.Policies, apps: resp.Apps, hash: resp.PolicyHash}:
 		case <-ctx.Done():
 		}
 	}
@@ -406,9 +421,13 @@ func (a *Agent) worker(ctx context.Context) {
 			case j.cmd != nil:
 				a.handleCommand(ctx, *j.cmd)
 			case j.policies != nil:
+				if j.apps != nil {
+					a.applyApps(ctx, j.apps)
+				}
 				a.applyPolicies(ctx, j.policies, j.hash)
 			case j.verify:
 				a.verifyQueued.Store(false)
+				a.applyApps(ctx, nil)
 				a.applyPolicies(ctx, nil, "")
 			}
 		}

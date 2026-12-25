@@ -125,6 +125,7 @@ func Enroll(ctx context.Context, o EnrollOptions) (*EnrollResult, error) {
 	}
 	if res.NewRecord {
 		_ = os.Remove(filepath.Join(o.StateDir, policyFile)) // a new device starts with no policy history
+		_ = os.Remove(filepath.Join(o.StateDir, appsFile))
 	}
 	return res, nil
 }

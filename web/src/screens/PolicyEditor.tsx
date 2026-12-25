@@ -3,7 +3,7 @@
 // the hints are exactly what reaches devices.
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, fieldsOf } from "../api/client";
 import { api } from "../api/endpoints";
@@ -133,31 +133,88 @@ const CSP_FORMATS = [
   { value: "xml", label: "XML" },
 ];
 
-function AppRows({ legend, rows, onChange, withUrl, addLabel }: { legend: string; rows: AppForm[]; onChange: (rows: AppForm[]) => void; withUrl?: boolean; addLabel: string }) {
+/** Picks an app from the library, and optionally pins one of its versions. */
+function LibraryApp({ row, onPatch, library }: { row: AppForm; onPatch: (p: Partial<AppForm>) => void; library: LibraryApps }) {
+  const one = useQuery({ queryKey: ["apps", "one", row.app_id], queryFn: () => api.app(row.app_id), enabled: row.app_id !== "" });
+  const versions = arr(one.data?.versions);
+  const missing = row.app_id !== "" && !library.items.some((a) => a.id === row.app_id);
+  return (
+    <>
+      <SelectField
+        label="App"
+        value={row.app_id}
+        onChange={(e) => onPatch({ app_id: e.target.value, version_id: "" })}
+        options={[
+          { value: "", label: library.items.length ? "Choose an app" : "The library is empty" },
+          ...(missing ? [{ value: row.app_id, label: row.name || "An app no longer in the library" }] : []),
+          ...library.items.map((a) => ({ value: a.id, label: `${a.name} (${platformList(arr(a.platforms) as Platform[])})` })),
+        ]}
+      />
+      <SelectField
+        label="Version"
+        value={row.version_id}
+        disabled={row.app_id === ""}
+        onChange={(e) => onPatch({ version_id: e.target.value })}
+        help={row.version_id ? "Devices stay on this version until you change it." : "Each new upload goes to devices on its own."}
+        options={[{ value: "", label: one.data?.latest ? `Newest, now ${one.data.latest.label}` : "Newest" }, ...versions.map((v) => ({ value: v.id, label: `Only ${v.label}` }))]}
+      />
+    </>
+  );
+}
+
+interface LibraryApps {
+  items: { id: string; name: string; platforms?: string[] | null }[];
+}
+
+function AppRows({ legend, rows, onChange, withUrl, addLabel, library }: { legend: string; rows: AppForm[]; onChange: (rows: AppForm[]) => void; withUrl?: boolean; addLabel: string; library?: LibraryApps }) {
   const patch = (i: number, p: Partial<AppForm>) => onChange(rows.map((r, j) => (j === i ? { ...r, ...p } : r)));
   return (
     <fieldset className="rows">
       <legend>{legend}</legend>
       {rows.length === 0 ? <p className="muted">None.</p> : null}
-      {rows.map((a, i) => (
-        <div className="rowitem" key={i}>
-          <div className={"formgrid " + (withUrl ? "formgrid--4" : "formgrid--3")}>
-            <SelectField label="Platform" value={a.platform} onChange={(e) => patch(i, { platform: e.target.value })} options={PLATFORMS.map((p) => ({ value: p, label: platformLabel(p) }))} />
-            <TextField label="App identifier" value={a.id} onChange={(e) => patch(i, { id: e.target.value })} className="input--mono" placeholder="com.example.app" />
-            <TextField label="Name" optional value={a.name} onChange={(e) => patch(i, { name: e.target.value })} />
-            {withUrl ? <TextField label="Installer address" optional type="url" value={a.url} onChange={(e) => patch(i, { url: e.target.value })} /> : null}
+      {rows.map((a, i) => {
+        const fromLibrary = a.app_id !== "" || a.platform === LIBRARY;
+        return (
+          <div className="rowitem" key={i}>
+            {library ? (
+              <Segmented
+                legend={`Where app ${i + 1} comes from`}
+                hideLegend
+                value={fromLibrary ? "library" : "store"}
+                onChange={(v) => patch(i, v === "library" ? { ...emptyApp(LIBRARY) } : { ...emptyApp(a.platform === LIBRARY ? "ios" : a.platform) })}
+                options={[
+                  { value: "library", label: "From the app library" },
+                  { value: "store", label: "By identifier" },
+                ]}
+              />
+            ) : null}
+            <div className={"formgrid " + (fromLibrary ? "formgrid--2" : withUrl ? "formgrid--4" : "formgrid--3")}>
+              {fromLibrary && library ? (
+                <LibraryApp row={a} library={library} onPatch={(p) => patch(i, p)} />
+              ) : (
+                <>
+                  <SelectField label="Platform" value={a.platform} onChange={(e) => patch(i, { platform: e.target.value })} options={PLATFORMS.map((p) => ({ value: p, label: platformLabel(p) }))} />
+                  <TextField label="App identifier" value={a.id} onChange={(e) => patch(i, { id: e.target.value })} className="input--mono" placeholder="com.example.app" />
+                  <TextField label="Name" optional value={a.name} onChange={(e) => patch(i, { name: e.target.value })} />
+                  {withUrl ? <TextField label="Installer address" optional type="url" value={a.url} onChange={(e) => patch(i, { url: e.target.value })} /> : null}
+                </>
+              )}
+            </div>
+            <Button size="sm" variant="ghost" icon="trash" onClick={() => onChange(rows.filter((_, j) => j !== i))}>
+              Remove<span className="sr-only"> app {i + 1}</span>
+            </Button>
           </div>
-          <Button size="sm" variant="ghost" icon="trash" onClick={() => onChange(rows.filter((_, j) => j !== i))}>
-            Remove<span className="sr-only"> app {i + 1}</span>
-          </Button>
-        </div>
-      ))}
+        );
+      })}
       <Button size="sm" icon="plus" onClick={() => onChange([...rows, emptyApp(rows[rows.length - 1]?.platform)])}>
         {addLabel}
       </Button>
     </fieldset>
   );
 }
+
+/** Marks a new row as "from the library" until an app is picked; never sent. */
+const LIBRARY = "library";
 
 // ---- per-device results ----
 
@@ -266,6 +323,7 @@ function PolicyEditorFor({ id }: { id: string }) {
 
   const q = useQuery({ queryKey: ["policies", "one", id], queryFn: () => api.policy(id), enabled: !isNew, retry: (n, e) => !(e instanceof ApiError && e.status === 404) && n < 2 });
   const caps = useQuery({ queryKey: ["capabilities"], queryFn: api.capabilities, staleTime: 60_000 }).data;
+  const library = useQuery({ queryKey: ["apps"], queryFn: api.apps, staleTime: 30_000 }).data ?? { items: [] };
   const groups = useGroups();
   const channels = useQuery({ queryKey: ["channels"], queryFn: api.channels, staleTime: 60_000 }).data;
   const readyChannels = useMemo(() => (channels ? new Set(arr(channels.items).filter((c) => c.ready).map((c) => c.id)) : undefined), [channels]);
@@ -601,13 +659,17 @@ function PolicyEditorFor({ id }: { id: string }) {
           </Section>
 
           <Section id="apps" title="Apps" caps={caps} setting="apps">
-            <AppRows legend="Keep these installed" rows={form.apps.required} onChange={(rows) => sec("apps", { required: rows })} withUrl addLabel="Add a required app" />
+            <AppRows legend="Keep these installed" rows={form.apps.required} onChange={(rows) => sec("apps", { required: rows })} withUrl addLabel="Add a required app" library={library} />
+            <p className="muted">
+              Apps from the <Link to="/apps">app library</Link> are installed and updated by Forest on iPhone and iPad. Apps by identifier come from the platform's store where it supports that.
+            </p>
             <AppRows legend="Never allow these" rows={form.apps.blocked} onChange={(rows) => sec("apps", { blocked: rows })} addLabel="Add a blocked app" />
           </Section>
 
           <Section id="kiosk" title="Kiosk mode" lead="Lock the device to one app, or to a short list of apps." caps={caps} setting="kiosk" on={form.kiosk.on} onToggle={(v) => sec("kiosk", { on: v })}>
             <CheckField label="Kiosk mode is on" checked={form.kiosk.enabled} onChange={(e) => sec("kiosk", { enabled: e.target.checked })} />
-            <AppRows legend="Apps people can use" rows={form.kiosk.apps} onChange={(rows) => sec("kiosk", { apps: rows })} addLabel="Add an app" />
+            <AppRows legend="Apps people can use" rows={form.kiosk.apps} onChange={(rows) => sec("kiosk", { apps: rows })} addLabel="Add an app" library={library} />
+            <p className="muted">One app is single-app mode. A kiosk app from the library is installed for you; on iPhone and iPad it needs a supervised device.</p>
           </Section>
 
           <Section id="scripts" title="Scripts" lead="Scripts the device runs on its own to keep something in place. They run with administrator rights." caps={caps} setting="scripts">

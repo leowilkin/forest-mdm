@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Forest apps</string>
+    <string name="restriction_apps_title">Apps to install</string>
+    <string name="restriction_apps_description">Written by Forest. A JSON list of the apps from the Forest app library this device should have.</string>
+</resources>

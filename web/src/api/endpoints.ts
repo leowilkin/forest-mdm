@@ -94,6 +94,14 @@ export const api = {
   deleteScript: (scriptId: string) => send<void>("DELETE", `/scripts/${id(scriptId)}`),
   runScript: (scriptId: string, b: Omit<Body<"scripts.run">, "id">) => send<Ok<"scripts.run">>("POST", `/scripts/${id(scriptId)}/run`, b),
 
+  apps: () => page<T.AppItem>("/apps"),
+  app: (appId: string) => get<T.App>(`/apps/${id(appId)}`),
+  appInstalls: (appId: string) => page<T.AppInstall>(`/apps/${id(appId)}/installs`),
+  renameApp: (appId: string, name: string) => send<T.AppItem>("POST", `/apps/${id(appId)}/rename`, { name }),
+  deleteApp: (appId: string) => send<void>("DELETE", `/apps/${id(appId)}`),
+  deleteAppVersion: (appId: string, versionId: string) => send<void>("DELETE", `/apps/${id(appId)}/versions/${id(versionId)}`),
+  deviceApps: (deviceId: string) => page<T.AppInstall>(`/devices/${id(deviceId)}/apps`),
+
   users: () => page<T.User>("/users"),
   createUser: (b: Body<"users.create">) => send<T.User>("POST", "/users", b),
   updateUser: (userId: string, b: Omit<Body<"users.update">, "id">) => send<T.User>("PATCH", `/users/${id(userId)}`, b),

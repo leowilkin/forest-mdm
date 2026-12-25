@@ -326,6 +326,13 @@ func (a *Agent) enforce(ctx context.Context, ps *policyStore, now time.Time) (re
 					ok = ok && rec.OK
 					parts = append(parts, rec.Detail)
 				}
+			case key == setApps:
+				if !specHas(&p.Spec, key) {
+					continue
+				}
+				d, good := a.appsPolicyReport(&p.Spec)
+				ok = ok && good
+				parts = append(parts, "apps: "+d)
 			case !slices.Contains(handled, key):
 				ok = false
 				parts = append(parts, key+": this version of the agent cannot handle this setting")
@@ -401,6 +408,9 @@ func (a *Agent) runPolicyScript(ctx context.Context, p wire.Policy, s core.Polic
 // The caller holds a.work.
 func (a *Agent) removePolicies(ctx context.Context) (left []string) {
 	left = undoSettings(ctx, a, a.pol)
+	// Installed apps stay where they are; the agent only stops looking after them.
+	a.apps.Apps, a.apps.State, a.apps.Sent = nil, map[string]*appRecord{}, map[string]wire.AppReport{}
+	a.saveApps()
 	a.mu.Lock()
 	a.policyHash = ""
 	a.mu.Unlock()

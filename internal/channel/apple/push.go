@@ -173,5 +173,5 @@ func (c *channel) sweep(ctx context.Context, now time.Time) error {
 }
 
 func (s *deviceState) due(now time.Time) bool {
-	return !s.NextWake.After(now) && (s.Current != nil || len(s.Inventory) > 0 || !s.NextInventory.After(now))
+	return !s.NextWake.After(now) && (s.Current != nil || len(s.Inventory) > 0 || !s.NextInventory.After(now) || s.appCheckDue(now))
 }

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -132,6 +133,18 @@ type File struct {
 	Data        []byte `json:"data"`
 }
 
+// Upload is a file sent as the raw request body. An input struct may hold
+// one field of type *Upload, tagged json:"-": over REST the body is streamed
+// into it (the other fields then come from the path and query string), and
+// over MCP it stays nil, so the operation must also offer another way in, such
+// as a URL the server downloads.
+type Upload struct {
+	Name        string    // file name from the filename query parameter, may be empty
+	ContentType string    // Content-Type of the request
+	Size        int64     // Content-Length, or -1 when unknown
+	Body        io.Reader // the bytes; read it once
+}
+
 // Empty is the input or output of operations that take or return nothing.
 type Empty struct{}
 
@@ -180,6 +193,8 @@ type Operation struct {
 	OutSchema *jsonschema.Schema // nil for Empty and File
 	Params    []Param
 	HasBody   bool
+	// Upload is the index of the *Upload input field, nil when there is none.
+	Upload []int
 	// Call runs the handler. decode fills the freshly allocated input struct.
 	Call func(ctx context.Context, decode func(in any) error) (any, error)
 }
@@ -248,6 +263,13 @@ func Register[In, Out any](r *Registry, m Meta, h func(ctx context.Context, in I
 	bound := map[string]bool{}
 	bodyFields := 0
 	for _, f := range reflect.VisibleFields(inT) {
+		if f.Type == reflect.TypeFor[*Upload]() {
+			if f.Tag.Get("json") != "-" || o.Upload != nil {
+				fail("one *op.Upload field is allowed and it must be tagged json:\"-\"")
+			}
+			o.Upload = f.Index
+			continue
+		}
 		jsonName, _, _ := strings.Cut(f.Tag.Get("json"), ",")
 		if f.Anonymous || !f.IsExported() || jsonName == "-" {
 			continue
@@ -272,6 +294,9 @@ func Register[In, Out any](r *Registry, m Meta, h func(ctx context.Context, in I
 		}
 	}
 	o.HasBody = bodyFields > 0
+	if o.Upload != nil && (o.HasBody || m.Method != http.MethodPost) {
+		fail("an upload operation is a POST whose other fields are all tagged path or query")
+	}
 	if o.HasBody && (m.Method == http.MethodGet || m.Method == http.MethodDelete) {
 		fail("%s operations cannot have body fields; tag them query or path", m.Method)
 	}

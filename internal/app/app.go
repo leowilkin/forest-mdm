@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,6 +80,10 @@ type App struct {
 	setupCode string
 
 	logins loginLimiter
+
+	// AppFetchClient downloads app files for apps.upload with a source_url.
+	// Nil means a client that only reaches public addresses; tests replace it.
+	AppFetchClient *http.Client
 }
 
 // New opens the store, loads the instance key and seeds built-in data.
@@ -122,6 +127,13 @@ func (a *App) Maintain(ctx context.Context) {
 			a.Log.Warn("expire commands", "err", err)
 		} else if n > 0 {
 			a.Log.Info("expired commands no device answered in time", "count", n)
+		}
+		// An upload that was cut off, or a file left by a version deleted
+		// mid-upload, is removed once nobody can still be writing it.
+		if n, err := a.Store.CleanBlobs(ctx, core.Now().After(-24*time.Hour)); err != nil && ctx.Err() == nil {
+			a.Log.Warn("clean stored files", "err", err)
+		} else if n > 0 {
+			a.Log.Info("removed unused stored files", "count", n)
 		}
 		select {
 		case <-ctx.Done():

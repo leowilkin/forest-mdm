@@ -29,6 +29,7 @@ compliance.
 | `screen_lock` | enforced on GNOME; reported as not met on other desktops; nothing to do without a desktop | checked | enforced |
 | `disk_encryption` | checked (LUKS) | checked (FileVault) | checked (BitLocker) |
 | `passcode` | checked, in part | not handled | checked |
+| `apps` | not handled | library packages and disk images installed and kept at the right version ([apps.md](apps.md#mac-apps)) | not handled |
 
 | Command | Linux | macOS | Windows |
 | --- | --- | --- | --- |
@@ -39,7 +40,8 @@ compliance.
 | `message` | desktop notification, or `wall` | dialog for the signed-in user | message box in every session |
 | `unenroll` | yes | yes | yes |
 
-The agent cannot erase a computer (`wipe`) or install apps on any system.
+The agent cannot erase a computer (`wipe`). It installs apps only on macOS,
+and only apps from Forest's app library; it cannot block apps.
 
 ### The details that matter
 
@@ -414,6 +416,7 @@ HTTPS to your server. The types are in `internal/agentd/wire`.
 | `GET /agent/v1/download/{os}/{arch}` | the agent program (`linux`, `darwin`, `windows`; `amd64`, `arm64`) |
 | `GET /agent/v1/download/{os}/{arch}/sha256` | its SHA-256, in `sha256sum` format |
 | `GET /agent/install.sh`, `GET /agent/install.ps1` | the installers, with this server's address filled in |
+| `GET /agent/android.apk` | the Android agent, for QR provisioning ([android.md](android.md)) |
 
 Every request but enroll and the downloads carries `Authorization: Bearer
 <secret>` and `X-Forest-Install: <install id>`. The server stores only a hash
@@ -440,6 +443,13 @@ then enrolls once under a new install id, as a new device, and says in one
 line that the old record stays until an administrator removes or merges it.
 It does not try again after that. Any other refusal, such as a link that was
 made for one device and has been used, is printed as the server worded it.
+
+**Android.** The Android agent enrolls with platform `android` and uses the
+same requests. Its check-in answers also carry `apps`, the complete list of
+library apps the device should have (package, version code, download URL,
+SHA-256), sent together with the policies whenever the policy hash changes;
+the hash covers both. Its check-ins carry `apps` reports: `installing`,
+`installed` or `failed` with a reason, per app and version.
 
 **Checking in.** A check-in carries whatever is ready: facts, the software
 list, command results, policy results, and the hash of the policy set the
@@ -509,7 +519,9 @@ explanation. A result that arrives after that is still recorded.
 - macOS: the agent's tests run on a Mac, with the system's commands replaced
   by recorded answers where they would change the computer. The agent has not
   been installed as a LaunchDaemon, and no setting on a real Mac has been
-  changed by it.
+  changed by it. Installing library apps (`installer`, `hdiutil`, `ditto`)
+  is tested end to end with a real server and recorded command output only;
+  no app has been installed on a real Mac by it.
 - Linux: the installer, enrollment, inventory, the dpkg software list,
   scripts, policy scripts and unenroll ran for real on Debian without an init
   system. On Debian 12 with systemd, in a container: the installer with a

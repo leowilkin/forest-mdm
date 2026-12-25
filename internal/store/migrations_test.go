@@ -22,6 +22,8 @@ var applied = map[string]string{
 	"0004_security.sql":             "b141ed47886f2182cbd70b07cdc2a71c88f879c36d496a105f112d6c8dd40cc1",
 	"0005_people_and_teams.sql":     "067272aef4337b80bd23d4c84aedb87366c68f174cb94a79603984d8b5ea1bf6",
 	"0006_device_team.sql":          "b6143e1c6fc257d17da1e8f3446beed4889c402ee7700017753fa8a63baa9235",
+	"0007_apps.sql":                 "748a4605084affb01c72bbaa1e213bfd3c0daf318915b17b582182552d8697f0",
+	"0008_mac_apps.sql":             "8598f30b3e7e50f968c2d3a2da40b9c09a08f41a975df0fea5bcb22c8d3755d0",
 }
 
 func TestMigrationsAreNeverEdited(t *testing.T) {

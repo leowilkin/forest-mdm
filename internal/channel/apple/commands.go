@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"time"
 
+	"forestmdm/internal/safeplist"
 	"github.com/micromdm/nanomdm/mdm"
 	"github.com/micromdm/plist"
 
@@ -26,7 +27,11 @@ type job struct {
 	Version                    int
 	Remove                     bool
 	Query                      string
-	Wire                       []byte
+	// AppIDs are the library apps an install (one) or a version check (any) is about.
+	AppIDs       []string
+	AppVersionID string
+	AppCheck     []string // bundle identifiers asked about in a version check
+	Wire         []byte
 }
 
 func (j *job) partialResult() json.RawMessage {
@@ -121,7 +126,7 @@ func adminJob(cmd *core.Command, d *core.Device, s *deviceState) (*job, error) {
 			return nil, errors.New("provide a bundle id, itunes_store_id or manifest url")
 		}
 	case core.CmdRaw:
-		if plist.Unmarshal([]byte(in.Plist), &fields) != nil {
+		if safeplist.Unmarshal([]byte(in.Plist), &fields) != nil {
 			return nil, errors.New("supply the command XML in the plist field")
 		}
 		if nested, ok := fields["Command"].(dict); ok {
@@ -178,6 +183,11 @@ func (c *channel) next(ctx context.Context, d *core.Device, s *deviceState) (*jo
 		j := &job{Query: s.Inventory[0], CommandID: refreshID, Type: core.CmdRefresh}
 		return j, j.encode(inventoryCommand(j.Query))
 	}
+	// Apps before profiles: a kiosk profile names an app that should
+	// already be on its way to the device.
+	if j, err := c.nextApp(ctx, d, s); j != nil || err != nil {
+		return j, err
+	}
 	return c.nextPolicy(ctx, d, s)
 }
 
@@ -211,6 +221,9 @@ func (c *channel) result(ctx context.Context, d *core.Device, s *deviceState, m 
 	if j.PolicyID != "" {
 		return c.policyResult(ctx, d, s, j, failure)
 	}
+	if len(j.AppIDs) > 0 {
+		return c.appResult(ctx, d, s, j, m.Raw, failure)
+	}
 	if failure != "" {
 		return c.a.FinishCommand(ctx, j.CommandID, core.CmdFailed, j.partialResult(), failure)
 	}
@@ -220,7 +233,7 @@ func (c *channel) result(ctx context.Context, d *core.Device, s *deviceState, m 
 	}
 	if j.Type == core.CmdLocate || j.Type == core.CmdRaw || j.Type == core.CmdInstallApp {
 		var response dict
-		if err := plist.Unmarshal(m.Raw, &response); err != nil {
+		if err := safeplist.Unmarshal(m.Raw, &response); err != nil {
 			return err
 		}
 		for _, key := range []string{"Latitude", "Longitude", "Altitude", "Timestamp", "HorizontalAccuracy", "VerticalAccuracy", "State", "Identifier"} {

@@ -3,9 +3,10 @@
 //
 // Forest talks to Google's API from the server with the administrator's own
 // Google Cloud service account. Google's Android Device Policy app on the
-// device does the enforcing, so there is no Forest app on the phone and no
-// device-facing protocol here: devices are listed, policies patched and
-// commands issued through the API.
+// device does the enforcing, and there is no device-facing protocol here:
+// devices are listed, policies patched and commands issued through the API.
+// The one Forest app that may be on such a phone is the companion app, which
+// installs library APKs (apps.go); it is configured through the policy too.
 //
 //	setup.go     operations, the setup guide and the enterprise signup callback
 //	client.go    the API client, built from settings on demand
@@ -13,6 +14,7 @@
 //	sync.go      the device list loop: enroll, inventory, removal
 //	policy.go    core.PolicySpec -> one Android policy per device
 //	commands.go  lock, restart, wipe ... and learning how they ended
+//	apps.go      library APKs through the Forest companion app
 package android
 
 import (
@@ -39,6 +41,10 @@ const (
 	// setAdoptBefore is set when an existing enterprise is connected: devices
 	// enrolled in it before that moment are taken over as they are.
 	setAdoptBefore = "android.adopt_before"
+	// setCompanion is the package of the Forest companion app, published by
+	// the administrator as a private app in managed Google Play. Library
+	// APKs reach devices through it.
+	setCompanion = "android.companion_package"
 
 	bucketState  = "android.state"  // signup in progress, sync lease, last sync
 	bucketTokens = "android.tokens" // Google enrollment tokens per Forest token
@@ -110,7 +116,7 @@ func (c *Channel) Info() app.ChannelInfo {
 		Commands:    map[core.Platform][]string{core.Android: commands},
 		Settings:    map[core.Platform][]string{core.Android: settings},
 		Notes: []string{
-			"Needs a Google account for setup and Google Play services on every device. Devices without Google services (AOSP builds, some regions and vendors) are not covered. They would need a Forest device-owner app sideloaded by QR code, in the style of Headwind MDM; that is on the roadmap and not built.",
+			"Needs a Google account for setup and Google Play services on every device. Devices without Google services (AOSP builds, some regions and vendors) are not covered. For those, enroll with the Forest agent for Android instead: its QR code installs Forest's own device-owner app, which needs no Google services.",
 			"Device inventory and policies are stored in Google's Android Management API by design: Google sees model, serial number, IMEI, installed apps and the policy of every device. Forest reads devices from Google about once a minute, so changes on a device take a minute or two to show. Commands and policy changes are sent at once, or with the next read if Forest is busy reading.",
 			"Two things describe an Android device and they are not the same: who owns it (company-owned or personally owned) and how it is managed (fully managed, or with a work profile). A company-owned device can have a work profile too. Forest's enrollment QR code makes company-owned fully managed devices, and its work profile link makes personally owned devices with a work profile; other combinations come from enterprises connected with existing devices, or from using the work profile code during the first setup of a new device.",
 			"wipe removes the device from the enterprise at Google. A fully managed device is factory reset. On a personally owned device only the work profile and everything in it is removed, and Forest cannot erase the whole phone. A company-owned device with a work profile is company-owned: Google documents a wipe as a factory reset for it. Google attempts the wipe the next time the device is online and does not guarantee it for a device that stays offline for a long time.",
@@ -121,7 +127,7 @@ func (c *Channel) Info() app.ChannelInfo {
 			"Disconnecting the enterprise (android.enterprise.unbind) only makes Forest forget it: devices and the enterprise stay as they are at Google. Removing the devices or deleting the enterprise are separate, explicit options of that operation, and both erase company-owned devices.",
 			"Connecting an enterprise that already has devices (android.enterprise.adopt) changes nothing on them. Such a device, and a held device an administrator accepted, keeps the policy it has at Google until it is assigned a Forest policy. Forest's policy then replaces it, and apps not listed in a Forest policy are uninstalled from the device unless a policy sets restrictions.app_store to true.",
 			"restart works on fully managed devices only. Lost mode works on fully managed devices and on company-owned devices with a work profile, not on personally owned ones. Kiosk mode needs a fully managed device. clear_passcode can fail on a work profile until the user has unlocked the device once after enrolling.",
-			"Managed devices only see the apps a policy lists in Google Play unless a policy sets restrictions.app_store to true. Apps are installed from Google Play (public or private apps); installing an APK from a URL is not possible through this API.",
+			"Managed devices only see the apps a policy lists in Google Play unless a policy sets restrictions.app_store to true. Google installs apps from Google Play (public or private apps) and never from an installer URL. APKs uploaded to Forest's app library are installed by the Forest companion app instead (android.companion.set): it is published once as a private app in managed Google Play, holds Android's COMPANION_APP role, downloads each APK from Forest and installs it as a custom app. That works on fully managed devices only, needs a public URL Forest can be reached at, and keeps devices on the newest upload unless a policy pins a version. A library app as the single kiosk app is pinned once the device reports it installed, because Google accepts the kiosk role for a custom app only then.",
 			"When several policies apply to a device, the higher-priority policy wins field by field, whether a field comes from a Forest setting or from custom.android_policy; within one policy custom.android_policy is laid over that policy's own settings. Policies of the same priority rank by name. A kiosk that needs an app blocked by the same policy, or by one that ranks above it, is not applied, and the kiosk policy is reported as failed with the reason.",
 			"A policy is reported as applied only once the device says it runs exactly the version Forest wrote and lists nothing of it as pending or failing. A problem the device reports for a setting that no Forest policy set is not dropped: it is reported on the policy with custom.android_policy if there is one, otherwise on every policy that contributed settings.",
 			"Android is always encrypted on current devices: disk_encryption is verified from what the device reports, not switched on. passcode.max_failed_attempts erases the device (or the work profile) after that many wrong attempts. os_updates.defer_days becomes Android's fixed 30-day postponement, and os_updates.deadline_days has no Android equivalent.",

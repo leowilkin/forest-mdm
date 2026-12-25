@@ -58,6 +58,11 @@ export type EnrollmentInfo = Ok<"enrollment.info">;
 export type EnrollmentMethod = El<EnrollmentInfo["methods"]>;
 
 export type Script = Ok<"scripts.get">;
+export type App = Ok<"apps.get">;
+export type AppItem = Item<"apps.list">;
+export type AppVersion = El<App["versions"]>;
+export type AppInstall = Item<"apps.installs">;
+export type AppUpload = Ok<"apps.upload">;
 export type User = Item<"users.list">;
 export type ApiToken = Item<"api_tokens.list">;
 export type NewApiToken = Ok<"api_tokens.create">;

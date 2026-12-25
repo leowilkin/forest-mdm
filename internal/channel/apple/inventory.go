@@ -6,7 +6,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/micromdm/plist"
+	"forestmdm/internal/safeplist"
 
 	"forestmdm/internal/app"
 	"forestmdm/internal/core"
@@ -54,7 +54,7 @@ func (c *channel) inventory(ctx context.Context, d *core.Device, kind string, ra
 		SecurityInfo             *securityResponse
 		InstalledApplicationList *[]application
 	}
-	if err := plist.Unmarshal(raw, &resp); err != nil {
+	if err := safeplist.Unmarshal(raw, &resp); err != nil {
 		return err
 	}
 	switch kind {
@@ -105,7 +105,7 @@ func (c *channel) inventory(ctx context.Context, d *core.Device, kind string, ra
 		}
 		var list []core.Software
 		for _, item := range *resp.InstalledApplicationList {
-			list = append(list, core.Software{Name: first(item.Name, item.Identifier), BundleID: item.Identifier, Version: first(item.ShortVersion, item.Version), Source: "app"})
+			list = append(list, softwareOf(item))
 		}
 		return c.a.Store.ReplaceSoftware(ctx, d.ID, list)
 	}
