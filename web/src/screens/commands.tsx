@@ -47,13 +47,14 @@ function targetText(devices: Target["devices"]): string {
 
 function useSend(devices: Target["devices"], onSent: (r: BulkResult | Command) => void) {
   const qc = useQueryClient();
-  return async (type: string, payload?: unknown) => {
+  return async (type: string, payload?: unknown): Promise<BulkResult | Command> => {
     const res =
       devices.length === 1
         ? await api.sendCommand(devices[0].id, { type, payload })
         : await api.bulkCommand({ type, payload, device_ids: devices.map((d) => d.id) });
     await qc.invalidateQueries({ queryKey: ["commands"] });
     onSent(res);
+    return res;
   };
 }
 
@@ -85,6 +86,8 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
   const [result, setResult] = useState<BulkResult | null>(null);
   /** A passcode the admin just set. The server never shows it again, so it is shown once from what was typed. */
   const [reveal, setReveal] = useState<string | null>(null);
+  /** What the server did with a passcode command sent to several devices: some may have been skipped. */
+  const [revealResult, setRevealResult] = useState<BulkResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fields, setFields] = useState<Record<string, string>>({});
@@ -95,6 +98,7 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
   useEffect(() => {
     setResult(null);
     setReveal(null);
+    setRevealResult(null);
     setError(null);
     setBusy(false);
     setFields({});
@@ -129,8 +133,15 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
 
   if (reveal !== null) {
     return (
-      <Dialog open onClose={onClose} title={`New passcode for ${who}`} size="sm" footer={<Button variant="primary" onClick={onClose}>I have noted it</Button>}>
-        <p>The command is on its way. Once the device has it, this passcode unlocks it:</p>
+      <Dialog
+        open
+        onClose={onClose}
+        title={`New passcode for ${revealResult ? plural(arr(revealResult.queued).length, "device") : who}`}
+        size="sm"
+        footer={<Button variant="primary" onClick={onClose}>I have noted it</Button>}
+      >
+        {revealResult ? <SkippedList result={revealResult} devices={devices} /> : null}
+        <p>{revealResult ? "The command is on its way to the devices that were not skipped. Once a device has it, this passcode unlocks it:" : "The command is on its way. Once the device has it, this passcode unlocks it:"}</p>
         <CopyField label="New passcode" value={reveal} />
         <Note tone="warning">
           <p>Write it down or pass it on now. Forest does not show it again, not even to you.</p>
@@ -339,8 +350,15 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
         done(r as BulkResult);
       } else if (built.reveal) {
         const typed = built.reveal;
-        await sendQuiet(type, built.payload);
-        setReveal(typed);
+        const r = await sendQuiet(type, built.payload);
+        const skipped = "skipped" in r ? Object.keys(r.skipped ?? {}).length : 0;
+        if (skipped > 0 && arr((r as BulkResult).queued).length === 0) {
+          // Nothing was sent, so there is no passcode to hand over: only say why.
+          setResult(r as BulkResult);
+        } else {
+          if (skipped > 0) setRevealResult(r as BulkResult);
+          setReveal(typed);
+        }
       } else {
         await send(type, built.payload);
       }

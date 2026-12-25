@@ -25,6 +25,9 @@ export function AndroidHeld({ onChanged }: { onChanged: () => unknown }) {
   const status = useQuery({ queryKey: ["android", "status"], queryFn: api.androidStatus, refetchInterval: 30_000 });
   const [accepting, setAccepting] = useState<Held | null>(null);
   const [removing, setRemoving] = useState<Held | null>(null);
+  // Only a device positively known to be a work profile gets the lighter confirmation.
+  // Anything else, including a mode Forest does not recognize, is treated as an erase.
+  const erases = removing?.mode !== "PROFILE_OWNER";
   const held = arr(status.data?.held_devices);
   if (held.length === 0) return null;
 
@@ -80,9 +83,9 @@ export function AndroidHeld({ onChanged }: { onChanged: () => unknown }) {
         open={removing !== null}
         onClose={() => setRemoving(null)}
         title={`Remove ${removing ? label(removing) : ""} from the enterprise?`}
-        confirmLabel={removing?.mode === "DEVICE_OWNER" ? "Remove and erase" : "Remove the work profile"}
+        confirmLabel={erases ? "Remove and erase" : "Remove the work profile"}
         danger
-        typeToConfirm={removing?.mode === "DEVICE_OWNER" ? label(removing) : undefined}
+        typeToConfirm={removing && erases ? label(removing) : undefined}
         typeLabel={removing ? `Type ${label(removing)} to confirm` : undefined}
         onConfirm={async () => {
           if (!removing) return;
@@ -93,6 +96,11 @@ export function AndroidHeld({ onChanged }: { onChanged: () => unknown }) {
         {removing?.mode === "DEVICE_OWNER" ? (
           <p>
             <strong>{label(removing)}</strong> is fully managed, so removing it from the enterprise factory-resets it: everything on it is erased. This cannot be undone.
+          </p>
+        ) : removing && erases ? (
+          <p>
+            Google has not told Forest how <strong>{label(removing)}</strong> is managed. If it is fully managed, removing it from the enterprise factory-resets it and everything on it is erased. Treat this as erasing the device. This cannot be
+            undone.
           </p>
         ) : (
           <p>

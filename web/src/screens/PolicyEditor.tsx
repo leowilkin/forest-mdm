@@ -236,8 +236,16 @@ const NAV: [id: string, label: string][] = [
   ["custom", "Advanced"],
 ];
 
+/**
+ * The editor is remounted for each policy, so the form of one policy can never
+ * be carried over to, and saved onto, another.
+ */
 export function PolicyPage() {
   const { id = "" } = useParams();
+  return <PolicyEditorFor key={id} id={id} />;
+}
+
+function PolicyEditorFor({ id }: { id: string }) {
   const isNew = id === "new";
   const role = useRole();
   const isAdmin = roleAllows(role, "admin");
@@ -271,6 +279,7 @@ export function PolicyPage() {
   // refetches never overwrite what someone is typing.
   useEffect(() => {
     if (!policy) return;
+    if (policy.id !== id) return;
     const key = `${policy.id}:${policy.version}:${policy.updated_at}`;
     if (loadedVersion === key) return;
     if (dirty && loadedVersion !== null) return;
@@ -283,7 +292,7 @@ export function PolicyPage() {
     setChanging(new Set());
     setLoadedVersion(key);
     setDirty(false);
-  }, [policy, loadedVersion, dirty]);
+  }, [policy, loadedVersion, dirty, id]);
 
   const managed = useMemo(() => countManaged(form), [form]);
 
