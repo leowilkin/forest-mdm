@@ -16,7 +16,7 @@ internet for roaming clients.
 | Client | Paths and requirements |
 | --- | --- |
 | Enrollment page | `/enroll/<secret>`, `/api/v1/enroll/<secret>` and the console assets needed by the page. Check the built UI for extra asset and bootstrap requests. |
-| Agent | `POST /agent/v1/enroll`, `POST /agent/v1/checkin`, `GET /agent/v1/download/<os>/<arch>`. Permit installer paths under `/agent/` when shipped. Preserve `Authorization` and `X-Forest-Install`. |
+| Agent | `POST /agent/v1/enroll`, `POST /agent/v1/checkin`, `GET /agent/v1/status`, `POST /agent/v1/leave`, `GET /agent/v1/download/<os>/<arch>` and `.../sha256`, `GET /agent/install.sh`, `GET /agent/install.ps1`. Allowing everything under `/agent/` covers them. Preserve `Authorization` and `X-Forest-Install`. A check-in stays open for up to 50 seconds. |
 | Apple | `/mdm/apple/enroll/forest.mobileconfig`, `/mdm/apple/scep`, `/mdm/apple/checkin`, `/mdm/apple/connect`. Allow GET, POST and PUT. Preserve `Mdm-Signature` and exact signed bodies. |
 | Windows | `/EnrollmentServer/` and `/ManagementServer/`, including SOAP and SyncML requests. Preserve response `Content-Length`. Do not require a TLS client certificate. For discovery also route `enterpriseenrollment.<domain>` with trusted TLS. |
 | Android | The administrator's browser needs `/android/signup/callback` during signup. Android management uses outbound Google API calls. There is no Android check-in path on Forest. |

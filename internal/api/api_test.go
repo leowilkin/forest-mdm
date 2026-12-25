@@ -1112,3 +1112,45 @@ func TestUnansweredCommandsExpire(t *testing.T) {
 		t.Fatalf("late answer: want succeeded, got %s", s)
 	}
 }
+
+// Canceling withdraws a command the device has already taken, says that the
+// device may have run it, and still records an answer that arrives later.
+func TestCancelAfterTheDeviceTookTheCommand(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"name": "cancel"}, &tok)
+	ag := &agentClient{h: h, installID: "install-cancel"}
+	if code := ag.enroll(tok.Secret, core.Linux, "box"); code != 200 {
+		t.Fatalf("enroll: %d", code)
+	}
+	var queued, taken struct{ ID string }
+	h.must("POST", "/api/v1/devices/"+ag.deviceID+"/commands", map[string]string{"type": "refresh"}, &taken)
+	if resp, _ := ag.checkin(agent.CheckinRequest{}); len(resp.Commands) != 1 {
+		t.Fatalf("the agent should have taken one command, got %d", len(resp.Commands))
+	}
+	h.must("POST", "/api/v1/devices/"+ag.deviceID+"/commands", map[string]string{"type": "refresh"}, &queued)
+
+	var out struct{ Status, Error string }
+	h.must("POST", "/api/v1/commands/"+queued.ID+"/cancel", nil, &out)
+	if out.Status != core.CmdCanceled || out.Error != "" {
+		t.Fatalf("cancel a queued command: %+v", out)
+	}
+	h.must("POST", "/api/v1/commands/"+taken.ID+"/cancel", nil, &out)
+	if out.Status != core.CmdCanceled || !strings.Contains(out.Error, "may already have carried it out") {
+		t.Fatalf("cancel a sent command: %+v", out)
+	}
+	if code := h.do("POST", "/api/v1/commands/"+taken.ID+"/cancel", nil, h.token, nil); code != 409 {
+		t.Fatalf("cancel twice: want 409, got %d", code)
+	}
+	// The canceled queued command is never handed out.
+	if resp, _ := ag.checkin(agent.CheckinRequest{}); len(resp.Commands) != 0 {
+		t.Fatalf("a canceled command was delivered: %+v", resp.Commands)
+	}
+	// The device had run the first one after all.
+	ag.checkin(agent.CheckinRequest{Results: []agent.CommandResult{{ID: taken.ID, OK: true}}})
+	h.must("GET", "/api/v1/commands/"+taken.ID, nil, &out)
+	if out.Status != core.CmdSucceeded {
+		t.Fatalf("answer after cancel: want succeeded, got %s", out.Status)
+	}
+}

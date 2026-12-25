@@ -66,6 +66,10 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		q.Add("_pragma", "journal_mode(WAL)")
 		q.Add("_pragma", "foreign_keys(1)")
 		q.Add("_pragma", "synchronous(NORMAL)")
+		// Large sorts and GROUP BYs spill to a temporary file by default. The
+		// container image has no temporary directory and a read-only root, so
+		// keep them in memory.
+		q.Add("_pragma", "temp_store(MEMORY)")
 		q.Set("_txlock", "immediate")
 		if s.db, err = sql.Open("sqlite", "file:"+path+"?"+q.Encode()); err != nil {
 			return nil, err
@@ -236,8 +240,9 @@ func (s *Store) QueryRow(ctx context.Context, q string, args ...any) *sql.Row {
 
 // Tx is a transaction with the same query surface as Store.
 type Tx struct {
-	s  *Store
-	tx *sql.Tx
+	s     *Store
+	tx    *sql.Tx
+	depth int // nested Tx calls in progress, for savepoint names
 }
 
 func (t *Tx) Exec(ctx context.Context, q string, args ...any) (int64, error) {
@@ -289,7 +294,7 @@ func (s *Store) WithKVLock(ctx context.Context, bucket, key string, fn func(cont
 // Tx runs fn in a transaction, committing if it returns nil.
 func (s *Store) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 	if current, ok := ctx.Value(transactionKey{s}).(*Tx); ok {
-		return fn(current)
+		return current.nested(ctx, fn)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -300,6 +305,41 @@ func (s *Store) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// Isolate runs a best-effort step. Inside a transaction (ctx carries one, see
+// WithKVLock) the step gets a savepoint, so its failure leaves the
+// transaction usable; outside one it simply runs. Use it for work whose
+// failure the caller logs and carries on from.
+func (s *Store) Isolate(ctx context.Context, fn func() error) error {
+	if current, ok := ctx.Value(transactionKey{s}).(*Tx); ok {
+		return current.nested(ctx, func(*Tx) error { return fn() })
+	}
+	return fn()
+}
+
+// nested runs fn inside a savepoint of the surrounding transaction. If fn
+// fails, only its own work is undone and the surrounding transaction stays
+// usable. Without the savepoint PostgreSQL would refuse every later statement
+// of the transaction after one failed, while SQLite would carry on, and code
+// that handles an expected failure (a lost enrollment race) would behave
+// differently on the two.
+func (t *Tx) nested(ctx context.Context, fn func(tx *Tx) error) error {
+	t.depth++
+	defer func() { t.depth-- }()
+	name := fmt.Sprintf("forest_sp_%d", t.depth)
+	if _, err := t.tx.ExecContext(ctx, "SAVEPOINT "+name); err != nil {
+		return err
+	}
+	if err := fn(t); err != nil {
+		if _, rerr := t.tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+name); rerr != nil {
+			return errors.Join(err, rerr)
+		}
+		_, _ = t.tx.ExecContext(ctx, "RELEASE SAVEPOINT "+name)
+		return err
+	}
+	_, err := t.tx.ExecContext(ctx, "RELEASE SAVEPOINT "+name)
+	return err
 }
 
 // collect scans every row with scan and closes rows.

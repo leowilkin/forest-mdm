@@ -98,7 +98,9 @@
         },
         "annotations": {
           "type": "object",
-          "additionalProperties": false,
+          "additionalProperties": {
+            "type": "string"
+          },
           "properties": {
             "nginx.ingress.kubernetes.io/proxy-read-timeout": {
               "type": "string"

@@ -30,7 +30,8 @@ internal/agentd/       the agent program itself (collectors, executor, service i
                        docs/agent.md describes what it does and its protocol
 internal/webui/        embeds the built console (web/ -> internal/webui/dist)
 web/                   the console (React + TypeScript + Vite)
-deploy/                Dockerfile, compose, Helm chart
+deploy/                compose files, Helm chart, plain Kubernetes manifest
+Dockerfile             the container image (console, agents and server in one build)
 docs/                  user and contributor documentation
 ```
 

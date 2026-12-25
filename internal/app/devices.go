@@ -160,13 +160,25 @@ func (a *App) Enroll(ctx context.Context, r EnrollRequest) (*core.Device, error)
 		}
 		return nil, err
 	}
+	// What follows is best effort: the device is enrolled either way. Each
+	// step is isolated, so that when a channel has wrapped the whole
+	// enrollment in a transaction, a failure here cannot take the enrollment
+	// down with it.
 	if r.Token != nil && r.Token.GroupID != "" && r.Token.GroupID != core.AllDevicesGroupID {
-		_ = a.Store.AddGroupMembers(ctx, r.Token.GroupID, []string{d.ID})
+		err := a.Store.Isolate(ctx, func() error {
+			if _, err := a.Store.Group(ctx, r.Token.GroupID); err != nil {
+				return err // the link's group was deleted since
+			}
+			return a.Store.AddGroupMembers(ctx, r.Token.GroupID, []string{d.ID})
+		})
+		if err != nil {
+			a.Log.Warn("enrolled device was not added to the enrollment link's group", "device", d.ID, "group", r.Token.GroupID, "err", err)
+		}
 	}
 	actx := op.WithActor(ctx, &op.Actor{Type: "device", ID: d.ID, Name: d.Name, Role: op.Public, IP: op.ActorFrom(ctx).IP})
 	a.Audit(actx, "devices.enroll", "device", d.ID, map[string]any{"channel": r.Channel, "platform": r.Platform, "new": created})
 	a.Log.Info("device enrolled", "device", d.ID, "channel", r.Channel, "platform", r.Platform, "new", created)
-	if err := a.DeviceChanged(ctx, d.ID); err != nil {
+	if err := a.Store.Isolate(ctx, func() error { return a.DeviceChanged(ctx, d.ID) }); err != nil {
 		a.Log.Error("after enroll", "err", err)
 	}
 	return a.Store.Device(ctx, d.ID)
@@ -504,16 +516,26 @@ func (a *App) FinishCommand(ctx context.Context, commandID, status string, resul
 	return err
 }
 
-// CancelCommand cancels a command that has not been delivered yet.
+// CancelCommand withdraws a command that has no outcome yet. A queued command
+// never reaches the device. A sent one may already be on the device: Forest
+// stops waiting for it, and a channel that still holds it must not deliver it
+// (channels check the status before every delivery).
 func (a *App) CancelCommand(ctx context.Context, commandID string) error {
 	c, err := a.Store.Command(ctx, commandID)
 	if err != nil {
 		return wrapNotFound(err, "command")
 	}
-	if c.Status != core.CmdQueued {
-		return op.Conflict("only queued commands can be canceled; this one is %s", c.Status)
+	if c.Status != core.CmdQueued && c.Status != core.CmdSent {
+		return op.Conflict("this command is already %s, so there is nothing left to cancel", c.Status)
 	}
-	_, err = a.Store.FinishCommand(ctx, commandID, core.CmdCanceled, nil, "")
+	note := ""
+	if c.Status == core.CmdSent {
+		note = "Canceled after the device had taken it. The device may already have carried it out."
+	}
+	ok, err := a.Store.CancelCommand(ctx, commandID, note)
+	if err == nil && !ok {
+		return op.Conflict("this command finished while it was being canceled")
+	}
 	return err
 }
 

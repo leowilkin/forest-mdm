@@ -120,7 +120,7 @@ jobs:
           build-args: |
             VERSION=${{ github.ref_name }}
             REVISION=${{ github.sha }}
-          cache-from: type=gha
+          # No shared build cache here: a release is built from scratch.
       - name: Publish versioned chart
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}

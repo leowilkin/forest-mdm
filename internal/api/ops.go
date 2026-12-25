@@ -533,7 +533,8 @@ func registerDevices(a *app.App, r *op.Registry) {
 		})
 
 	op.Register(r, op.Meta{ID: "commands.cancel", Method: "POST", Path: "/commands/{id}/cancel", Tag: "commands", Role: op.Operator,
-		Summary: "Cancel a command that has not reached the device yet"},
+		Summary:     "Cancel a command that has no outcome yet",
+		Description: "A queued command is withdrawn and never reaches the device. A command the device has already taken (status sent) is marked canceled too: Forest stops waiting for it and will not send it again, but the device may already have carried it out, and the command says so. A command that succeeded, failed or expired cannot be canceled."},
 		func(ctx context.Context, in idIn) (*core.Command, error) {
 			if err := a.CancelCommand(ctx, in.ID); err != nil {
 				return nil, err

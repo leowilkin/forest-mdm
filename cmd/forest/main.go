@@ -111,7 +111,13 @@ func serve() error {
 		fmt.Fprintf(os.Stderr, "\n    Forest setup code: %s\n\n", a.SetupCode())
 	}
 
-	httpSrv := &http.Server{Addr: cfg.Addr, Handler: srv, ReadHeaderTimeout: 10 * time.Second}
+	// ReadTimeout bounds how long a client may take to send a request, body
+	// included, so slow uploads cannot hold connections and memory for ever.
+	// The largest legitimate body is an agent check-in with its software list.
+	// There is no WriteTimeout: agents hold a check-in open for up to 50
+	// seconds and downloads of the agent take as long as the link needs.
+	httpSrv := &http.Server{Addr: cfg.Addr, Handler: srv, ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout: 2 * time.Minute, IdleTimeout: 2 * time.Minute}
 	servers := []*http.Server{httpSrv}
 	if addr := os.Getenv("FOREST_METRICS_ADDR"); addr != "" {
 		srv.Metrics = metrics.New(a)

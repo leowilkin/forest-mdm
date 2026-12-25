@@ -437,10 +437,31 @@ func (s *Store) HasQueuedCommands(ctx context.Context, deviceID, channel string)
 
 // FinishCommand records the outcome of a command that is still open.
 func (s *Store) FinishCommand(ctx context.Context, id, status string, result json.RawMessage, errText string) (bool, error) {
-	// An expired command can still be finished: a device that answers late
-	// did what it says it did, and that is worth more than "expired".
-	n, err := s.Exec(ctx, `UPDATE commands SET status = ?, result = ?, error = ?, updated_at = ? WHERE id = ? AND status IN (?, ?, ?)`,
-		status, s.seal(result), s.seal([]byte(errText)), nowMillis(), id, core.CmdQueued, core.CmdSent, core.CmdExpired)
+	// An expired or canceled command can still be finished: a device that
+	// answers late did what it says it did, and that is worth more than
+	// "expired" or "canceled". (A command canceled while still queued is never
+	// handed to a device, so nothing can answer for it.)
+	n, err := s.Exec(ctx, `UPDATE commands SET status = ?, result = ?, error = ?, updated_at = ? WHERE id = ? AND status IN (?, ?, ?, ?)`,
+		status, s.seal(result), s.seal([]byte(errText)), nowMillis(), id, core.CmdQueued, core.CmdSent, core.CmdExpired, core.CmdCanceled)
+	return n == 1, err
+}
+
+// SetSentCommandResult stores a result for a command a device has taken and
+// not answered yet, and leaves the command open. A channel uses it for
+// something the administrator must be able to read even if the device never
+// answers, such as the PIN that unlocks a locked Mac. It reports false when
+// the command is no longer waiting for the device.
+func (s *Store) SetSentCommandResult(ctx context.Context, id string, result json.RawMessage) (bool, error) {
+	n, err := s.Exec(ctx, `UPDATE commands SET result = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		s.seal(result), nowMillis(), id, core.CmdSent)
+	return n == 1, err
+}
+
+// CancelCommand marks a queued or sent command canceled, with a note. It
+// reports false when the command had an outcome already.
+func (s *Store) CancelCommand(ctx context.Context, id, note string) (bool, error) {
+	n, err := s.Exec(ctx, `UPDATE commands SET status = ?, error = ?, updated_at = ? WHERE id = ? AND status IN (?, ?)`,
+		core.CmdCanceled, s.seal([]byte(note)), nowMillis(), id, core.CmdQueued, core.CmdSent)
 	return n == 1, err
 }
 

@@ -477,7 +477,10 @@ function Result({ cmd }: { cmd: Command }) {
   const other = r ? Object.keys(r).filter((k) => k !== "output" && k !== "exit_code") : [];
   return (
     <>
-      {cmd.error ? (
+      {cmd.error && (cmd.status === "canceled" || cmd.status === "expired") ? (
+        // Forest wrote this sentence itself, to say why there is no result.
+        <p className="muted">{cmd.error}</p>
+      ) : cmd.error ? (
         <Note tone="danger" title="The device reported an error">
           <p>{cmd.error}</p>
         </Note>
@@ -541,9 +544,10 @@ export function CommandItem({ cmd, device, defaultOpen }: { cmd: Command; device
           {relativeTime(cmd.created_at)}
           {cmd.created_by ? ` by ${cmd.created_by}` : ""}
         </span>
-        {cmd.status === "queued" ? (
+        {/* A sent command may already be on the device: canceling only stops Forest waiting and re-sending. */}
+        {cmd.status === "queued" || cmd.status === "sent" ? (
           <Button size="sm" variant="ghost" busy={cancel.isPending} blocked={can("operator")} onClick={() => cancel.mutate()}>
-            Cancel
+            {cmd.status === "sent" ? "Stop waiting" : "Cancel"}
           </Button>
         ) : null}
       </div>
