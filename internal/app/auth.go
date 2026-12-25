@@ -85,14 +85,20 @@ func (a *App) CreateUser(ctx context.Context, email, name, role, password string
 
 // CreateFirstAdmin creates the first administrator, guarded by the setup code.
 func (a *App) CreateFirstAdmin(ctx context.Context, code, email, name, password string) (*core.User, error) {
+	code0 := a.SetupCode()
+	// One at a time, so two requests cannot both find the instance empty.
 	a.setupMu.Lock()
-	initialized := a.Initialized(ctx)
-	a.setupMu.Unlock()
-	if initialized {
+	defer a.setupMu.Unlock()
+	if a.Initialized(ctx) {
 		return nil, op.Conflict("this instance is already set up; sign in instead")
 	}
+	key := "setup:" + op.ActorFrom(ctx).IP
+	if a.logins.blocked(key) {
+		return nil, op.Errorf(429, "too_many_attempts", "too many wrong setup codes; wait a few minutes")
+	}
 	norm := func(s string) string { return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(s), "-", "")) }
-	if subtle.ConstantTimeCompare([]byte(norm(code)), []byte(norm(a.SetupCode()))) != 1 {
+	if subtle.ConstantTimeCompare([]byte(norm(code)), []byte(norm(code0))) != 1 {
+		a.logins.fail(key)
 		return nil, op.Invalid("setup_code", "that is not the setup code from the server log")
 	}
 	return a.CreateUser(ctx, email, name, string(op.Admin), password)

@@ -119,7 +119,7 @@ the core only through `*app.App`:
 | `a.Seen(ctx, deviceID, channel)` | the device checked in |
 | `a.ClaimCommands(ctx, deviceID, channel, max)` | take queued commands (marks them sent) |
 | `a.FinishCommand(ctx, id, status, result, errText)` | a command finished |
-| `a.DesiredPolicies(ctx, deviceID, channel)` | the policies to enforce now, with the supported setting keys |
+| `a.DesiredPolicies(ctx, deviceID, channel)` | the policies to enforce now, with the supported setting keys. Each spec is cut down to the settings the channel declares in `Info().Settings` for that platform, so declare every setting you translate or you will not receive it |
 | `a.ReportPolicy(ctx, deviceID, policyID, channel, version, status, detail)` | applied or failed |
 | `a.Unenrolled(ctx, channel, externalID)` | the device left this channel |
 | `a.Setting / a.SetSetting(ctx, key, value, secret)` | channel configuration; `secret` encrypts at rest |
@@ -181,7 +181,16 @@ Run the suite on PostgreSQL with `FOREST_TEST_DATABASE_URL=postgres://...`.
 - People sign in with email and password (argon2id) and get an HttpOnly session
   cookie; state-changing cookie requests must carry `X-Forest-Request`.
 - API and MCP clients use bearer tokens (`fst_...`), stored hashed, with a role.
-- The first administrator can only be created with the setup code from the log.
+- The first administrator can only be created with the setup code from the log
+  (80 random bits unless `FOREST_SETUP_CODE` is set; wrong guesses are limited
+  per address). With several replicas set `FOREST_SETUP_CODE`, because each
+  replica would otherwise print its own.
+- A device has at most one link per channel, and a channel id links to one
+  device; both are database keys, and enrollment is one transaction, so racing
+  enrollments cannot both win.
+- A device is sent only the policy sections its channel enforces.
+- The secret of an enrollment link made for one device is shown to
+  administrators only.
 - Devices authenticate per channel (agent secret, MDM client certificate ...).
   Device-facing endpoints never accept console credentials and vice versa.
 - Secrets at rest are sealed with the instance key (`FOREST_SECRET_KEY`).
