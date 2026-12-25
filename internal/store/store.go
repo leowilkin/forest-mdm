@@ -13,10 +13,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
@@ -229,13 +231,42 @@ type Q interface {
 }
 
 func (s *Store) Exec(ctx context.Context, q string, args ...any) (int64, error) {
-	return exec(ctx, s.connection(ctx), s.rebind(q), args)
+	return exec(ctx, s.connection(ctx), s.rebind(q), cleanArgs(args))
 }
 func (s *Store) Query(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
-	return s.connection(ctx).QueryContext(ctx, s.rebind(q), args...)
+	return s.connection(ctx).QueryContext(ctx, s.rebind(q), cleanArgs(args)...)
 }
 func (s *Store) QueryRow(ctx context.Context, q string, args ...any) *sql.Row {
-	return s.connection(ctx).QueryRowContext(ctx, s.rebind(q), args...)
+	return s.connection(ctx).QueryRowContext(ctx, s.rebind(q), cleanArgs(args)...)
+}
+
+// cleanArgs drops what PostgreSQL refuses in text: NUL bytes and invalid
+// UTF-8. SQLite would store them, and text a device reports (a package name,
+// the error of a script) can hold either, so without this a report could fail
+// on one database for its content alone, every time it is sent again. Doing
+// it here, where every statement passes, keeps the two databases storing the
+// same thing. Binary values are passed as []byte and are left alone.
+func cleanArgs(args []any) []any {
+	var out []any
+	for i, a := range args {
+		s, ok := a.(string)
+		if !ok {
+			if v := reflect.ValueOf(a); v.IsValid() && v.Kind() == reflect.String {
+				s, ok = v.String(), true
+			}
+		}
+		if !ok || (strings.IndexByte(s, 0) < 0 && utf8.ValidString(s)) {
+			continue
+		}
+		if out == nil {
+			out = append([]any(nil), args...)
+		}
+		out[i] = strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", ""), "")
+	}
+	if out == nil {
+		return args
+	}
+	return out
 }
 
 // Tx is a transaction with the same query surface as Store.
@@ -246,13 +277,13 @@ type Tx struct {
 }
 
 func (t *Tx) Exec(ctx context.Context, q string, args ...any) (int64, error) {
-	return exec(ctx, t.tx, t.s.rebind(q), args)
+	return exec(ctx, t.tx, t.s.rebind(q), cleanArgs(args))
 }
 func (t *Tx) Query(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
-	return t.tx.QueryContext(ctx, t.s.rebind(q), args...)
+	return t.tx.QueryContext(ctx, t.s.rebind(q), cleanArgs(args)...)
 }
 func (t *Tx) QueryRow(ctx context.Context, q string, args ...any) *sql.Row {
-	return t.tx.QueryRowContext(ctx, t.s.rebind(q), args...)
+	return t.tx.QueryRowContext(ctx, t.s.rebind(q), cleanArgs(args)...)
 }
 
 func exec(ctx context.Context, q querier, query string, args []any) (int64, error) {

@@ -1154,3 +1154,55 @@ func TestCancelAfterTheDeviceTookTheCommand(t *testing.T) {
 		t.Fatalf("answer after cancel: want succeeded, got %s", out.Status)
 	}
 }
+
+// Text a database cannot hold (PostgreSQL refuses a NUL byte in text) can
+// turn up anywhere a computer reports: a package name, a script's output.
+// It must be stored without it, and must never cut the device off from work.
+func TestReportsWithTextTheDatabaseCannotHold(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"name": "nul"}, &tok)
+	ag := &agentClient{h: h, installID: "install-nul"}
+	if code := ag.enroll(tok.Secret, core.Linux, "box"); code != 200 {
+		t.Fatalf("enroll: %d", code)
+	}
+	var pol core.Policy
+	h.must("POST", "/api/v1/policies", map[string]any{"name": "fw", "spec": map[string]any{"firewall": map[string]any{"enabled": true}}, "group_ids": []string{"all"}}, &pol)
+	var taken, next struct{ ID string }
+	h.must("POST", "/api/v1/devices/"+ag.deviceID+"/commands", map[string]string{"type": "refresh"}, &taken)
+	if resp, _ := ag.checkin(agent.CheckinRequest{}); len(resp.Commands) != 1 {
+		t.Fatalf("the agent should have taken one command, got %d", len(resp.Commands))
+	}
+	h.must("POST", "/api/v1/devices/"+ag.deviceID+"/commands", map[string]string{"type": "refresh"}, &next)
+
+	const odd = "a\x00b"
+	resp, code := ag.checkin(agent.CheckinRequest{
+		Facts:    &core.Facts{Hostname: odd, OSName: odd, OSVersion: odd, Extra: map[string]any{odd: odd}},
+		Software: []core.Software{{Name: odd, Version: odd, Source: odd, BundleID: odd, Vendor: odd}},
+		Results:  []agent.CommandResult{{ID: taken.ID, OK: false, Output: odd, Error: odd}},
+		Policies: []agent.PolicyReport{{ID: pol.ID, Version: 1, OK: false, Detail: odd}},
+	})
+	if code != 200 {
+		t.Fatalf("check-in with odd text: want 200, got %d", code)
+	}
+	if len(resp.Commands) != 1 || resp.Commands[0].ID != next.ID {
+		t.Fatalf("the next command was not handed out: %+v", resp.Commands)
+	}
+	var sw struct{ Items []core.Software }
+	h.must("GET", "/api/v1/devices/"+ag.deviceID+"/software", nil, &sw)
+	if len(sw.Items) != 1 || sw.Items[0].Name != "ab" {
+		t.Fatalf("software: %+v", sw.Items)
+	}
+	// A command's error and result are stored encrypted, which holds anything.
+	var cmd struct{ Status string }
+	h.must("GET", "/api/v1/commands/"+taken.ID, nil, &cmd)
+	if cmd.Status != core.CmdFailed {
+		t.Fatalf("the result was not recorded: %+v", cmd)
+	}
+	var d struct{ Name string }
+	h.must("GET", "/api/v1/devices/"+ag.deviceID, nil, &d)
+	if strings.ContainsRune(d.Name, 0) {
+		t.Fatalf("the device name kept the NUL byte: %q", d.Name)
+	}
+}
