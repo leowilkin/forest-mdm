@@ -13,7 +13,7 @@ export function Tabs({ tabs, value, onChange, label, idBase }: { tabs: TabDef[];
   const refs = useRef<Record<string, HTMLButtonElement | null>>({});
   const onKey = (e: KeyboardEvent) => {
     const i = tabs.findIndex((t) => t.id === value);
-    let j = i;
+    let j: number;
     if (e.key === "ArrowRight") j = (i + 1) % tabs.length;
     else if (e.key === "ArrowLeft") j = (i - 1 + tabs.length) % tabs.length;
     else if (e.key === "Home") j = 0;

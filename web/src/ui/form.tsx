@@ -97,7 +97,7 @@ export function CheckField({ label, help, error, className, ...rest }: Omit<Fiel
 }
 
 /** An on/off switch with a visible label. */
-export function Switch({ checked, onChange, label, disabled, describedBy }: { checked: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean; describedBy?: string }) {
+export function Switch({ checked, onChange, label, disabled, describedBy, hideLabel }: { checked: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean; describedBy?: string; hideLabel?: boolean }) {
   const id = useId();
   return (
     <span className="switch">
@@ -111,7 +111,7 @@ export function Switch({ checked, onChange, label, disabled, describedBy }: { ch
         aria-describedby={describedBy}
         onChange={(e) => onChange(e.target.checked)}
       />
-      <label htmlFor={id} className="switch__label">
+      <label htmlFor={id} className={hideLabel ? "sr-only" : "switch__label"}>
         {label}
       </label>
     </span>

@@ -61,7 +61,7 @@ export function isExternal(href: string): boolean {
   return /^https?:/i.test(href);
 }
 
-const INLINE = /(`[^`\n]+`)|(\*\*(?:[^*]|\*(?!\*))+\*\*)|(\[[^\]\n]+\]\([^)\s]+\))/g;
+const INLINE = /(`[^`\n]+`)|(\*\*(?:[^*]|\*(?!\*))+\*\*)|(\[[^\]\n]+\]\([^)\s]+\))|(\*[^\s*](?:[^*\n]*[^\s*])?\*)/g;
 
 export function renderInline(text: string, keyBase = "i"): ReactNode[] {
   const out: ReactNode[] = [];
@@ -76,6 +76,8 @@ export function renderInline(text: string, keyBase = "i"): ReactNode[] {
       out.push(<code key={key}>{tok.slice(1, -1)}</code>);
     } else if (m[2]) {
       out.push(<strong key={key}>{renderInline(tok.slice(2, -2), key)}</strong>);
+    } else if (m[4]) {
+      out.push(<em key={key}>{renderInline(tok.slice(1, -1), key)}</em>);
     } else {
       const close = tok.indexOf("](");
       const label = tok.slice(1, close);

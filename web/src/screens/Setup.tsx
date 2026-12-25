@@ -8,6 +8,7 @@ import { Icon, Rings } from "../ui/Icon";
 import { Badge, Card, CopyField, ErrorNote, LinkButton, Loading, Note, PageHeader, PlatformTag } from "../ui/core";
 import { GUIDE_STATE, GuideProgress, GuideView, guideIsWaiting, guideProgress } from "../guide/GuideView";
 import { QRCode } from "../guide/QR";
+import { AndroidHeld } from "./AndroidHeld";
 import { NotFound } from "./NotFound";
 
 /** All guides, reloaded every few seconds while any step is waiting for something to happen. */
@@ -206,6 +207,7 @@ export function SetupGuidePage() {
       <Card className="setup__guide">
         <GuideView guide={guide} onChanged={reload} blocked={blocked} headingLevel={2} />
       </Card>
+      {guide.id === "android" && !blocked ? <AndroidHeld onChanged={reload} /> : null}
       {guide.state === "ready" ? (
         <Note tone="success" title="This platform is ready">
           <p>

@@ -4,6 +4,190 @@
  */
 
 export interface paths {
+    "/android/enterprise": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Disconnect the Android Enterprise
+         * @description Stops managing Android devices from this server: every Android device is marked unenrolled in Forest, enrollment codes are deleted at Google and the connection is forgotten. This cannot be undone from Forest. By default the devices themselves are left as they are: they stay tied to the enterprise at Google and keep the last policy they received. Pass remove_devices=true to remove them first, which FACTORY-RESETS every fully managed device and deletes the work profile on every personal device. Forest also asks Google to delete the enterprise, but Google only allows that for some enterprise types; when it refuses, the response says so and the Google account stays bound until you delete the organization yourself at https://play.google.com/work (Admin Settings, Delete Organization). Until then that Google account cannot be used to sign up again, but the enterprise can be reconnected with android.enterprise.adopt.
+         */
+        delete: operations["android.enterprise.unbind"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/android/enterprise/adopt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Connect an Android Enterprise that already exists in the project
+         * @description For moving or restoring a Forest server: if the Google Cloud project already has an Android Enterprise (android.status lists them as available_enterprises), connect to it instead of signing up again. Its devices appear in Forest at the next sync and receive Forest's policies; they are not re-enrolled or erased.
+         */
+        post: operations["android.enterprise.adopt"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/android/enterprise/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Finish connecting an Android Enterprise by hand
+         * @description Normally not needed: Google redirects the browser back to this server after signup and the enterprise is created automatically. Use this only if that redirect did not arrive, with the enterpriseToken from the address Google redirected to. It must follow android.enterprise.signup.
+         */
+        post: operations["android.enterprise.complete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/android/enterprise/signup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start connecting an Android Enterprise
+         * @description Asks Google for a signup link. Open the link, sign in with a Google account that is not already the administrator of another Android Enterprise (not already bound to an EMM) and follow Google's steps. Google then redirects the browser to this server, which finishes creating the enterprise; nothing else has to be called. If the browser cannot reach this server after signup, copy the enterpriseToken value from the address bar and pass it to android.enterprise.complete. The link is single use; calling this again makes a new one. Needs the server address to be set and a service account key to be uploaded.
+         */
+        post: operations["android.enterprise.signup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/android/held/{device}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a held Android device from the enterprise
+         * @description Removes a held device (see android.devices.accept) from the enterprise at Google. This FACTORY-RESETS a fully managed device and deletes the work profile on a personal device. Only held devices can be removed this way; for a device that is in Forest, send it the wipe or unenroll command.
+         */
+        delete: operations["android.devices.remove"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/android/held/{device}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept a held Android device
+         * @description A device that is in the enterprise at Google, enrolled with a Forest enrollment link that no longer works, and that Forest has no record of, is held: it gets no Forest record and no Forest policy. This happens after restoring Forest from a backup older than the enrollment, and it would also happen if someone enrolled with a leaked link after it was revoked. Accept the device only if you recognize it; it then appears in Forest without counting against any enrollment link.
+         */
+        post: operations["android.devices.accept"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/android/service-account": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload the Google Cloud service account key
+         * @description Forest manages Android devices by calling Google's Android Management API as a service account in your own Google Cloud project. This stores that account's JSON key, encrypted. Before saving, Forest calls Google with the key and refuses it if the key is invalid, the Android Management API is not enabled for the project, or the account lacks the Android Management User role, saying which. The key is never returned by any operation. Uploading again replaces the key; while an enterprise is connected the new key must belong to the same project.
+         */
+        post: operations["android.key.upload"];
+        /**
+         * Remove the Google Cloud service account key
+         * @description Deletes the stored key from Forest. Only possible while no Android Enterprise is connected, because without the key Forest could no longer manage its devices. The key keeps working at Google until you delete it there (Google Cloud console, IAM & Admin, Service accounts, Keys).
+         */
+        delete: operations["android.key.delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/android/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Show how Android management is set up
+         * @description Reports the Google Cloud project and service account in use, whether a live call to Google's Android Management API works with the uploaded key, which Android Enterprise is connected, and when devices were last read from Google. Start here when Android devices do not enroll or do not update.
+         */
+        get: operations["android.status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/android/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read Android devices from Google now
+         * @description Forest reads the enterprise's device list from Google about once a minute: new devices are enrolled, inventory and policy results are updated, and devices that are gone are marked unenrolled. This runs that sync immediately and returns what changed, for example right after scanning an enrollment QR code.
+         */
+        post: operations["android.sync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api-tokens": {
         parameters: {
             query?: never;
@@ -816,6 +1000,628 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    "android.enterprise.unbind": {
+        parameters: {
+            query?: {
+                remove_devices?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description devices Google was told to erase or remove the work profile from */
+                        devices_removed: number;
+                        /** @description whether Google deleted the enterprise itself */
+                        deleted_at_google: boolean;
+                        message: string;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "android.enterprise.adopt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description the enterprise to connect, e.g. enterprises/LC0123abcd, from available_enterprises in android.status */
+                    name: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description true when a key is uploaded and an enterprise is connected, so devices can enroll */
+                        ready: boolean;
+                        /** @description the Google Cloud project the uploaded key belongs to */
+                        project_id?: string;
+                        /** @description address of the service account Forest signs in to Google as */
+                        service_account?: string;
+                        /** @description result of a live call to Google with the key; null when no key is uploaded */
+                        key_works: null | boolean;
+                        /** @description what to fix when key_works is false */
+                        key_problem?: string;
+                        /** @description the connected Android Enterprise, e.g. enterprises/LC0123abcd */
+                        enterprise?: string;
+                        enterprise_display_name?: string;
+                        /** @description enterprises that already exist in the project and can be connected with android.enterprise.adopt */
+                        available_enterprises: null | {
+                            /** @description Google's identifier, e.g. enterprises/LC0123abcd */
+                            name: string;
+                            display_name?: string;
+                        }[];
+                        /** @description a signup link was created and Google has not sent the administrator back yet */
+                        signup_pending: boolean;
+                        /** @description devices currently managed through this channel */
+                        devices: number;
+                        /**
+                         * Format: date-time
+                         * @description when the device list was last read from Google
+                         */
+                        last_sync_at: null | string;
+                        last_sync_problem?: string;
+                        /** @description devices in the enterprise that Forest did not enroll because their enrollment link no longer works; settle each with android.devices.accept or android.devices.remove */
+                        held_devices: null | {
+                            /** @description Google's id for the device; pass it to android.devices.accept or android.devices.remove */
+                            id: string;
+                            name: string;
+                            serial?: string;
+                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile) */
+                            mode?: string;
+                            enrolled_at?: string;
+                            reason: string;
+                        }[];
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "android.enterprise.complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description the enterpriseToken value Google added to the address it redirected to after signup */
+                    enterprise_token: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description true when a key is uploaded and an enterprise is connected, so devices can enroll */
+                        ready: boolean;
+                        /** @description the Google Cloud project the uploaded key belongs to */
+                        project_id?: string;
+                        /** @description address of the service account Forest signs in to Google as */
+                        service_account?: string;
+                        /** @description result of a live call to Google with the key; null when no key is uploaded */
+                        key_works: null | boolean;
+                        /** @description what to fix when key_works is false */
+                        key_problem?: string;
+                        /** @description the connected Android Enterprise, e.g. enterprises/LC0123abcd */
+                        enterprise?: string;
+                        enterprise_display_name?: string;
+                        /** @description enterprises that already exist in the project and can be connected with android.enterprise.adopt */
+                        available_enterprises: null | {
+                            /** @description Google's identifier, e.g. enterprises/LC0123abcd */
+                            name: string;
+                            display_name?: string;
+                        }[];
+                        /** @description a signup link was created and Google has not sent the administrator back yet */
+                        signup_pending: boolean;
+                        /** @description devices currently managed through this channel */
+                        devices: number;
+                        /**
+                         * Format: date-time
+                         * @description when the device list was last read from Google
+                         */
+                        last_sync_at: null | string;
+                        last_sync_problem?: string;
+                        /** @description devices in the enterprise that Forest did not enroll because their enrollment link no longer works; settle each with android.devices.accept or android.devices.remove */
+                        held_devices: null | {
+                            /** @description Google's id for the device; pass it to android.devices.accept or android.devices.remove */
+                            id: string;
+                            name: string;
+                            serial?: string;
+                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile) */
+                            mode?: string;
+                            enrolled_at?: string;
+                            reason: string;
+                        }[];
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "android.enterprise.signup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description organization name shown on managed devices; defaults to the organization name set in Forest */
+                    display_name?: string;
+                    /** @description optional: prefills the Google account on Google's signup page */
+                    admin_email?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description open this in a browser and finish Google's signup; Google then sends the browser back to this server */
+                        url: string;
+                        note: string;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "android.devices.remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Done */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "android.devices.accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null | {
+                        /** @description devices Google lists for the enterprise */
+                        devices: number;
+                        /** @description devices that were new to Forest */
+                        enrolled: number;
+                        /** @description known devices whose report had changed */
+                        updated: number;
+                        /** @description devices that are gone from Google and were marked unenrolled */
+                        removed: number;
+                        /** @description devices removed again because their enrollment link was revoked, expired or used up */
+                        rejected: number;
+                        /** @description devices in the enterprise that Forest did not enroll because their enrollment link no longer works and Forest has no record of them; android.status lists them and android.devices.accept or android.devices.remove settles each one */
+                        held: number;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "android.key.upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description the whole content of the service account key file (JSON) downloaded from Google Cloud */
+                    key: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description true when a key is uploaded and an enterprise is connected, so devices can enroll */
+                        ready: boolean;
+                        /** @description the Google Cloud project the uploaded key belongs to */
+                        project_id?: string;
+                        /** @description address of the service account Forest signs in to Google as */
+                        service_account?: string;
+                        /** @description result of a live call to Google with the key; null when no key is uploaded */
+                        key_works: null | boolean;
+                        /** @description what to fix when key_works is false */
+                        key_problem?: string;
+                        /** @description the connected Android Enterprise, e.g. enterprises/LC0123abcd */
+                        enterprise?: string;
+                        enterprise_display_name?: string;
+                        /** @description enterprises that already exist in the project and can be connected with android.enterprise.adopt */
+                        available_enterprises: null | {
+                            /** @description Google's identifier, e.g. enterprises/LC0123abcd */
+                            name: string;
+                            display_name?: string;
+                        }[];
+                        /** @description a signup link was created and Google has not sent the administrator back yet */
+                        signup_pending: boolean;
+                        /** @description devices currently managed through this channel */
+                        devices: number;
+                        /**
+                         * Format: date-time
+                         * @description when the device list was last read from Google
+                         */
+                        last_sync_at: null | string;
+                        last_sync_problem?: string;
+                        /** @description devices in the enterprise that Forest did not enroll because their enrollment link no longer works; settle each with android.devices.accept or android.devices.remove */
+                        held_devices: null | {
+                            /** @description Google's id for the device; pass it to android.devices.accept or android.devices.remove */
+                            id: string;
+                            name: string;
+                            serial?: string;
+                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile) */
+                            mode?: string;
+                            enrolled_at?: string;
+                            reason: string;
+                        }[];
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "android.key.delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Done */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "android.status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description true when a key is uploaded and an enterprise is connected, so devices can enroll */
+                        ready: boolean;
+                        /** @description the Google Cloud project the uploaded key belongs to */
+                        project_id?: string;
+                        /** @description address of the service account Forest signs in to Google as */
+                        service_account?: string;
+                        /** @description result of a live call to Google with the key; null when no key is uploaded */
+                        key_works: null | boolean;
+                        /** @description what to fix when key_works is false */
+                        key_problem?: string;
+                        /** @description the connected Android Enterprise, e.g. enterprises/LC0123abcd */
+                        enterprise?: string;
+                        enterprise_display_name?: string;
+                        /** @description enterprises that already exist in the project and can be connected with android.enterprise.adopt */
+                        available_enterprises: null | {
+                            /** @description Google's identifier, e.g. enterprises/LC0123abcd */
+                            name: string;
+                            display_name?: string;
+                        }[];
+                        /** @description a signup link was created and Google has not sent the administrator back yet */
+                        signup_pending: boolean;
+                        /** @description devices currently managed through this channel */
+                        devices: number;
+                        /**
+                         * Format: date-time
+                         * @description when the device list was last read from Google
+                         */
+                        last_sync_at: null | string;
+                        last_sync_problem?: string;
+                        /** @description devices in the enterprise that Forest did not enroll because their enrollment link no longer works; settle each with android.devices.accept or android.devices.remove */
+                        held_devices: null | {
+                            /** @description Google's id for the device; pass it to android.devices.accept or android.devices.remove */
+                            id: string;
+                            name: string;
+                            serial?: string;
+                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile) */
+                            mode?: string;
+                            enrolled_at?: string;
+                            reason: string;
+                        }[];
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "android.sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null | {
+                        /** @description devices Google lists for the enterprise */
+                        devices: number;
+                        /** @description devices that were new to Forest */
+                        enrolled: number;
+                        /** @description known devices whose report had changed */
+                        updated: number;
+                        /** @description devices that are gone from Google and were marked unenrolled */
+                        removed: number;
+                        /** @description devices removed again because their enrollment link was revoked, expired or used up */
+                        rejected: number;
+                        /** @description devices in the enterprise that Forest did not enroll because their enrollment link no longer works and Forest has no record of them; android.status lists them and android.devices.accept or android.devices.remove settles each one */
+                        held: number;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
     "api_tokens.list": {
         parameters: {
             query?: never;
@@ -1378,6 +2184,10 @@ export interface operations {
                             updated_at: null | string;
                             /** Format: date-time */
                             expires_at: null | string;
+                            /** @description read-only: the payload exists but your role may not read it */
+                            payload_hidden?: boolean;
+                            /** @description read-only: the result exists but your role may not read it */
+                            result_hidden?: boolean;
                         })[];
                         /** @description number of matching items before limit and offset */
                         total: number;
@@ -1448,6 +2258,10 @@ export interface operations {
                             updated_at: null | string;
                             /** Format: date-time */
                             expires_at: null | string;
+                            /** @description read-only: the payload exists but your role may not read it */
+                            payload_hidden?: boolean;
+                            /** @description read-only: the result exists but your role may not read it */
+                            result_hidden?: boolean;
                         })[];
                         /** @description device id to the reason it was skipped */
                         skipped: {
@@ -1511,6 +2325,10 @@ export interface operations {
                         updated_at: null | string;
                         /** Format: date-time */
                         expires_at: null | string;
+                        /** @description read-only: the payload exists but your role may not read it */
+                        payload_hidden?: boolean;
+                        /** @description read-only: the result exists but your role may not read it */
+                        result_hidden?: boolean;
                     };
                 };
             };
@@ -1569,6 +2387,10 @@ export interface operations {
                         updated_at: null | string;
                         /** Format: date-time */
                         expires_at: null | string;
+                        /** @description read-only: the payload exists but your role may not read it */
+                        payload_hidden?: boolean;
+                        /** @description read-only: the result exists but your role may not read it */
+                        result_hidden?: boolean;
                     };
                 };
             };
@@ -2108,6 +2930,10 @@ export interface operations {
                         updated_at: null | string;
                         /** Format: date-time */
                         expires_at: null | string;
+                        /** @description read-only: the payload exists but your role may not read it */
+                        payload_hidden?: boolean;
+                        /** @description read-only: the result exists but your role may not read it */
+                        result_hidden?: boolean;
                     };
                 };
             };
@@ -3290,6 +4116,8 @@ export interface operations {
                                     run: string;
                                     /** @description 0 runs once per change */
                                     interval_minutes?: number;
+                                    /** @description read-only: only administrators can read the script text */
+                                    hidden?: boolean;
                                 }[];
                                 custom?: null | {
                                     /** @description complete .mobileconfig documents (XML) */
@@ -3458,6 +4286,8 @@ export interface operations {
                             run: string;
                             /** @description 0 runs once per change */
                             interval_minutes?: number;
+                            /** @description read-only: only administrators can read the script text */
+                            hidden?: boolean;
                         }[];
                         custom?: null | {
                             /** @description complete .mobileconfig documents (XML) */
@@ -3599,6 +4429,8 @@ export interface operations {
                                 run: string;
                                 /** @description 0 runs once per change */
                                 interval_minutes?: number;
+                                /** @description read-only: only administrators can read the script text */
+                                hidden?: boolean;
                             }[];
                             custom?: null | {
                                 /** @description complete .mobileconfig documents (XML) */
@@ -3775,6 +4607,8 @@ export interface operations {
                                 run: string;
                                 /** @description 0 runs once per change */
                                 interval_minutes?: number;
+                                /** @description read-only: only administrators can read the script text */
+                                hidden?: boolean;
                             }[];
                             custom?: null | {
                                 /** @description complete .mobileconfig documents (XML) */
@@ -3981,6 +4815,8 @@ export interface operations {
                             run: string;
                             /** @description 0 runs once per change */
                             interval_minutes?: number;
+                            /** @description read-only: only administrators can read the script text */
+                            hidden?: boolean;
                         }[];
                         custom?: null | {
                             /** @description complete .mobileconfig documents (XML) */
@@ -4122,6 +4958,8 @@ export interface operations {
                                 run: string;
                                 /** @description 0 runs once per change */
                                 interval_minutes?: number;
+                                /** @description read-only: only administrators can read the script text */
+                                hidden?: boolean;
                             }[];
                             custom?: null | {
                                 /** @description complete .mobileconfig documents (XML) */
@@ -4542,6 +5380,10 @@ export interface operations {
                             updated_at: null | string;
                             /** Format: date-time */
                             expires_at: null | string;
+                            /** @description read-only: the payload exists but your role may not read it */
+                            payload_hidden?: boolean;
+                            /** @description read-only: the result exists but your role may not read it */
+                            result_hidden?: boolean;
                         })[];
                         skipped: {
                             [key: string]: string;

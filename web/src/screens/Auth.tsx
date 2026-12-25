@@ -130,7 +130,8 @@ export function Welcome() {
     if (Object.keys(local).length) return;
     setBusy(true);
     try {
-      await api.createAdmin({ setup_code: v.setup_code.trim(), email: v.email.trim(), name: v.name.trim() || undefined, password: v.password });
+      // The server ignores dashes and capitals; spaces from a careless paste are dropped here.
+      await api.createAdmin({ setup_code: v.setup_code.replace(/\s+/g, ""), email: v.email.trim(), name: v.name.trim() || undefined, password: v.password });
       await Promise.all([qc.invalidateQueries({ queryKey: ["setup-status"] }), qc.invalidateQueries({ queryKey: ["me"] })]);
       navigate("/setup", { replace: true });
     } catch (err) {

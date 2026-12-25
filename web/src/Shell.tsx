@@ -17,6 +17,8 @@ interface NavItem {
   icon: IconName;
   end?: boolean;
   admin?: boolean;
+  /** Not shown to viewers: the API refuses them the whole section. */
+  operator?: boolean;
   keywords?: string;
 }
 
@@ -25,7 +27,7 @@ const MAIN: NavItem[] = [
   { to: "/devices", label: "Devices", icon: "device", keywords: "computers phones fleet" },
   { to: "/groups", label: "Groups", icon: "group" },
   { to: "/policies", label: "Policies", icon: "shield", keywords: "settings compliance rules" },
-  { to: "/scripts", label: "Scripts", icon: "terminal" },
+  { to: "/scripts", label: "Scripts", icon: "terminal", operator: true },
   { to: "/software", label: "Software", icon: "box", keywords: "apps packages inventory" },
   { to: "/commands", label: "Commands", icon: "list", keywords: "history actions" },
 ];
@@ -49,6 +51,7 @@ function Nav({ onNavigate, onSearch }: { onNavigate?: () => void; onSearch: () =
   const instance = guides.data?.items.find((g) => g.id === "instance");
   const setup = instance && instance.state !== "ready" ? guideProgress(instance) : null;
   const isAdmin = roleAllows(me?.role, "admin");
+  const isOperator = roleAllows(me?.role, "operator");
 
   const link = (it: NavItem) => (
     <li key={it.to}>
@@ -79,7 +82,7 @@ function Nav({ onNavigate, onSearch }: { onNavigate?: () => void; onSearch: () =
         <kbd aria-hidden="true">{navigator.platform?.startsWith("Mac") ? "⌘K" : "Ctrl K"}</kbd>
       </button>
       <nav aria-label="Main">
-        <ul className="nav__list">{MAIN.map(link)}</ul>
+        <ul className="nav__list">{MAIN.filter((it) => !it.operator || isOperator).map(link)}</ul>
         <ul className="nav__list nav__list--second">{ADMIN.filter((it) => !it.admin || isAdmin).map(link)}</ul>
       </nav>
       <div className="nav__foot">
@@ -124,6 +127,7 @@ function Palette({ onClose }: { onClose: () => void }) {
   const needle = q.trim().toLowerCase();
   const screens = [...MAIN, ...ADMIN]
     .filter((it) => !it.admin || roleAllows(me?.role, "admin"))
+    .filter((it) => !it.operator || roleAllows(me?.role, "operator"))
     .filter((it) => !needle || it.label.toLowerCase().includes(needle) || (it.keywords ?? "").includes(needle));
   const devs = needle ? (devices.data?.items ?? []) : [];
   const results = [

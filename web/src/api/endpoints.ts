@@ -87,5 +87,10 @@ export const api = {
   createApiToken: (b: Body<"api_tokens.create">) => send<T.NewApiToken>("POST", "/api-tokens", b),
   deleteApiToken: (tokenId: string) => send<void>("DELETE", `/api-tokens/${id(tokenId)}`),
 
+  // The Android channel's own operations, used by the held-devices panel on its setup page.
+  androidStatus: () => get<Ok<"android.status">>("/android/status"),
+  androidAcceptHeld: (device: string) => send<Ok<"android.devices.accept">>("POST", `/android/held/${id(device)}/accept`),
+  androidRemoveHeld: (device: string) => send<void>("DELETE", `/android/held/${id(device)}`),
+
   audit: (q: Query<"audit.list"> = {}) => page<Item<"audit.list">>("/audit", q),
 };

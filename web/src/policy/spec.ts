@@ -33,6 +33,8 @@ export interface ScriptForm {
   interpreter: string;
   run: string;
   interval_minutes: string;
+  /** The server withheld the script text from this role. It exists and must not be overwritten. */
+  hidden: boolean;
 }
 
 export interface CspForm {
@@ -88,7 +90,7 @@ export function emptyWifi(): WifiForm {
   return { ssid: "", security: "wpa2", password: "", stored: false, hidden: false, auto_join: true };
 }
 export function emptyScript(): ScriptForm {
-  return { name: "", platforms: [], interpreter: "", run: "", interval_minutes: "" };
+  return { name: "", platforms: [], interpreter: "", run: "", interval_minutes: "", hidden: false };
 }
 export function emptyCsp(): CspForm {
   return { loc_uri: "", format: "", data: "" };
@@ -160,8 +162,9 @@ export function specToForm(spec: PolicySpec): PolicyForm {
       name: x.name,
       platforms: arr(x.platforms),
       interpreter: x.interpreter ?? "",
-      run: x.run,
+      run: x.run ?? "",
       interval_minutes: num(x.interval_minutes),
+      hidden: Boolean(x.hidden),
     })),
     custom: {
       redacted: Boolean(c?.redacted),
@@ -267,6 +270,7 @@ export function formToSpec(form: PolicyForm): SpecResult {
   const scripts = form.scripts
     .filter((s) => s.name.trim() !== "" || s.run.trim() !== "")
     .map((s) => {
+      // "hidden" is read-only and never sent; a form with hidden scripts is not saved at all (see withheld).
       const out: NonNullable<PolicySpec["scripts"]>[number] = { name: s.name.trim(), run: s.run };
       if (s.platforms.length) out.platforms = s.platforms;
       if (s.interpreter) out.interpreter = s.interpreter;
@@ -310,6 +314,15 @@ export function formToSpec(form: PolicyForm): SpecResult {
   return { spec, errors };
 }
 
+/**
+ * True when the server kept part of the policy from this role (custom payloads
+ * or script text). Such a form shows what it can and must never be saved:
+ * sending it back would erase the parts that were withheld.
+ */
+export function withheld(form: PolicyForm): boolean {
+  return form.custom.redacted || form.scripts.some((s) => s.hidden);
+}
+
 /** How many settings a form manages, for the summary next to the save button. */
 export function countManaged(form: PolicyForm): number {
   let n = 0;
@@ -317,7 +330,7 @@ export function countManaged(form: PolicyForm): number {
   n += Object.values(form.restrictions).filter((v) => v !== "unmanaged").length;
   if (form.wifi.some((w) => w.ssid.trim())) n++;
   if (form.apps.required.some((a) => a.id.trim()) || form.apps.blocked.some((a) => a.id.trim())) n++;
-  if (form.scripts.some((s) => s.run.trim())) n++;
+  if (form.scripts.some((s) => s.run.trim() || s.hidden)) n++;
   const c = form.custom;
   if (c.redacted || c.apple_mobileconfig.some((x) => x.trim()) || c.apple_declarations.some((x) => x.trim()) || c.windows_csp.some((x) => x.loc_uri.trim()) || c.android_policy.trim()) n++;
   return n;

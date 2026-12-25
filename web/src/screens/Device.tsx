@@ -592,7 +592,7 @@ export function DevicePage() {
   ];
 
   const have = new Set(arr(device.channels).map((c) => c.channel));
-  const missing = (channels.data?.items ?? []).filter((c) => arr(c.platforms).includes(device.platform as never) && !have.has(c.id));
+  const missing = (channels.data?.items ?? []).filter((c) => c.ready && arr(c.platforms).includes(device.platform as never) && !have.has(c.id));
 
   return (
     <>
@@ -705,7 +705,7 @@ export function DevicePage() {
           try {
             await api.deleteDevice(device.id);
           } catch (e) {
-            throw new Error(messageOf(e));
+            throw new Error(messageOf(e), { cause: e });
           }
           toast.ok(`Deleted ${device.name}`);
           await qc.invalidateQueries({ queryKey: ["devices"] });

@@ -22,7 +22,7 @@ export const COMMANDS: Record<string, CommandInfo> = {
   lost_mode_on: { label: "Turn on Lost Mode", description: "Locks the device and shows a message with how to return it.", icon: "pin", form: true },
   lost_mode_off: { label: "Turn off Lost Mode", description: "Unlocks the device from Lost Mode.", icon: "pin" },
   locate: { label: "Locate", description: "Asks the device for its location.", icon: "pin" },
-  clear_passcode: { label: "Clear passcode", description: "Removes the passcode so the person can set a new one.", icon: "key" },
+  clear_passcode: { label: "Clear passcode", description: "Removes the passcode so the person can set a new one, or replaces it with one you choose.", icon: "key", form: true },
   install_app: { label: "Install an app", description: "Installs an app on the device.", icon: "box", form: true },
   raw: { label: "Send a native command", description: "Passes a channel-native command through untouched.", icon: "code", form: true },
   unenroll: { label: "Unenroll", description: "Removes management from the device. Its record and history stay in Forest.", icon: "unlink", danger: true },

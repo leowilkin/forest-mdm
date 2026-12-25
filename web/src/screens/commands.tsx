@@ -13,7 +13,7 @@ import { formatDateTime, plural, relativeTime } from "../lib/format";
 import { roleAllows, useCan, useRole } from "../session";
 import { ConfirmDialog, Dialog } from "../ui/Dialog";
 import { Icon } from "../ui/Icon";
-import { Badge, Button, Note, RawDisclosure, cx } from "../ui/core";
+import { Badge, Button, CopyField, Note, RawDisclosure, cx } from "../ui/core";
 import { Segmented, SelectField, TextArea, TextField } from "../ui/form";
 import { useToast } from "../ui/Toast";
 import { DeviceRef, asRecord } from "./shared";
@@ -38,7 +38,7 @@ const INTERPRETERS = [
 
 interface Target {
   /** One device (sent with devices.command) or several (commands.bulk). */
-  devices: Pick<Device, "id" | "name">[];
+  devices: (Pick<Device, "id" | "name"> & Partial<Pick<Device, "platform" | "facts">>)[];
 }
 
 function targetText(devices: Target["devices"]): string {
@@ -83,6 +83,8 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
   const role = useRole();
   const isAdmin = roleAllows(role, "admin");
   const [result, setResult] = useState<BulkResult | null>(null);
+  /** A passcode the admin just set. The server never shows it again, so it is shown once from what was typed. */
+  const [reveal, setReveal] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fields, setFields] = useState<Record<string, string>>({});
@@ -92,6 +94,7 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
 
   useEffect(() => {
     setResult(null);
+    setReveal(null);
     setError(null);
     setBusy(false);
     setFields({});
@@ -112,6 +115,7 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
     onClose();
   };
   const send = useSend(devices, done);
+  const sendQuiet = useSend(devices, () => undefined);
 
   if (!type) return null;
 
@@ -123,32 +127,61 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
     );
   }
 
+  if (reveal !== null) {
+    return (
+      <Dialog open onClose={onClose} title={`New passcode for ${who}`} size="sm" footer={<Button variant="primary" onClick={onClose}>I have noted it</Button>}>
+        <p>The command is on its way. Once the device has it, this passcode unlocks it:</p>
+        <CopyField label="New passcode" value={reveal} />
+        <Note tone="warning">
+          <p>Write it down or pass it on now. Forest does not show it again, not even to you.</p>
+        </Note>
+      </Dialog>
+    );
+  }
+
   const f = (k: string) => fields[k] ?? "";
   const set = (k: string) => (e: { target: { value: string } }) => setFields((cur) => ({ ...cur, [k]: e.target.value }));
 
   // ---- simple commands: say what will happen, then send ----
   if (!info?.form) {
     const wipe = type === "wipe";
+    const one = devices.length === 1 ? devices[0] : undefined;
+    // A fully managed Android device can only leave management by being erased.
+    const erases = type === "unenroll" && one?.platform === "android" && one.facts?.supervised === true;
+    const profile = one?.platform === "android" && one.facts?.supervised === false;
     return (
       <ConfirmDialog
         open
         onClose={onClose}
         title={`${label} ${devices.length === 1 ? devices[0].name : who}?`}
-        confirmLabel={wipe ? "Wipe this device" : type === "unenroll" ? "Unenroll" : label}
+        confirmLabel={wipe ? (profile ? "Remove the work profile" : "Wipe this device") : erases ? "Unenroll and erase" : type === "unenroll" ? "Unenroll" : label}
         danger={info?.danger}
-        typeToConfirm={wipe ? devices[0]?.name : undefined}
-        typeLabel={wipe ? `Type the device name (${devices[0]?.name}) to confirm` : undefined}
-        onConfirm={() => send(type)}
+        typeToConfirm={wipe || erases ? devices[0]?.name : undefined}
+        typeLabel={wipe || erases ? `Type the device name (${devices[0]?.name}) to confirm` : undefined}
+        onConfirm={() => send(type, erases ? { erase: true } : undefined)}
       >
         <p>{info?.description ?? `Sends the ${type} command.`}</p>
-        {wipe ? (
+        {wipe && profile ? (
+          <Note tone="danger">
+            <p>
+              <strong>{devices[0]?.name}</strong> is a personal device with a work profile. The work profile and everything in it will be removed. Personal apps and data are not touched; Forest cannot erase the whole phone. This cannot be
+              undone.
+            </p>
+          </Note>
+        ) : wipe ? (
           <Note tone="danger">
             <p>
               Everything on <strong>{devices[0]?.name}</strong> will be erased. This cannot be undone or canceled once the device receives it.
             </p>
           </Note>
         ) : null}
-        {type === "unenroll" ? (
+        {erases ? (
+          <Note tone="danger">
+            <p>
+              <strong>{devices[0]?.name}</strong> is a fully managed Android device. It can only leave management by being erased, so unenrolling it factory-resets it. This cannot be undone.
+            </p>
+          </Note>
+        ) : type === "unenroll" ? (
           <p>
             <strong>{devices[0]?.name}</strong> will stop being managed: policies are removed and it no longer accepts commands. To manage it again it has to be enrolled again.
           </p>
@@ -160,11 +193,27 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
 
   // ---- commands with options ----
   let body: React.ReactNode = null;
-  let build: () => { payload?: unknown; scriptId?: string } | string = () => ({});
+  let build: () => { payload?: unknown; scriptId?: string; reveal?: string } | string = () => ({});
 
   if (type === "message") {
     body = <TextArea label="Message" value={f("text")} onChange={set("text")} rows={3} autoFocus help="Shown on the screen of the device." />;
     build = () => (f("text").trim() ? { payload: { text: f("text").trim() } } : "Write the message to show.");
+  } else if (type === "clear_passcode") {
+    const canSet = devices.every((d) => d.platform === "android");
+    body = !canSet ? (
+      <p>The passcode is removed and the person chooses a new one the next time they use the device.</p>
+    ) : (
+      <TextField
+        label="New passcode"
+        optional
+        value={f("new_passcode")}
+        onChange={set("new_passcode")}
+        autoComplete="off"
+        className="input--mono"
+        help="Leave empty to remove the passcode. If you set one, Forest shows it to you once after sending and never again."
+      />
+    );
+    build = () => (f("new_passcode") ? { payload: { new_passcode: f("new_passcode") }, reveal: f("new_passcode") } : {});
   } else if (type === "lost_mode_on") {
     body = (
       <>
@@ -288,6 +337,10 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
         const r = await api.runScript(built.scriptId, { device_ids: devices.map((d) => d.id), timeout_seconds: built.payload as number | undefined });
         await qc.invalidateQueries({ queryKey: ["commands"] });
         done(r as BulkResult);
+      } else if (built.reveal) {
+        const typed = built.reveal;
+        await sendQuiet(type, built.payload);
+        setReveal(typed);
       } else {
         await send(type, built.payload);
       }
@@ -323,6 +376,7 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
 // ---- results ----
 
 function Payload({ cmd }: { cmd: Command }) {
+  if (cmd.payload_hidden) return <p className="cmd__hidden">What was sent is hidden for your role.</p>;
   const p = asRecord(cmd.payload);
   if (!p) return cmd.payload !== undefined && cmd.payload !== null ? <RawDisclosure data={cmd.payload} label="View what was sent" /> : null;
   if (cmd.type === "run_script" && typeof p.script === "string") {
@@ -353,10 +407,25 @@ function Payload({ cmd }: { cmd: Command }) {
       </div>
     );
   }
+  if (cmd.type === "clear_passcode") {
+    return <p className="muted">{p.new_passcode ? "A new passcode was set. Forest does not keep it readable." : "The passcode was removed."}</p>;
+  }
   return <RawDisclosure data={cmd.payload} label="View what was sent" />;
 }
 
 function Result({ cmd }: { cmd: Command }) {
+  if (cmd.result_hidden) {
+    return (
+      <>
+        {cmd.error ? (
+          <Note tone="danger" title="The device reported an error">
+            <p>{cmd.error}</p>
+          </Note>
+        ) : null}
+        <p className="cmd__hidden">The result is hidden for your role.</p>
+      </>
+    );
+  }
   const r = asRecord(cmd.result);
   const output = r && typeof r.output === "string" ? r.output : "";
   const exit = r && typeof r.exit_code === "number" ? r.exit_code : null;
