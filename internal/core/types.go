@@ -269,6 +269,9 @@ type Command struct {
 	CreatedAt Time            `json:"created_at"`
 	UpdatedAt Time            `json:"updated_at"`
 	ExpiresAt Time            `json:"expires_at"`
+	// Output only: set when the caller's role may not read that part.
+	PayloadHidden bool `json:"payload_hidden,omitempty" jsonschema:"read-only: the payload exists but your role may not read it"`
+	ResultHidden  bool `json:"result_hidden,omitempty" jsonschema:"read-only: the result exists but your role may not read it"`
 }
 
 // ScriptPayload is the payload of a run_script command.

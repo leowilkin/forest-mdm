@@ -119,6 +119,8 @@ type PolicyScript struct {
 	Interpreter     string     `json:"interpreter,omitempty"`
 	Run             string     `json:"run"`
 	IntervalMinutes int        `json:"interval_minutes,omitempty" jsonschema:"0 runs once per change"`
+	// Hidden is output only: the script text exists but the caller's role may not read it.
+	Hidden bool `json:"hidden,omitempty" jsonschema:"read-only: only administrators can read the script text"`
 }
 
 // CustomPolicy is the escape hatch: native payloads passed through untouched.
@@ -237,8 +239,8 @@ func (s PolicySpec) Only(settings []string) PolicySpec {
 
 // ForReading returns a copy of the spec that is safe to return from the API:
 // Wi-Fi passwords are never sent back (PasswordSet says one is stored), and
-// custom native payloads, which often embed credentials, are withheld unless
-// the caller is an administrator.
+// custom native payloads and script text, which often embed credentials, are
+// withheld unless the caller is an administrator.
 func (s PolicySpec) ForReading(admin bool) PolicySpec {
 	if len(s.WiFi) > 0 {
 		nets := make([]WiFiNetwork, len(s.WiFi))
@@ -250,6 +252,14 @@ func (s PolicySpec) ForReading(admin bool) PolicySpec {
 	}
 	if s.Custom != nil && !admin {
 		s.Custom = &CustomPolicy{Redacted: true}
+	}
+	if len(s.Scripts) > 0 && !admin {
+		scripts := make([]PolicyScript, len(s.Scripts))
+		for i, x := range s.Scripts {
+			x.Run, x.Hidden = "", true
+			scripts[i] = x
+		}
+		s.Scripts = scripts
 	}
 	return s
 }
@@ -271,6 +281,9 @@ func (s *PolicySpec) KeepSecrets(old *PolicySpec) {
 	}
 	if s.Custom != nil {
 		s.Custom.Redacted = false
+	}
+	for i := range s.Scripts {
+		s.Scripts[i].Hidden = false
 	}
 }
 
