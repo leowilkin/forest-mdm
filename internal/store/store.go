@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
@@ -60,8 +61,9 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 			}
 		}
 		q := url.Values{}
-		q.Add("_pragma", "journal_mode(WAL)")
+		// busy_timeout first, so the other pragmas wait for a lock instead of failing.
 		q.Add("_pragma", "busy_timeout(10000)")
+		q.Add("_pragma", "journal_mode(WAL)")
 		q.Add("_pragma", "foreign_keys(1)")
 		q.Add("_pragma", "synchronous(NORMAL)")
 		q.Set("_txlock", "immediate")
@@ -74,10 +76,25 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 			s.db.SetMaxOpenConns(8)
 		}
 	}
-	if err := s.db.PingContext(ctx); err != nil {
+	// Switching a new SQLite file to WAL needs the file to itself for a moment
+	// and does not wait for a lock, so a second process opening it at the same
+	// instant is told "busy". Trying again is all it takes.
+	for wait := 20 * time.Millisecond; ; wait *= 2 {
+		err = s.db.PingContext(ctx)
+		if err == nil || s.postgres || wait > 3*time.Second || !strings.Contains(err.Error(), "SQLITE_BUSY") {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
+	}
+	if err != nil {
+		s.db.Close()
 		return nil, fmt.Errorf("database: %w", err)
 	}
 	if err := s.migrate(ctx); err != nil {
+		s.db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return s, nil
@@ -95,8 +112,27 @@ func (s *Store) Driver() string {
 	return "sqlite"
 }
 
+// migrate applies pending migrations. Several processes may start against
+// one database at the same moment (replicas of a deployment), so each step
+// runs in a transaction only one of them can be in: an advisory lock on
+// PostgreSQL, the write lock of an immediate transaction on SQLite. Whoever
+// comes second finds the migration recorded and skips it.
 func (s *Store) migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)`); err != nil {
+	locked := func(fn func(tx *Tx) error) error {
+		return s.Tx(ctx, func(tx *Tx) error {
+			if s.postgres {
+				if _, err := tx.tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7203366115)`); err != nil {
+					return err
+				}
+			}
+			return fn(tx)
+		})
+	}
+	err := locked(func(tx *Tx) error {
+		_, err := tx.tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)`)
+		return err
+	})
+	if err != nil {
 		return err
 	}
 	names, err := fs.Glob(migrations, "migrations/*.sql")
@@ -106,13 +142,6 @@ func (s *Store) migrate(ctx context.Context) error {
 	sort.Strings(names)
 	for _, name := range names {
 		base := filepath.Base(name)
-		var n int
-		if err := s.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE name = ?`, base).Scan(&n); err != nil {
-			return err
-		}
-		if n > 0 {
-			continue
-		}
 		body, err := migrations.ReadFile(name)
 		if err != nil {
 			return err
@@ -121,7 +150,14 @@ func (s *Store) migrate(ctx context.Context) error {
 		if s.postgres {
 			sqlText = strings.ReplaceAll(sqlText, " BLOB", " BYTEA")
 		}
-		err = s.Tx(ctx, func(tx *Tx) error {
+		err = locked(func(tx *Tx) error {
+			var n int
+			if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE name = ?`, base).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				return nil
+			}
 			for _, stmt := range splitStatements(sqlText) {
 				if _, err := tx.tx.ExecContext(ctx, stmt); err != nil {
 					return fmt.Errorf("%s: %w\n%s", base, err, stmt)
