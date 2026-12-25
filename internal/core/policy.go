@@ -7,7 +7,8 @@ import "encoding/json"
 // the sections they can enforce and report the rest as unsupported, so the
 // console can show honestly what applies where.
 //
-// When you add a setting here, also add it to PolicySettings below so that
+// When you add a setting here, also add it to PolicySettings, UsedSettings
+// and Only below (TestPolicySettingsStayInSync checks all three) so that
 // channels can declare support for it.
 type PolicySpec struct {
 	Passcode       *PasscodePolicy       `json:"passcode,omitempty"`
@@ -146,6 +147,92 @@ var PolicySettings = []string{
 	"restrictions.factory_reset", "restrictions.add_accounts", "restrictions.developer_options",
 	"restrictions.tethering", "restrictions.voice_assistant", "restrictions.remove_management",
 	"custom.apple_mobileconfig", "custom.apple_declarations", "custom.windows_csp", "custom.android_policy",
+}
+
+// Only returns a copy of the spec holding just the named settings (keys from
+// PolicySettings). Channels are handed specs cut down this way, so a device
+// never receives sections its channel does not enforce: no Wi-Fi passwords for
+// a channel that cannot join networks, no other platform's custom payloads.
+func (s PolicySpec) Only(settings []string) PolicySpec {
+	var out PolicySpec
+	var r Restrictions
+	var c CustomPolicy
+	hasR, hasC := false, false
+	for _, k := range settings {
+		switch k {
+		case "passcode":
+			out.Passcode = s.Passcode
+		case "disk_encryption":
+			out.DiskEncryption = s.DiskEncryption
+		case "firewall":
+			out.Firewall = s.Firewall
+		case "screen_lock":
+			out.ScreenLock = s.ScreenLock
+		case "os_updates":
+			out.OSUpdates = s.OSUpdates
+		case "wifi":
+			out.WiFi = s.WiFi
+		case "apps":
+			out.Apps = s.Apps
+		case "kiosk":
+			out.Kiosk = s.Kiosk
+		case "scripts":
+			out.Scripts = s.Scripts
+		}
+		if s.Restrictions != nil {
+			hasR = true
+			switch k {
+			case "restrictions.camera":
+				r.Camera = s.Restrictions.Camera
+			case "restrictions.screenshots":
+				r.Screenshots = s.Restrictions.Screenshots
+			case "restrictions.app_store":
+				r.AppStore = s.Restrictions.AppStore
+			case "restrictions.unknown_sources":
+				r.UnknownSources = s.Restrictions.UnknownSources
+			case "restrictions.usb_storage":
+				r.USBStorage = s.Restrictions.USBStorage
+			case "restrictions.bluetooth":
+				r.Bluetooth = s.Restrictions.Bluetooth
+			case "restrictions.airdrop":
+				r.AirDrop = s.Restrictions.AirDrop
+			case "restrictions.cloud_backup":
+				r.CloudBackup = s.Restrictions.CloudBackup
+			case "restrictions.factory_reset":
+				r.FactoryReset = s.Restrictions.FactoryReset
+			case "restrictions.add_accounts":
+				r.AddAccounts = s.Restrictions.AddAccounts
+			case "restrictions.developer_options":
+				r.DeveloperOptions = s.Restrictions.DeveloperOptions
+			case "restrictions.tethering":
+				r.Tethering = s.Restrictions.Tethering
+			case "restrictions.voice_assistant":
+				r.VoiceAssistant = s.Restrictions.VoiceAssistant
+			case "restrictions.remove_management":
+				r.RemoveManagement = s.Restrictions.RemoveManagement
+			}
+		}
+		if s.Custom != nil {
+			hasC = true
+			switch k {
+			case "custom.apple_mobileconfig":
+				c.AppleMobileconfig = s.Custom.AppleMobileconfig
+			case "custom.apple_declarations":
+				c.AppleDeclarations = s.Custom.AppleDeclarations
+			case "custom.windows_csp":
+				c.WindowsCSP = s.Custom.WindowsCSP
+			case "custom.android_policy":
+				c.AndroidPolicy = s.Custom.AndroidPolicy
+			}
+		}
+	}
+	if hasR && r != (Restrictions{}) {
+		out.Restrictions = &r
+	}
+	if hasC && (len(c.AppleMobileconfig) > 0 || len(c.AppleDeclarations) > 0 || len(c.WindowsCSP) > 0 || len(c.AndroidPolicy) > 0) {
+		out.Custom = &c
+	}
+	return out
 }
 
 // ForReading returns a copy of the spec that is safe to return from the API:

@@ -393,11 +393,11 @@ func (s *Store) FinishCommand(ctx context.Context, id, status string, result jso
 
 // ---- enrollment tokens ----
 
-const tokenCols = `id, name, secret, group_id, max_uses, uses, revoked, expires_at, created_by, created_at`
+const tokenCols = `id, name, secret, group_id, device_id, max_uses, uses, revoked, expires_at, created_by, created_at`
 
 func scanToken(sc scanner) (*core.EnrollmentToken, error) {
 	var t core.EnrollmentToken
-	return &t, sc.Scan(&t.ID, &t.Name, &t.Secret, &t.GroupID, &t.MaxUses, &t.Uses, &t.Revoked, &t.ExpiresAt, &t.CreatedBy, &t.CreatedAt)
+	return &t, sc.Scan(&t.ID, &t.Name, &t.Secret, &t.GroupID, &t.DeviceID, &t.MaxUses, &t.Uses, &t.Revoked, &t.ExpiresAt, &t.CreatedBy, &t.CreatedAt)
 }
 
 func (s *Store) EnrollmentTokens(ctx context.Context) ([]*core.EnrollmentToken, error) {
@@ -416,8 +416,8 @@ func (s *Store) EnrollmentTokenBySecret(ctx context.Context, secret string) (*co
 }
 
 func (s *Store) InsertEnrollmentToken(ctx context.Context, t *core.EnrollmentToken) error {
-	_, err := s.Exec(ctx, `INSERT INTO enrollment_tokens (`+tokenCols+`) VALUES (`+placeholders(10)+`)`,
-		t.ID, t.Name, t.Secret, t.GroupID, t.MaxUses, t.Uses, t.Revoked, t.ExpiresAt, t.CreatedBy, t.CreatedAt)
+	_, err := s.Exec(ctx, `INSERT INTO enrollment_tokens (`+tokenCols+`) VALUES (`+placeholders(11)+`)`,
+		t.ID, t.Name, t.Secret, t.GroupID, t.DeviceID, t.MaxUses, t.Uses, t.Revoked, t.ExpiresAt, t.CreatedBy, t.CreatedAt)
 	return err
 }
 
@@ -432,8 +432,8 @@ func (s *Store) DeleteEnrollmentToken(ctx context.Context, id string) error {
 }
 
 // UseEnrollmentToken counts one use, failing if the token ran out meanwhile.
-func (s *Store) UseEnrollmentToken(ctx context.Context, id string) (bool, error) {
-	n, err := s.Exec(ctx, `UPDATE enrollment_tokens SET uses = uses + 1 WHERE id = ? AND revoked = FALSE AND (max_uses = 0 OR uses < max_uses)`, id)
+func (s *Store) UseEnrollmentToken(ctx context.Context, q Q, id string) (bool, error) {
+	n, err := q.Exec(ctx, `UPDATE enrollment_tokens SET uses = uses + 1 WHERE id = ? AND revoked = FALSE AND (max_uses = 0 OR uses < max_uses)`, id)
 	return n == 1, err
 }
 
@@ -472,20 +472,112 @@ func (s *Store) InsertUser(ctx context.Context, u *core.User) error {
 	return err
 }
 
+// ErrLastAdmin is returned when a change would leave no enabled administrator.
+var ErrLastAdmin = errors.New("store: last administrator")
+
+// keepAnAdmin runs change inside a transaction that serializes administrator
+// changes and rolls back if no enabled administrator would be left.
+func (s *Store) keepAnAdmin(ctx context.Context, change func(tx *Tx) error) error {
+	return s.Tx(ctx, func(tx *Tx) error {
+		// A no-op write locks the administrator rows, so two people demoting
+		// each other at the same moment cannot both succeed.
+		if _, err := tx.Exec(ctx, `UPDATE users SET role = role WHERE role = ?`, "admin"); err != nil {
+			return err
+		}
+		if err := change(tx); err != nil {
+			return err
+		}
+		var n int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = ? AND disabled = ?`, "admin", false).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrLastAdmin
+		}
+		return nil
+	})
+}
+
+// UpdateUser saves a user's email, name, role and disabled flag. Passwords
+// change only through SetPassword and ChangePassword, so a stale copy of the
+// row can never write an old password back.
 func (s *Store) UpdateUser(ctx context.Context, u *core.User) error {
-	_, err := s.Exec(ctx, `UPDATE users SET email = ?, name = ?, role = ?, disabled = ?, password_hash = ?, last_login_at = ? WHERE id = ?`,
-		u.Email, u.Name, u.Role, u.Disabled, u.PasswordHash, u.LastLoginAt, u.ID)
-	return err
+	return s.keepAnAdmin(ctx, func(tx *Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE users SET email = ?, name = ?, role = ?, disabled = ? WHERE id = ?`,
+			u.Email, u.Name, u.Role, u.Disabled, u.ID)
+		return err
+	})
 }
 
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
-	_, err := s.Exec(ctx, `DELETE FROM users WHERE id = ?`, id)
+	return s.keepAnAdmin(ctx, func(tx *Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM users WHERE id = ?`, id)
+		return err
+	})
+}
+
+const insertSession = `INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)`
+
+// InsertSession stores a session without checking anything about the user.
+func (s *Store) InsertSession(ctx context.Context, tokenHash, userID string, expires core.Time) error {
+	_, err := s.Exec(ctx, insertSession, tokenHash, userID, nowMillis(), expires)
 	return err
 }
 
-func (s *Store) InsertSession(ctx context.Context, tokenHash, userID string, expires core.Time) error {
-	_, err := s.Exec(ctx, `INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)`, tokenHash, userID, nowMillis(), expires)
-	return err
+// StartSession records a sign-in and stores its session, but only while the
+// user is enabled and still has the password hash that was just verified.
+// The write to the user row and the insert share a transaction, so a password
+// change at the same moment either removes this session or prevents it.
+func (s *Store) StartSession(ctx context.Context, tokenHash, userID, passwordHash string, expires core.Time) (bool, error) {
+	ok := false
+	err := s.Tx(ctx, func(tx *Tx) error {
+		n, err := tx.Exec(ctx, `UPDATE users SET last_login_at = ? WHERE id = ? AND password_hash = ? AND disabled = ?`,
+			nowMillis(), userID, passwordHash, false)
+		if err != nil || n == 0 {
+			return err
+		}
+		if _, err := tx.Exec(ctx, insertSession, tokenHash, userID, nowMillis(), expires); err != nil {
+			return err
+		}
+		ok = true
+		return nil
+	})
+	return ok && err == nil, err
+}
+
+// ChangePassword replaces oldHash with newHash, ends every session of the
+// user and, when tokenHash is not empty, starts one new session, all in one
+// transaction. It reports false when oldHash is no longer the stored hash.
+func (s *Store) ChangePassword(ctx context.Context, userID, oldHash, newHash, tokenHash string, expires core.Time) (bool, error) {
+	ok := false
+	err := s.Tx(ctx, func(tx *Tx) error {
+		n, err := tx.Exec(ctx, `UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?`, newHash, userID, oldHash)
+		if err != nil || n == 0 {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
+			return err
+		}
+		if tokenHash != "" {
+			if _, err := tx.Exec(ctx, insertSession, tokenHash, userID, nowMillis(), expires); err != nil {
+				return err
+			}
+		}
+		ok = true
+		return nil
+	})
+	return ok && err == nil, err
+}
+
+// SetPassword sets a new password hash and ends every session of the user.
+func (s *Store) SetPassword(ctx context.Context, userID, newHash string) error {
+	return s.Tx(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE users SET password_hash = ? WHERE id = ?`, newHash, userID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID)
+		return err
+	})
 }
 
 // SessionUser returns the user owning a live session.

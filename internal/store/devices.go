@@ -195,6 +195,19 @@ func (s *Store) ChannelLinkForDevice(ctx context.Context, deviceID, channel stri
 	return &c, nil
 }
 
+// InsertChannelLink records a new link. It fails if the channel id is already
+// linked or the device already has a link on that channel.
+func (s *Store) InsertChannelLink(ctx context.Context, q Q, c *core.DeviceChannel) error {
+	state := string(c.State)
+	if state == "" {
+		state = "{}"
+	}
+	_, err := q.Exec(ctx, `INSERT INTO device_channels (channel, external_id, device_id, state, enrolled_at, last_seen_at)
+		VALUES (?, ?, ?, ?, ?, ?)`, c.Channel, c.ExternalID, c.DeviceID, state, c.EnrolledAt, c.LastSeenAt)
+	return err
+}
+
+// UpsertChannelLink rewrites an existing link when a device re-enrolls.
 func (s *Store) UpsertChannelLink(ctx context.Context, q Q, c *core.DeviceChannel) error {
 	state := string(c.State)
 	if state == "" {
