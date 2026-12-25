@@ -1,0 +1,53 @@
+# Forest agent installer for Windows, served by __SERVER_PLAIN__
+#
+#   $env:FOREST_TOKEN='<token>'; irm __SERVER_PLAIN__/agent/install.ps1 | iex
+#
+# Run it in an elevated PowerShell. It downloads the agent for this computer
+# from the server above, checks the download against the checksum the server
+# publishes, and runs "forest-agent install", which enrolls the computer and
+# starts the ForestAgent service. Running it again on an enrolled computer
+# upgrades the agent and keeps the enrollment; no token is needed then.
+
+function Install-ForestAgent {
+    $ErrorActionPreference = 'Stop'
+    $server = __SERVER__
+
+    $me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Forest: this needs an elevated prompt. Right-click Start, choose "Terminal (Admin)" and run the command again.'
+    }
+
+    $cpu = $env:PROCESSOR_ARCHITEW6432
+    if (-not $cpu) { $cpu = $env:PROCESSOR_ARCHITECTURE }
+    switch ($cpu) {
+        'AMD64' { $arch = 'amd64' }
+        'ARM64' { $arch = 'arm64' }
+        default { throw "Forest: there is no agent for $cpu processors (only x64 and ARM64)." }
+    }
+
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('forest-agent-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $exe = Join-Path $tmp 'forest-agent.exe'
+        $web = New-Object Net.WebClient
+        Write-Host "Downloading the Forest agent for windows/$arch from $server"
+        try {
+            $web.DownloadFile("$server/agent/v1/download/windows/$arch", $exe)
+            $want = ($web.DownloadString("$server/agent/v1/download/windows/$arch/sha256") -split '\s+')[0].ToLower()
+        } catch {
+            throw "Forest: could not download the agent from $server. Check that this computer can reach the server. ($($_.Exception.Message))"
+        }
+        $got = (Get-FileHash -Algorithm SHA256 -Path $exe).Hash.ToLower()
+        if (-not $want -or $want -ne $got) {
+            throw "Forest: the download is damaged (its checksum does not match the server's). Run the command again."
+        }
+        & $exe install --url $server
+        if ($LASTEXITCODE -ne 0) { throw "Forest: the agent was not installed (see the message above)." }
+    } finally {
+        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+        Remove-Item Env:FOREST_TOKEN -ErrorAction SilentlyContinue
+    }
+}
+
+Install-ForestAgent

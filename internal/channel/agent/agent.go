@@ -3,24 +3,28 @@
 // HTTPS, reports inventory, runs commands and enforces policy. It is the only
 // channel for Linux and complements native MDM on macOS and Windows.
 //
-// Protocol (JSON over HTTPS, see docs/agent-protocol.md):
-//
-//	POST /agent/v1/enroll    token -> device id + secret
-//	POST /agent/v1/checkin   Bearer secret; reports in, commands and policies out
+// The agent itself is internal/agentd; the JSON both sides exchange is
+// internal/agentd/wire. docs/agent.md describes the protocol.
 package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
+	"forestmdm/internal/agentd/wire"
 	"forestmdm/internal/app"
 	"forestmdm/internal/core"
 	"forestmdm/internal/op"
@@ -32,24 +36,36 @@ const ID = "agent"
 // Channel implements app.Channel.
 type Channel struct {
 	a *app.App
+
+	mu     sync.Mutex
+	hashes map[string]fileHash // agent builds by path
 }
 
-func New() *Channel { return &Channel{} }
+type fileHash struct {
+	size    int64
+	modTime time.Time
+	sum     string
+}
+
+func New() *Channel { return &Channel{hashes: map[string]fileHash{}} }
 
 var computers = []core.Platform{core.Linux, core.MacOS, core.Windows}
 
 func (c *Channel) Info() app.ChannelInfo {
 	cmds := []string{core.CmdRefresh, core.CmdRunScript, core.CmdRestart, core.CmdShutdown, core.CmdLock, core.CmdMessage, core.CmdUnenroll}
-	settings := []string{"scripts", "firewall", "disk_encryption", "screen_lock", "os_updates", "passcode"}
 	info := app.ChannelInfo{ID: ID, Name: "Forest agent",
-		Description: "A small program for Linux, macOS and Windows computers. Reports inventory, runs scripts and commands, checks and enforces settings.",
+		Description: "A small program for Linux, macOS and Windows computers. Reports inventory, runs scripts and commands, checks settings and enforces the ones it safely can.",
 		Platforms:   computers, Commands: map[core.Platform][]string{}, Settings: map[core.Platform][]string{},
 		Notes: []string{
-			"The agent cannot erase a computer. On macOS and Windows, add native management for wipe and for settings the system only accepts from an MDM.",
-			"Disk encryption and passcode rules are checked and reported; the agent does not turn encryption on by itself.",
+			"Scripts run as root on Linux and macOS and as SYSTEM on Windows. A policy script runs once per version of its text, and again on its interval if it has one.",
+			"Enforced on Linux: the firewall is turned on when ufw or firewalld is installed (SSH and the ports in use stay open); automatic updates on apt and dnf systems; the GNOME screen lock. With only nftables or iptables, another package manager or another desktop, the agent checks and reports.",
+			"Enforced on macOS: the firewall and automatic updates. The screen lock is only checked, because macOS takes that setting from the user or from Apple management. The lock command works only on a Mac that asks for its password as soon as the display turns off.",
+			"Enforced on Windows: Windows Defender Firewall, automatic updates and the screen lock after idle time, through local policy.",
+			"Checked and reported, never changed: disk encryption (LUKS, FileVault, BitLocker) on every platform, and password rules on Linux and Windows. The agent does not check password rules on macOS; use Apple management for those.",
+			"The agent never turns a firewall off and cannot erase a computer. On macOS and Windows, add native management for wipe and for settings the system only accepts from an MDM.",
 		}}
 	for _, p := range computers {
-		info.Commands[p], info.Settings[p] = cmds, settings
+		info.Commands[p], info.Settings[p] = cmds, wire.Settings(p)
 	}
 	return info
 }
@@ -58,9 +74,14 @@ func (c *Channel) Start(ctx context.Context, a *app.App) error { c.a = a; return
 func (c *Channel) Operations(r *op.Registry)                   {}
 
 func (c *Channel) Routes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /agent/v1/enroll", c.handleEnroll)
-	mux.HandleFunc("POST /agent/v1/checkin", c.handleCheckin)
+	mux.HandleFunc("POST "+wire.PathEnroll, c.handleEnroll)
+	mux.HandleFunc("POST "+wire.PathCheckin, c.handleCheckin)
+	mux.HandleFunc("GET "+wire.PathStatus, c.handleStatus)
+	mux.HandleFunc("POST "+wire.PathLeave, c.handleLeave)
 	mux.HandleFunc("GET /agent/v1/download/{os}/{arch}", c.handleDownload)
+	mux.HandleFunc("GET /agent/v1/download/{os}/{arch}/sha256", c.handleDownloadSum)
+	mux.HandleFunc("GET /agent/install.sh", c.handleInstallSh)
+	mux.HandleFunc("GET /agent/install.ps1", c.handleInstallPs1)
 }
 
 func (c *Channel) Ready(ctx context.Context) bool { return c.a.PublicURL(ctx) != "" }
@@ -70,37 +91,123 @@ func (c *Channel) Notify(ctx context.Context, d *core.Device, link *core.DeviceC
 	return nil
 }
 
-// binaries lists the agent builds available for download.
-func (c *Channel) binaries() []string {
-	entries, _ := os.ReadDir(c.a.Config.AgentDir)
-	var out []string
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "forest-agent-") {
-			out = append(out, e.Name())
-		}
+// builds are the agent programs a complete server offers.
+var builds = []struct {
+	Platform core.Platform
+	OS, Arch string
+	Label    string
+}{
+	{core.Linux, "linux", "amd64", "Linux, x86-64"},
+	{core.Linux, "linux", "arm64", "Linux, ARM64"},
+	{core.MacOS, "darwin", "arm64", "macOS, Apple silicon"},
+	{core.MacOS, "darwin", "amd64", "macOS, Intel"},
+	{core.Windows, "windows", "amd64", "Windows, x64"},
+	{core.Windows, "windows", "arm64", "Windows, ARM64"},
+}
+
+func buildName(goos, arch string) string {
+	name := "forest-agent-" + goos + "-" + arch
+	if goos == "windows" {
+		name += ".exe"
 	}
-	return out
+	return name
+}
+
+func (c *Channel) hasBuild(goos, arch string) bool {
+	st, err := os.Stat(filepath.Join(c.a.Config.AgentDir, buildName(goos, arch)))
+	return err == nil && st.Mode().IsRegular()
+}
+
+// The one-line install commands. The enrollment methods, the guide and the
+// usage text inside the scripts all come from here.
+func unixInstallCommand(base, token string) string {
+	return "curl -fsSL " + base + "/agent/install.sh | sudo sh -s -- " + token
+}
+
+func windowsInstallCommand(base, token string) string {
+	return "$env:FOREST_TOKEN='" + token + "'; irm " + base + "/agent/install.ps1 | iex"
 }
 
 func (c *Channel) Guide(ctx context.Context) (*app.Guide, error) {
 	base := c.a.PublicURL(ctx)
-	bins := c.binaries()
 	g := &app.Guide{ID: ID, Title: "Computers with the Forest agent", Platforms: computers,
 		Summary: "Install a small agent on Linux, macOS and Windows computers. No accounts or certificates from anyone else are needed."}
-	g.Steps = []app.Step{
-		{ID: "address", Title: "Server address", State: stepState(base != ""), Blocks: []app.Block{
-			app.Status("Server address is set", base != "", base),
-			app.Text("The agent connects to this address. Set it in the Forest setup guide if it is missing."),
-		}},
-		{ID: "binaries", Title: "Agent downloads", State: stepState(len(bins) > 0), Blocks: []app.Block{
-			app.Status("Agent builds available on this server", len(bins) > 0, strings.Join(bins, ", ")),
-			app.Text("The official container image ships the agent for every platform. If you built Forest yourself, run `make agents` and point `FOREST_AGENT_DIR` at the output."),
-		}},
-		{ID: "install", Title: "Install on a computer", Optional: true, Blocks: []app.Block{
-			app.Text("Create an enrollment link under **Enrollment** and open it on the computer, or run the install command it shows. The computer appears under **Devices** within a few seconds."),
-		}},
+
+	address := app.Step{ID: "address", Title: "Server address", State: stepState(base != ""), Blocks: []app.Block{
+		app.Status("Server address is set", base != "", base),
+		app.Text("Every agent connects to this address, so it has to be reachable from wherever the computers are. Set it in the Forest setup guide if it is missing."),
+	}}
+	if strings.HasPrefix(base, "http://") {
+		address.Blocks = append(address.Blocks, app.Note("warning", "This address is not encrypted (`http://`). Enrollment tokens, scripts and their output would cross the network in the clear. Put Forest behind HTTPS before enrolling computers outside a test network."))
 	}
+
+	have := 0
+	downloads := app.Step{ID: "binaries", Title: "Agent downloads"}
+	var missing []string
+	for _, b := range builds {
+		ok := c.hasBuild(b.OS, b.Arch)
+		if ok {
+			have++
+		} else {
+			missing = append(missing, b.Label)
+		}
+		downloads.Blocks = append(downloads.Blocks, app.Status(b.Label, ok, buildName(b.OS, b.Arch)))
+	}
+	downloads.State = stepState(have > 0)
+	switch {
+	case have == 0:
+		downloads.Blocks = append(downloads.Blocks, app.Text("This server has no agent builds, so the install commands cannot download anything yet. The official container image ships all six. If you built Forest yourself, run `make agents` and start the server with `FOREST_AGENT_DIR` pointing at `bin/agents`. Looking in: `"+c.a.Config.AgentDir+"`."))
+	case len(missing) > 0:
+		downloads.Blocks = append(downloads.Blocks, app.Note("warning", "Missing: "+strings.Join(missing, "; ")+". The install command fails with a clear message on those computers. Run `make agents` to build every platform into `"+c.a.Config.AgentDir+"`."))
+	default:
+		downloads.Blocks = append(downloads.Blocks, app.Text("The install commands download the right build from this server and check it against the checksum this server publishes."))
+	}
+
+	enrolled, online := 0, 0
+	if devs, total, err := c.a.Store.Devices(ctx, store.DeviceFilter{Channel: ID, Limit: 500}); err == nil {
+		enrolled = total
+		for _, d := range devs {
+			if d.Online() {
+				online++
+			}
+		}
+	}
+	install := app.Step{ID: "install", Title: "Install on a computer", State: stepState(enrolled > 0), Blocks: []app.Block{
+		app.Text("Create an enrollment link under **Enrollment**. It shows the command below with a real token in place of `TOKEN`. Tokens are secrets: anyone who has one can enroll a computer."),
+	}}
+	if base != "" {
+		install.Blocks = append(install.Blocks,
+			app.Copy("Linux and macOS, in a terminal", unixInstallCommand(base, "TOKEN")),
+			app.Copy("Windows, in an elevated PowerShell", windowsInstallCommand(base, "TOKEN")))
+	}
+	install.Blocks = append(install.Blocks,
+		app.Text("The command downloads the agent, installs it as a system service (systemd or OpenRC, a LaunchDaemon, a Windows service) and enrolls the computer. It needs root or an administrator, and `curl` or `wget` on Linux."),
+		app.Status("Computers enrolled with the agent", enrolled > 0, countText(enrolled, online)))
+	if enrolled == 0 {
+		install.Blocks = append(install.Blocks, app.Wait("Waiting for the first computer to enroll"))
+	}
+
+	verify := app.Step{ID: "verify", Title: "Check, update and remove", Optional: true, Blocks: []app.Block{
+		app.Text("**Check.** A new computer appears under **Devices** within seconds and its inventory fills in within a minute. On the computer itself:"),
+		app.Copy("Linux and macOS", "sudo forest-agent status"),
+		app.Copy("Windows (elevated)", "& \"$env:ProgramFiles\\Forest\\forest-agent.exe\" status"),
+		app.Text("**Update.** Run the install command again on the computer, with or without a token. An enrolled computer keeps its enrollment and its record; only the program is replaced."),
+		app.Text("**Remove.** Send the *Unenroll* command from the device page, or run `sudo forest-agent uninstall` on the computer. Both undo the settings the agent put in place where that is safe (a firewall it turned on stays on) and remove the service."),
+		app.Text("What the agent collects, what it enforces on each system and how it talks to this server is written down in `docs/agent.md`."),
+	}}
+
+	g.Steps = []app.Step{address, downloads, install, verify}
 	return g.Finish(), nil
+}
+
+func countText(enrolled, online int) string {
+	switch {
+	case enrolled == 0:
+		return "none yet"
+	case enrolled > 500:
+		return fmt.Sprintf("%d enrolled", enrolled)
+	}
+	return fmt.Sprintf("%d enrolled, %d seen in the last 15 minutes", enrolled, online)
 }
 
 func stepState(done bool) string {
@@ -112,98 +219,37 @@ func stepState(done bool) string {
 
 func (c *Channel) Enrollment(ctx context.Context, tok *core.EnrollmentToken) ([]app.EnrollmentMethod, error) {
 	base := c.a.PublicURL(ctx)
-	unix := "curl -fsSL " + base + "/agent/install.sh | sudo sh -s -- " + tok.Secret
-	win := "$env:FOREST_TOKEN='" + tok.Secret + "'; irm " + base + "/agent/install.ps1 | iex"
+	unix := unixInstallCommand(base, tok.Secret)
+	win := windowsInstallCommand(base, tok.Secret)
+	again := app.Text("Running the command again later upgrades the agent and keeps this computer's record.")
 	return []app.EnrollmentMethod{
 		{ID: "agent-linux", Channel: ID, Platforms: []core.Platform{core.Linux}, Title: "Install the Forest agent",
 			Summary: "Run one command in a terminal.", Blocks: []app.Block{
 				app.Text("Open a terminal on the computer and run:"), app.Copy("Install command", unix),
-				app.Text("It downloads the agent from this server, installs it as a system service and enrolls the computer.")}},
+				app.Text("It downloads the agent from this server, checks the download, installs it as a system service and enrolls the computer. It needs `sudo` and `curl`."), again}},
 		{ID: "agent-macos", Channel: ID, Platforms: []core.Platform{core.MacOS}, Title: "Install the Forest agent",
 			Summary: "Run one command in Terminal. Adds inventory and scripts; works alongside Apple management.", Blocks: []app.Block{
-				app.Text("Open **Terminal** and run:"), app.Copy("Install command", unix)}},
+				app.Text("Open **Terminal** and run the command. It asks for the password of an administrator of this Mac."), app.Copy("Install command", unix), again}},
 		{ID: "agent-windows", Channel: ID, Platforms: []core.Platform{core.Windows}, Title: "Install the Forest agent",
 			Summary: "Run one command in PowerShell as administrator. Works on every edition, including Home.", Blocks: []app.Block{
-				app.Text("Right-click **Start**, choose **Terminal (Admin)** and run:"), app.Copy("Install command", win)}},
+				app.Text("Right-click **Start**, choose **Terminal (Admin)** and run:"), app.Copy("Install command", win), again}},
 	}, nil
 }
 
 // ---- protocol ----
 
-// EnrollRequest is sent once by a freshly installed agent.
-type EnrollRequest struct {
-	Token        string        `json:"token"`
-	InstallID    string        `json:"install_id"` // random id the agent generates once and keeps
-	Platform     core.Platform `json:"platform"`
-	Hostname     string        `json:"hostname"`
-	Serial       string        `json:"serial,omitempty"`
-	HardwareUUID string        `json:"hardware_uuid,omitempty"`
-	Model        string        `json:"model,omitempty"`
-	Manufacturer string        `json:"manufacturer,omitempty"`
-	OSVersion    string        `json:"os_version,omitempty"`
-	AgentVersion string        `json:"agent_version,omitempty"`
-	// PreviousSecret proves that an install id which is already enrolled
-	// belongs to this agent. Without it the server refuses to re-enroll the
-	// id, because an install id alone could be copied.
-	PreviousSecret string `json:"previous_secret,omitempty"`
-}
-
-type EnrollResponse struct {
-	DeviceID string `json:"device_id"`
-	Secret   string `json:"secret"` // bearer secret for check-ins; shown once
-}
-
-// CheckinRequest is sent on every check-in. All report fields are optional.
-type CheckinRequest struct {
-	Facts    *core.Facts     `json:"facts,omitempty"`
-	Software []core.Software `json:"software,omitempty"` // full list; omit when unchanged
-	Results  []CommandResult `json:"results,omitempty"`
-	Policies []PolicyReport  `json:"policies,omitempty"`
-	// PolicyHash is the hash the agent last received; the server sends
-	// policies again only when the desired set differs.
-	PolicyHash string `json:"policy_hash,omitempty"`
-	// WaitSeconds asks the server to hold the request open until there is work (long poll).
-	WaitSeconds int `json:"wait_seconds,omitempty"`
-}
-
-type CommandResult struct {
-	ID       string `json:"id"`
-	OK       bool   `json:"ok"`
-	ExitCode int    `json:"exit_code,omitempty"`
-	Output   string `json:"output,omitempty"`
-	Error    string `json:"error,omitempty"`
-}
-
-type PolicyReport struct {
-	ID      string `json:"id"`
-	Version int    `json:"version"`
-	OK      bool   `json:"ok"`
-	Detail  string `json:"detail,omitempty"`
-}
-
-type CheckinResponse struct {
-	Commands []Command `json:"commands"`
-	// Policies is the full desired set, present only when PolicyHash changed.
-	// A present but empty list means "remove everything you enforced".
-	Policies        *[]Policy `json:"policies,omitempty"`
-	PolicyHash      string    `json:"policy_hash"`
-	IntervalSeconds int       `json:"interval_seconds"` // how long to wait before the next check-in
-}
-
-type Command struct {
-	ID      string          `json:"id"`
-	Type    string          `json:"type"`
-	Payload json.RawMessage `json:"payload,omitempty"`
-}
-
-type Policy struct {
-	ID       string          `json:"id"`
-	Name     string          `json:"name"`
-	Version  int             `json:"version"`
-	Priority int             `json:"priority"`
-	Settings []string        `json:"settings"` // the setting keys the agent is expected to handle
-	Spec     core.PolicySpec `json:"spec"`
-}
+// The JSON types live in internal/agentd/wire so the agent can use them
+// without linking the server.
+type (
+	EnrollRequest   = wire.EnrollRequest
+	EnrollResponse  = wire.EnrollResponse
+	CheckinRequest  = wire.CheckinRequest
+	CommandResult   = wire.CommandResult
+	PolicyReport    = wire.PolicyReport
+	CheckinResponse = wire.CheckinResponse
+	Command         = wire.Command
+	Policy          = wire.Policy
+)
 
 type linkState struct {
 	SecretHash string `json:"secret_hash"`
@@ -248,7 +294,7 @@ func (c *Channel) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(link.State, &st)
 		if req.PreviousSecret == "" || st.SecretHash == "" ||
 			subtle.ConstantTimeCompare([]byte(st.SecretHash), []byte(app.HashSecret(req.PreviousSecret))) != 1 {
-			fail(w, 409, "already_enrolled", "this install id is already enrolled; a reinstalled agent must start with a new install id")
+			fail(w, 409, wire.ErrorAlreadyEnrolled, "this install id is already enrolled; a reinstalled agent must start with a new install id")
 			return
 		}
 		reenroll = true
@@ -274,7 +320,7 @@ func (c *Channel) handleEnroll(w http.ResponseWriter, r *http.Request) {
 // authenticate resolves the device behind a check-in.
 func (c *Channel) authenticate(r *http.Request) (*core.DeviceChannel, bool) {
 	secret := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	installID := r.Header.Get("X-Forest-Install")
+	installID := r.Header.Get(wire.HeaderInstall)
 	if secret == "" || installID == "" {
 		return nil, false
 	}
@@ -294,8 +340,7 @@ func (c *Channel) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	link, ok := c.authenticate(r)
 	if !ok {
-		// 401 tells the agent it is no longer enrolled: it stops and waits to be re-enrolled.
-		fail(w, 401, "unenrolled", "this computer is not enrolled")
+		unenrolled(w)
 		return
 	}
 	var req CheckinRequest
@@ -353,7 +398,7 @@ func (c *Channel) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	}
 	// Long poll: nothing to do yet, so wait for a wake-up, checking the
 	// database now and then in case another replica queued the work.
-	if wait := min(req.WaitSeconds, 50); wait > 0 && len(resp.Commands) == 0 && resp.Policies == nil {
+	if wait := min(req.WaitSeconds, wire.MaxWaitSeconds); wait > 0 && len(resp.Commands) == 0 && resp.Policies == nil {
 		deadline := time.Now().Add(time.Duration(wait) * time.Second)
 		for time.Now().Before(deadline) && ctx.Err() == nil {
 			c.a.WaitWake(ctx, deviceID, min(5*time.Second, time.Until(deadline)))
@@ -396,24 +441,167 @@ func (c *Channel) work(ctx context.Context, deviceID, policyHash string) (*Check
 	return resp, nil
 }
 
-// handleDownload serves an agent build: /agent/v1/download/linux/amd64.
-func (c *Channel) handleDownload(w http.ResponseWriter, r *http.Request) {
-	goos, arch := r.PathValue("os"), r.PathValue("arch")
-	name := "forest-agent-" + goos + "-" + arch
-	if goos == "windows" {
-		name += ".exe"
+// unenrolled is the 401 that tells an agent it is no longer enrolled: it
+// stops working and waits to be enrolled again.
+func unenrolled(w http.ResponseWriter) {
+	fail(w, 401, wire.ErrorUnenrolled, "this computer is not enrolled")
+}
+
+// handleStatus tells an agent whether its credentials are still good. Unlike
+// a check-in it hands out no work, so the installer can ask before deciding
+// whether a computer needs to enroll again.
+func (c *Channel) handleStatus(w http.ResponseWriter, r *http.Request) {
+	link, ok := c.authenticate(r)
+	if !ok {
+		unenrolled(w)
+		return
 	}
+	writeJSON(w, 200, wire.StatusResponse{DeviceID: link.DeviceID})
+}
+
+// handleLeave is `forest-agent uninstall` saying goodbye.
+func (c *Channel) handleLeave(w http.ResponseWriter, r *http.Request) {
+	link, ok := c.authenticate(r)
+	if !ok {
+		unenrolled(w)
+		return
+	}
+	if err := c.a.Unenrolled(r.Context(), ID, link.ExternalID); err != nil && !errors.Is(err, store.ErrNotFound) {
+		c.a.Log.Error("agent leave", "err", err)
+		fail(w, 500, "internal", "could not record that the agent was removed")
+		return
+	}
+	writeJSON(w, 200, struct{}{})
+}
+
+// buildPath resolves /agent/v1/download/{os}/{arch} to a file, or "".
+func (c *Channel) buildPath(w http.ResponseWriter, r *http.Request) (path, name string) {
+	goos, arch := r.PathValue("os"), r.PathValue("arch")
 	if strings.ContainsAny(goos+arch, "/\\.") {
 		http.NotFound(w, r)
+		return "", ""
+	}
+	name = buildName(goos, arch)
+	path = filepath.Join(c.a.Config.AgentDir, name)
+	if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() {
+		fail(w, 404, "not_found", "this server has no agent build for "+goos+"/"+arch)
+		return "", ""
+	}
+	return path, name
+}
+
+// handleDownload serves an agent build: /agent/v1/download/linux/amd64.
+func (c *Channel) handleDownload(w http.ResponseWriter, r *http.Request) {
+	path, name := c.buildPath(w, r)
+	if path == "" {
 		return
 	}
-	path := filepath.Join(c.a.Config.AgentDir, name)
-	if _, err := os.Stat(path); err != nil {
-		fail(w, 404, "not_found", "no agent build for "+goos+"/"+arch+" on this server")
-		return
-	}
+	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	w.Header().Set("Cache-Control", "no-store")
 	http.ServeFile(w, r, path)
+}
+
+// handleDownloadSum serves the SHA-256 of a build in sha256sum's format. It
+// lets the installer notice a damaged or cut-off download. It is not a
+// signature: it comes from the same server as the build.
+func (c *Channel) handleDownloadSum(w http.ResponseWriter, r *http.Request) {
+	path, name := c.buildPath(w, r)
+	if path == "" {
+		return
+	}
+	sum, err := c.sum(path)
+	if err != nil {
+		fail(w, 500, "internal", "could not read the agent build")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, sum+"  "+name+"\n")
+}
+
+func (c *Channel) sum(path string) (string, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	h, ok := c.hashes[path]
+	c.mu.Unlock()
+	if ok && h.size == st.Size() && h.modTime.Equal(st.ModTime()) {
+		return h.sum, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, f); err != nil {
+		return "", err
+	}
+	h = fileHash{size: st.Size(), modTime: st.ModTime(), sum: hex.EncodeToString(hash.Sum(nil))}
+	c.mu.Lock()
+	c.hashes[path] = h
+	c.mu.Unlock()
+	return h.sum, nil
+}
+
+// ---- install scripts ----
+
+//go:embed install.sh.tmpl
+var installSh string
+
+//go:embed install.ps1.tmpl
+var installPs1 string
+
+// serverURL is the address a script rendered for this request should use:
+// the configured public address, or, before one is set, the address the
+// request itself came to.
+func (c *Channel) serverURL(r *http.Request) string {
+	if base := c.a.PublicURL(r.Context()); base != "" {
+		return base
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
+// plainURL reports whether a server address is safe to print inside a
+// script comment and a quoted string: no quotes, spaces or control characters.
+func plainURL(u string) bool {
+	if u == "" {
+		return false
+	}
+	for _, r := range u {
+		if r <= ' ' || r >= 0x7f || strings.ContainsRune("'\"`$\\;|&<>(){}", r) {
+			return false
+		}
+	}
+	return strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://")
+}
+
+func (c *Channel) renderInstall(w http.ResponseWriter, r *http.Request, tmpl, contentType string) {
+	base := c.serverURL(r)
+	if !plainURL(base) {
+		http.Error(w, "The server address of this Forest server is not set to a plain http(s) address. Set it in the Forest console under Setup.\n", http.StatusServiceUnavailable)
+		return
+	}
+	out := strings.ReplaceAll(tmpl, "__SERVER_PLAIN__", base)
+	out = strings.ReplaceAll(out, "__SERVER__", "'"+base+"'")
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, out)
+}
+
+func (c *Channel) handleInstallSh(w http.ResponseWriter, r *http.Request) {
+	c.renderInstall(w, r, installSh, "text/x-shellscript; charset=utf-8")
+}
+
+func (c *Channel) handleInstallPs1(w http.ResponseWriter, r *http.Request) {
+	c.renderInstall(w, r, installPs1, "text/plain; charset=utf-8")
 }
 
 func contains[T comparable](list []T, v T) bool {
