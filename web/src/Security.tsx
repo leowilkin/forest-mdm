@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { messageOf, request, setVerifier } from "./api/client";
-import { Button, Card, CopyField, Note } from "./ui/core";
+import { Button, Card, CopyField, Loading, Note } from "./ui/core";
 import { TextField } from "./ui/form";
 import { Dialog } from "./ui/Dialog";
 import { QRCode } from "./guide/QR";
@@ -41,9 +41,13 @@ export function SecurityGate({ children }: { children: ReactNode }) {
     let active = true;
     security("status")
       .then((s) => {
-        if (active) setStatus(s);
+        if (!active) return;
+        if (s && typeof s.required === "boolean") setStatus(s);
+        else setError("The server sent an empty answer about your account security. Reload the page, and check the server log if it keeps happening.");
       })
-      .catch((e) => setError(messageOf(e)));
+      .catch((e) => {
+        if (active) setError(messageOf(e));
+      });
     setVerifier((grant) => new Promise((resolve) => setPrompt({ grant, finish: resolve })));
     return () => {
       active = false;
@@ -80,6 +84,7 @@ export function SecurityGate({ children }: { children: ReactNode }) {
       ) : (
         <main style={{ maxWidth: 540, margin: "5vh auto", padding: 20 }}>
           {error && <Note tone="danger">{error}</Note>}
+          {!status && !error && <Loading label="Checking account security" />}
           {status && <SecurityPanel initial={status} done={() => location.reload()} />}
           <Button onClick={() => void signOut()}>Sign out</Button>
         </main>

@@ -311,6 +311,13 @@ func (s *Store) connection(ctx context.Context) querier {
 func (s *Store) WithKVLock(ctx context.Context, bucket, key string, fn func(context.Context) error) error {
 	return s.Tx(ctx, func(tx *Tx) error {
 		ctx = context.WithValue(ctx, transactionKey{s}, tx)
+		if s.postgres {
+			// A holder that never finishes must not make every later caller
+			// wait forever: give up on the lock row after a while instead.
+			if _, err := tx.tx.ExecContext(ctx, "SET LOCAL lock_timeout = '15s'"); err != nil {
+				return err
+			}
+		}
 		lockBucket := "lock." + bucket
 		if err := s.KVSet(ctx, lockBucket, key, nil); err != nil {
 			return err
@@ -332,6 +339,14 @@ func (s *Store) Tx(ctx context.Context, fn func(tx *Tx) error) error {
 		return err
 	}
 	defer tx.Rollback()
+	if s.postgres {
+		// If this process dies mid-transaction, a pooler such as PgBouncer can
+		// keep the server connection, and with it the transaction and its row
+		// locks, open indefinitely. Have the server end it instead.
+		if _, err := tx.ExecContext(ctx, "SET LOCAL idle_in_transaction_session_timeout = '60s'"); err != nil {
+			return err
+		}
+	}
 	if err := fn(&Tx{s: s, tx: tx}); err != nil {
 		return err
 	}
