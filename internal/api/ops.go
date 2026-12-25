@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"strings"
 	"time"
@@ -194,25 +195,8 @@ func registerPassword(s *Server) {
 			if actor.Type != "user" {
 				return op.Empty{}, op.BadRequest("only signed-in people have a password")
 			}
-			u, err := a.Store.User(ctx, actor.ID)
-			if err != nil {
-				return op.Empty{}, err
-			}
-			if !app.CheckPassword(u.PasswordHash, in.Current) {
-				return op.Empty{}, op.Invalid("current", "that is not your current password")
-			}
-			if len(in.New) < 10 {
-				return op.Empty{}, op.Invalid("new", "use at least 10 characters")
-			}
-			u.PasswordHash = app.HashPassword(in.New)
-			if err := a.Store.UpdateUser(ctx, u); err != nil {
-				return op.Empty{}, err
-			}
 			// Every existing session ends, including a thief's; the caller gets a new one.
-			if err := a.Store.DeleteUserSessions(ctx, u.ID); err != nil {
-				return op.Empty{}, err
-			}
-			token, err := a.NewSession(ctx, u.ID)
+			token, err := a.ChangePassword(ctx, actor.ID, in.Current, in.New)
 			if err != nil {
 				return op.Empty{}, err
 			}
@@ -851,9 +835,16 @@ func registerEnrollment(a *app.App, r *op.Registry) {
 		Summary: "List enrollment links"},
 		func(ctx context.Context, _ op.Empty) (op.Page[tokenOut], error) {
 			ts, err := a.Store.EnrollmentTokens(ctx)
+			admin := op.ActorFrom(ctx).Role.Allows(op.Admin)
 			out := make([]tokenOut, len(ts))
 			for i, t := range ts {
 				out[i] = wrap(ctx, t)
+				if t.DeviceID != "" && !admin {
+					// A link for one device lets its holder become that device: administrators only.
+					hidden := *t
+					hidden.Secret = ""
+					out[i] = tokenOut{EnrollmentToken: &hidden}
+				}
 			}
 			return op.Page[tokenOut]{Items: out, Total: len(out)}, err
 		})
@@ -861,12 +852,26 @@ func registerEnrollment(a *app.App, r *op.Registry) {
 	type tokenIn struct {
 		Name          string `json:"name"`
 		GroupID       string `json:"group_id,omitempty" jsonschema:"static group that devices enrolling with this link join"`
+		DeviceID      string `json:"device_id,omitempty" jsonschema:"make the link for one existing device: whatever enrolls with it becomes another channel of that device (for example the agent on a Mac that is already in Apple MDM). Such a link works once and expires after expires_in_days, one day if not given"`
 		MaxUses       int    `json:"max_uses,omitempty" jsonschema:"0 means unlimited"`
 		ExpiresInDays int    `json:"expires_in_days,omitempty" jsonschema:"0 means never"`
 	}
 	op.Register(r, op.Meta{ID: "enrollment_tokens.create", Method: "POST", Path: "/enrollment-tokens", Tag: "enrollment", Role: op.Admin,
-		Summary: "Create an enrollment link", Description: "One link works for every platform: opened on a device it shows that platform's steps."},
+		Summary: "Create an enrollment link", Description: "One link works for every platform: opened on a device it shows that platform's steps. With device_id the link is for one existing device and adds a channel to it; use it only on that machine, because whatever enrolls with it will be treated as that device."},
 		func(ctx context.Context, in tokenIn) (tokenOut, error) {
+			if in.DeviceID != "" {
+				d, err := a.Store.Device(ctx, in.DeviceID)
+				if err != nil {
+					return tokenOut{}, op.Invalid("device_id", "no such device")
+				}
+				if strings.TrimSpace(in.Name) == "" {
+					in.Name = "Connect " + d.Name
+				}
+				in.MaxUses = 1
+				if in.ExpiresInDays <= 0 {
+					in.ExpiresInDays = 1
+				}
+			}
 			if strings.TrimSpace(in.Name) == "" {
 				return tokenOut{}, op.Invalid("name", "give the link a name")
 			}
@@ -879,7 +884,7 @@ func registerEnrollment(a *app.App, r *op.Registry) {
 					return tokenOut{}, op.Invalid("group_id", "choose a static group")
 				}
 			}
-			t := &core.EnrollmentToken{ID: app.NewID(), Name: strings.TrimSpace(in.Name), Secret: app.NewSecret(16), GroupID: in.GroupID,
+			t := &core.EnrollmentToken{ID: app.NewID(), Name: strings.TrimSpace(in.Name), Secret: app.NewSecret(16), GroupID: in.GroupID, DeviceID: in.DeviceID,
 				MaxUses: in.MaxUses, CreatedBy: op.ActorFrom(ctx).Name, CreatedAt: core.Now()}
 			if in.ExpiresInDays > 0 {
 				t.ExpiresAt = core.Now().After(time.Duration(in.ExpiresInDays) * 24 * time.Hour)
@@ -1118,13 +1123,21 @@ func registerAdmin(a *app.App, r *op.Registry) {
 				if len(*in.Password) < 10 {
 					return nil, op.Invalid("password", "use at least 10 characters")
 				}
-				u.PasswordHash = app.HashPassword(*in.Password)
 			}
-			if err := a.Store.UpdateUser(ctx, u); err != nil {
+			if err := a.Store.UpdateUser(ctx, u); errors.Is(err, store.ErrLastAdmin) {
+				return nil, op.Conflict("this is the last administrator")
+			} else if err != nil {
 				return nil, err
 			}
-			if in.Password != nil || u.Disabled {
-				_ = a.Store.DeleteUserSessions(ctx, u.ID)
+			if in.Password != nil {
+				if err := a.Store.SetPassword(ctx, u.ID, app.HashPassword(*in.Password)); err != nil {
+					return nil, err
+				}
+			}
+			if u.Disabled {
+				if err := a.Store.DeleteUserSessions(ctx, u.ID); err != nil {
+					return nil, err
+				}
 			}
 			return u, nil
 		})
@@ -1143,7 +1156,12 @@ func registerAdmin(a *app.App, r *op.Registry) {
 					return op.Empty{}, op.Conflict("this is the last administrator")
 				}
 			}
-			return op.Empty{}, a.Store.DeleteUser(ctx, in.ID)
+			if err := a.Store.DeleteUser(ctx, in.ID); errors.Is(err, store.ErrLastAdmin) {
+				return op.Empty{}, op.Conflict("this is the last administrator")
+			} else if err != nil {
+				return op.Empty{}, err
+			}
+			return op.Empty{}, nil
 		})
 
 	op.Register(r, op.Meta{ID: "api_tokens.list", Method: "GET", Path: "/api-tokens", Tag: "api_tokens", Role: op.Admin,
