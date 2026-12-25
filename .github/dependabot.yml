@@ -1,0 +1,27 @@
+# Workflow actions and base images are pinned to exact commits and digests so a
+# moved tag cannot change what runs or ships. This keeps those pins, and the Go
+# modules the server trusts with protocol crypto, current: one grouped pull
+# request a week for each.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-modules:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      base-images:
+        patterns: ["*"]

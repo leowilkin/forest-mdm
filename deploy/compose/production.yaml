@@ -1,0 +1,41 @@
+services:
+  forest:
+    image: ${IMAGE:-forest:local}
+    build: ../..
+    environment:
+      FOREST_PUBLIC_URL: https://${DOMAIN:?set DOMAIN in .env}
+      FOREST_TRUST_PROXY: "1"
+      FOREST_SECRET_KEY: ${FOREST_SECRET_KEY:?generate a key and save it in .env}
+      FOREST_SETUP_CODE: ${FOREST_SETUP_CODE:-}
+    volumes:
+      - data:/data
+    restart: unless-stopped
+    stop_grace_period: 90s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      DOMAIN: ${DOMAIN}
+      WINDOWS_HOST: ${WINDOWS_HOST:-}
+      TLS_MODE: ${TLS_MODE:-}
+    ports:
+      - "${HTTP_PORT:-80}:8080"
+      - "${HTTPS_PORT:-443}:8443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      forest:
+        condition: service_healthy
+volumes:
+  data:
+  caddy_data:
+  caddy_config:

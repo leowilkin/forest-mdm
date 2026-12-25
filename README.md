@@ -1,15 +1,54 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# forest mdm
+# Forest MDM
 
-[forest.alphabeti.se](https://forest.alphabeti.se)
+[forest.alphabeti.se](https://forest.alphabeti.se) · [website source](marketing/)
 
-forest is a self-hosted device management server for mixed fleets. track inventory, assign policies and check compliance through the console, rest api or mcp.
+Forest is a self-hosted device management server for teams that run mixed
+fleets. Track inventory, group devices, assign policies, check compliance and
+queue commands from the console, REST API or an MCP client.
 
-the [server, console, agents and setup instructions](../../tree/v0-foundation) are on the `v0-foundation` branch. to try forest from a fresh clone, run `git switch v0-foundation` and follow that branch’s readme.
+The channel model covers Macs, iPhones, iPads, Android, Windows and Linux.
+Availability depends on the build and platform. Check the
+[enrollment guide](docs/enrollment.md) and the live capabilities before
+planning a rollout. Source snapshots can ship without a console, agent binaries
+or working native channels.
 
-the [marketing website](marketing/) lives on `main` and deploys separately to cloudflare pages.
+## Five minutes with Docker
 
-## licence
+Install Docker with Compose v2 and run this from the repository root.
 
-the forest source code and website in this repository, including the `v0-foundation` and `forest-marketing-site` branches, are available under the [apache licence, version 2.0](LICENSE).
+```sh
+docker compose -f deploy/compose/compose.yaml up --build -d --wait
+docker compose -f deploy/compose/compose.yaml logs forest
+```
+
+1. Find the latest `Forest setup code` line. Anyone with the code can claim
+   a fresh server. Keep the logs private.
+2. Open [the local console](http://localhost:8080), enter the code and create
+   your administrator. Choose a password of at least 10 characters. If the
+   page says this build lacks the console, use [API setup](docs/api.md).
+3. Check `curl -fsS http://localhost:8080/readyz` for `ok`. The
+   [OpenAPI document](http://localhost:8080/api/v1/openapi.json) describes this build.
+4. Set the organization name. Before enrolling other machines, deploy at a
+   stable [HTTPS address](docs/proxy.md) and follow the setup guides.
+
+This starts one loopback-only server with SQLite. The named volume holds the
+database and instance key. `docker compose -f deploy/compose/compose.yaml down`
+keeps the volume. Adding `-v` destroys it.
+
+## Run Forest
+
+- [Compose with Caddy and optional PostgreSQL](docs/compose.md)
+- [Kubernetes with Helm or plain manifests](docs/kubernetes.md)
+- [Configuration reference](docs/configuration.md) and [security](docs/security.md)
+- [Backups, upgrades, replicas and monitoring](docs/operations.md)
+- [API and MCP](docs/api.md) and [troubleshooting](docs/troubleshooting.md)
+
+For development, read the [architecture](docs/ARCHITECTURE.md). Use Go
+1.27.4 and `make test`. Run `make ui` before `make build` when the console
+sources and pnpm are available. `make agents` needs the agent sources.
+
+## License
+
+the forest source code and website are available under the [apache licence, version 2.0](LICENSE).
