@@ -34,10 +34,14 @@ const (
 	setAccount        = "android.service_account"
 	setEnterprise     = "android.enterprise" // enterprises/LC...
 	setEnterpriseName = "android.enterprise_display"
+	// setAdoptBefore is set when an existing enterprise is connected: devices
+	// enrolled in it before that moment are taken over as they are.
+	setAdoptBefore = "android.adopt_before"
 
 	bucketState  = "android.state"  // signup in progress, sync lease, last sync
 	bucketTokens = "android.tokens" // Google enrollment tokens per Forest token
 	bucketOps    = "android.ops"    // issued commands waiting for their result
+	bucketKnown  = "android.known"  // devices Forest has enrolled (by Google's id), and ones an administrator approved
 )
 
 // Options change how the channel reaches Google. The zero value is production;
@@ -66,6 +70,9 @@ type Channel struct {
 
 	// work serializes changes to one device's policy state inside this process.
 	work sync.Mutex
+	// syncing lets one sync run at a time in this process; a lease in the
+	// database does the same across replicas.
+	syncing sync.Mutex
 }
 
 // New returns the channel as the server uses it.
@@ -103,7 +110,9 @@ func (c *Channel) Info() app.ChannelInfo {
 			"restart, lost mode and kiosk mode work on fully managed devices only. clear_passcode can fail on a work profile until the user has unlocked the device once after enrolling.",
 			"Managed devices only see the apps a policy lists in Google Play unless a policy sets restrictions.app_store to true. Apps are installed from Google Play (public or private apps); installing an APK from a URL is not possible through this API.",
 			"Android is always encrypted on current devices: disk_encryption is verified from what the device reports, not switched on. passcode.max_failed_attempts erases the device (or the work profile) after that many wrong attempts. os_updates.defer_days becomes Android's fixed 30-day postponement, and os_updates.deadline_days has no Android equivalent.",
-			"An enrollment link's expiry, revocation and single use are passed on to Google. A limit above one use cannot be: Forest counts uses when devices appear and removes a device that enrolled after the limit was reached.",
+			"An enrollment link's expiry, revocation and single use are passed on to Google. A limit above one use cannot be: Forest counts uses when devices appear and removes a device that enrolled after the limit was reached, which erases a fully managed device.",
+			"A device that turns up with a link that stopped working more than an hour before Forest first saw it is not erased and not enrolled: it is held, listed in android.status, and an administrator accepts or removes it. This mostly happens after restoring Forest from an older backup.",
+			"A new passcode sent with clear_passcode is removed from the stored command once Google has it. Until the channel picks the command up (normally at once) it is stored like any other command payload.",
 			"Google limits how many devices a new Cloud project may manage and reviews requests for more; see Google's permissible usage page for the Android Management API.",
 			"There is no equivalent for restrictions.airdrop, restrictions.voice_assistant or restrictions.remove_management: a work profile can always be removed by its owner, and a fully managed device never lets the user remove management.",
 		}}

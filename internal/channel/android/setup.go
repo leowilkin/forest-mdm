@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html"
 	"net/http"
 	"net/url"
@@ -40,6 +41,7 @@ type Status struct {
 	Devices              int             `json:"devices" jsonschema:"devices currently managed through this channel"`
 	LastSyncAt           core.Time       `json:"last_sync_at" jsonschema:"when the device list was last read from Google"`
 	LastSyncProblem      string          `json:"last_sync_problem,omitempty"`
+	HeldDevices          []HeldDevice    `json:"held_devices" jsonschema:"devices in the enterprise that Forest did not enroll because their enrollment link no longer works; settle each with android.devices.accept or android.devices.remove"`
 }
 
 // healthMemo remembers the last live check for a short while so that polling
@@ -127,6 +129,7 @@ func (c *Channel) status(ctx context.Context) Status {
 		_ = json.Unmarshal(raw, &ls)
 		st.LastSyncAt, st.LastSyncProblem = ls.At, ls.Problem
 	}
+	st.HeldDevices = c.held(ctx)
 	return st
 }
 
@@ -263,6 +266,11 @@ func (c *Channel) Operations(r *op.Registry) {
 			if err != nil {
 				return Status{}, explain(err, cl.project)
 			}
+			// Devices already in the enterprise were enrolled by an earlier
+			// server; this moment separates them from later enrollments.
+			if err := c.a.SetSetting(ctx, setAdoptBefore, time.Now().UTC().Format(time.RFC3339), false); err != nil {
+				return Status{}, err
+			}
 			if err := c.bind(ctx, cl, e); err != nil {
 				return Status{}, err
 			}
@@ -315,13 +323,15 @@ func (c *Channel) Operations(r *op.Registry) {
 					}
 				}
 			}
-			for _, b := range []string{bucketOps, bucketTokens} {
+			for _, b := range []string{bucketOps, bucketTokens, bucketKnown} {
 				keys, _ := c.a.Store.KVKeys(ctx, b, "")
 				for _, k := range keys {
 					_ = c.a.Store.KVDelete(ctx, b, k)
 				}
 			}
 			_ = c.a.Store.KVDelete(ctx, bucketState, "last_sync")
+			_ = c.a.Store.KVDelete(ctx, bucketState, "held")
+			_ = c.a.Store.DeleteSetting(ctx, setAdoptBefore)
 			_ = c.a.Store.DeleteSetting(ctx, setEnterprise)
 			_ = c.a.Store.DeleteSetting(ctx, setEnterpriseName)
 			c.forgetCheck()
@@ -342,6 +352,58 @@ func (c *Channel) Operations(r *op.Registry) {
 				return nil, explain(err, c.a.Setting(ctx, setProject))
 			}
 			return res, nil
+		})
+
+	type heldIn struct {
+		Device string `json:"device" path:"device" jsonschema:"Google's id for the held device, from held_devices in android.status"`
+	}
+	findHeld := func(ctx context.Context, id string) (*HeldDevice, error) {
+		for _, h := range c.held(ctx) {
+			if h.ID == id {
+				return &h, nil
+			}
+		}
+		return nil, op.Errorf(404, "not_found", "no held Android device has that id; android.status lists them")
+	}
+	op.Register(r, op.Meta{ID: "android.devices.accept", Method: "POST", Path: "/android/held/{device}/accept", Tag: "android", Role: op.Admin,
+		Summary:     "Accept a held Android device",
+		Description: "A device that is in the enterprise at Google, enrolled with a Forest enrollment link that no longer works, and that Forest has no record of, is held: it gets no Forest record and no Forest policy. This happens after restoring Forest from a backup older than the enrollment, and it would also happen if someone enrolled with a leaked link after it was revoked. Accept the device only if you recognize it; it then appears in Forest without counting against any enrollment link."},
+		func(ctx context.Context, in heldIn) (*SyncResult, error) {
+			if _, err := findHeld(ctx, in.Device); err != nil {
+				return nil, err
+			}
+			if err := c.a.Store.KVSet(ctx, bucketKnown, in.Device, []byte(knownAccepted)); err != nil {
+				return nil, err
+			}
+			res, err := c.SyncNow(ctx)
+			if err != nil {
+				return nil, explain(err, c.a.Setting(ctx, setProject))
+			}
+			return res, nil
+		})
+	op.Register(r, op.Meta{ID: "android.devices.remove", Method: "DELETE", Path: "/android/held/{device}", Tag: "android", Role: op.Admin, Destructive: true,
+		Summary:     "Remove a held Android device from the enterprise",
+		Description: "Removes a held device (see android.devices.accept) from the enterprise at Google. This FACTORY-RESETS a fully managed device and deletes the work profile on a personal device. Only held devices can be removed this way; for a device that is in Forest, send it the wipe or unenroll command."},
+		func(ctx context.Context, in heldIn) (op.Empty, error) {
+			if _, err := findHeld(ctx, in.Device); err != nil {
+				return op.Empty{}, err
+			}
+			cl, err := c.bound(ctx)
+			if err != nil {
+				return op.Empty{}, err
+			}
+			if _, err := cl.svc.Enterprises.Devices.Delete(cl.deviceName(in.Device)).WipeReasonMessage("This device is not approved by " + c.a.OrgName(ctx) + ".").Context(ctx).Do(); err != nil && !isNotFound(err) {
+				return op.Empty{}, explain(err, cl.project)
+			}
+			left := []HeldDevice{}
+			for _, h := range c.held(ctx) {
+				if h.ID != in.Device {
+					left = append(left, h)
+				}
+			}
+			raw, _ := json.Marshal(left)
+			_ = c.a.Store.KVSet(ctx, bucketState, "held", raw)
+			return op.Empty{}, nil
 		})
 }
 
@@ -564,6 +626,13 @@ func (c *Channel) Guide(ctx context.Context) (*app.Guide, error) {
 			enroll = append(enroll, app.Status("Reading devices from Google", false, st.LastSyncProblem))
 		} else if !st.LastSyncAt.IsZero() {
 			enroll = append(enroll, app.Status("Reading devices from Google", true, "Last read "+st.LastSyncAt.Format(time.RFC3339)+"."))
+		}
+		if n := len(st.HeldDevices); n > 0 {
+			var names []string
+			for _, h := range st.HeldDevices {
+				names = append(names, strings.TrimSpace(h.Name+" "+h.Serial)+" (`"+h.ID+"`)")
+			}
+			enroll = append(enroll, app.Note("warning", fmt.Sprintf("%d device(s) are in the enterprise at Google but were not enrolled, because their enrollment link no longer works and Forest has no record of them: %s. If you recognize a device, accept it with `android.devices.accept`; otherwise remove it with `android.devices.remove`, which erases a fully managed device.", n, strings.Join(names, ", "))))
 		}
 	}
 

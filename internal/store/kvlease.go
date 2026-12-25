@@ -31,3 +31,20 @@ func (s *Store) KVAcquire(ctx context.Context, bucket, key, holder string, ttl t
 	n, err := s.Exec(ctx, `UPDATE kv SET value = ? WHERE bucket = ? AND key = ? AND value = ?`, next, bucket, key, cur)
 	return n == 1, err
 }
+
+// KVRelease gives a lease back early so another replica can take it at once.
+// It does nothing if holder no longer owns it.
+func (s *Store) KVRelease(ctx context.Context, bucket, key, holder string) error {
+	cur, err := s.KVGet(ctx, bucket, key)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if owner, _, _ := strings.Cut(string(cur), "|"); owner != holder {
+		return nil
+	}
+	_, err = s.Exec(ctx, `DELETE FROM kv WHERE bucket = ? AND key = ? AND value = ?`, bucket, key, cur)
+	return err
+}

@@ -77,6 +77,7 @@ func (c *Channel) runCommand(ctx context.Context, cl *client, d *core.Device, ex
 	}
 	name := cl.deviceName(ext)
 	org := c.a.OrgName(ctx)
+	c.scrubPasscode(ctx, cmd)
 
 	var ac *androidmanagement.Command
 	switch cmd.Type {
@@ -145,6 +146,32 @@ func (c *Channel) runCommand(ctx context.Context, cl *client, d *core.Device, ex
 		c.finishOperation(ctx, cmd.ID, o)
 	}
 	return nil
+}
+
+// scrubPasscode removes a new passcode from the stored command once the
+// channel has it in hand, so it is not kept in the database or shown in the
+// command history afterwards. The copy in cmd is left for sending.
+func (c *Channel) scrubPasscode(ctx context.Context, cmd *core.Command) {
+	if cmd.Type != core.CmdClearPasscode && cmd.Type != core.CmdRaw {
+		return
+	}
+	var m map[string]any
+	if json.Unmarshal(cmd.Payload, &m) != nil {
+		return
+	}
+	found := false
+	for _, k := range []string{"new_passcode", "newPassword"} {
+		if s, ok := m[k].(string); ok && s != "" {
+			m[k], found = "(removed after sending)", true
+		}
+	}
+	if !found {
+		return
+	}
+	raw, _ := json.Marshal(m)
+	if _, err := c.a.Store.Exec(ctx, `UPDATE commands SET payload = ? WHERE id = ?`, string(raw), cmd.ID); err != nil {
+		c.a.Log.Warn("android: could not remove the passcode from a stored command", "command", cmd.ID, "err", err)
+	}
 }
 
 // managementMode returns DEVICE_OWNER or PROFILE_OWNER for a device, from the
