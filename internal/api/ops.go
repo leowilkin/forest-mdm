@@ -228,6 +228,62 @@ func checkCommandRole(ctx context.Context, cmdType string) error {
 	return nil
 }
 
+// readCommand returns a copy of a command that is safe to show the caller.
+//
+//   - Values of secret-looking payload fields (a new passcode) are never
+//     returned to anyone; they exist for the device.
+//   - A payload is shown only to people who could have sent that command
+//     type: scripts and native payloads often embed credentials.
+//   - Output of scripts and native commands is shown to operators and up.
+func readCommand(ctx context.Context, c *core.Command) *core.Command {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	role := op.ActorFrom(ctx).Role
+	if len(out.Payload) > 0 {
+		if !role.Allows(commandRole(out.Type)) {
+			out.Payload, out.PayloadHidden = nil, true
+		} else {
+			var m map[string]any
+			if json.Unmarshal(out.Payload, &m) == nil {
+				changed := false
+				for k, v := range m {
+					if s, ok := v.(string); ok && s != "" && secretField(k) {
+						m[k], changed = "(hidden)", true
+					}
+				}
+				if changed {
+					out.Payload, _ = json.Marshal(m)
+				}
+			}
+		}
+	}
+	if len(out.Result) > 0 && !role.Allows(op.Operator) && (out.Type == core.CmdRunScript || out.Type == core.CmdRaw) {
+		out.Result, out.ResultHidden = nil, true
+	}
+	return &out
+}
+
+func readCommands(ctx context.Context, list []*core.Command) []*core.Command {
+	out := make([]*core.Command, len(list))
+	for i, c := range list {
+		out[i] = readCommand(ctx, c)
+	}
+	return out
+}
+
+// secretField reports whether a payload field name holds a secret.
+func secretField(name string) bool {
+	n := strings.ToLower(name)
+	for _, part := range []string{"passcode", "password", "secret"} {
+		if strings.Contains(n, part) {
+			return true
+		}
+	}
+	return n == "pin" || n == "token" || strings.HasSuffix(n, "_pin") || strings.HasSuffix(n, "_token")
+}
+
 type deviceOut struct {
 	*core.Device
 	Online            bool     `json:"online" jsonschema:"seen in the last 15 minutes"`
@@ -385,7 +441,8 @@ func registerDevices(a *app.App, r *op.Registry) {
 			if err := checkCommandRole(ctx, in.Type); err != nil {
 				return nil, err
 			}
-			return a.QueueCommand(ctx, in.ID, in.Type, in.Payload, in.Channel)
+			c, err := a.QueueCommand(ctx, in.ID, in.Type, in.Payload, in.Channel)
+			return readCommand(ctx, c), err
 		})
 
 	type bulkIn struct {
@@ -425,7 +482,7 @@ func registerDevices(a *app.App, r *op.Registry) {
 					out.Skipped[id] = err.Error()
 					continue
 				}
-				out.Queued = append(out.Queued, c)
+				out.Queued = append(out.Queued, readCommand(ctx, c))
 			}
 			return out, nil
 		})
@@ -441,12 +498,15 @@ func registerDevices(a *app.App, r *op.Registry) {
 		func(ctx context.Context, in cmdListIn) (op.Page[*core.Command], error) {
 			limit, offset := in.Norm()
 			list, total, err := a.Store.Commands(ctx, store.CommandFilter{DeviceID: in.DeviceID, Status: in.Status, Type: in.Type, Limit: limit, Offset: offset})
-			return op.Page[*core.Command]{Items: list, Total: total}, err
+			return op.Page[*core.Command]{Items: readCommands(ctx, list), Total: total}, err
 		})
 
 	op.Register(r, op.Meta{ID: "commands.get", Method: "GET", Path: "/commands/{id}", Tag: "commands", Role: op.Viewer,
 		Summary: "Get a command and its result"},
-		func(ctx context.Context, in idIn) (*core.Command, error) { return a.Store.Command(ctx, in.ID) })
+		func(ctx context.Context, in idIn) (*core.Command, error) {
+			c, err := a.Store.Command(ctx, in.ID)
+			return readCommand(ctx, c), err
+		})
 
 	op.Register(r, op.Meta{ID: "commands.cancel", Method: "POST", Path: "/commands/{id}/cancel", Tag: "commands", Role: op.Operator,
 		Summary: "Cancel a command that has not reached the device yet"},
@@ -454,7 +514,8 @@ func registerDevices(a *app.App, r *op.Registry) {
 			if err := a.CancelCommand(ctx, in.ID); err != nil {
 				return nil, err
 			}
-			return a.Store.Command(ctx, in.ID)
+			c, err := a.Store.Command(ctx, in.ID)
+			return readCommand(ctx, c), err
 		})
 
 	type swIn struct {
@@ -947,14 +1008,14 @@ func registerEnrollment(a *app.App, r *op.Registry) {
 // ---- scripts ----
 
 func registerScripts(a *app.App, r *op.Registry) {
-	op.Register(r, op.Meta{ID: "scripts.list", Method: "GET", Path: "/scripts", Tag: "scripts", Role: op.Viewer,
+	op.Register(r, op.Meta{ID: "scripts.list", Method: "GET", Path: "/scripts", Tag: "scripts", Role: op.Operator,
 		Summary: "List saved scripts"},
 		func(ctx context.Context, _ op.Empty) (op.Page[*core.Script], error) {
 			x, err := a.Store.Scripts(ctx)
 			return op.Page[*core.Script]{Items: x, Total: len(x)}, err
 		})
 
-	op.Register(r, op.Meta{ID: "scripts.get", Method: "GET", Path: "/scripts/{id}", Tag: "scripts", Role: op.Viewer,
+	op.Register(r, op.Meta{ID: "scripts.get", Method: "GET", Path: "/scripts/{id}", Tag: "scripts", Role: op.Operator,
 		Summary: "Get a saved script"},
 		func(ctx context.Context, in idIn) (*core.Script, error) { return a.Store.Script(ctx, in.ID) })
 
@@ -1045,7 +1106,7 @@ func registerScripts(a *app.App, r *op.Registry) {
 					out.Skipped[id] = err.Error()
 					continue
 				}
-				out.Queued = append(out.Queued, c)
+				out.Queued = append(out.Queued, readCommand(ctx, c))
 			}
 			return out, nil
 		})

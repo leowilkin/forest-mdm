@@ -169,7 +169,7 @@ func (c *Channel) scrubPasscode(ctx context.Context, cmd *core.Command) {
 		return
 	}
 	raw, _ := json.Marshal(m)
-	if _, err := c.a.Store.Exec(ctx, `UPDATE commands SET payload = ? WHERE id = ?`, string(raw), cmd.ID); err != nil {
+	if err := c.a.Store.SetCommandPayload(ctx, cmd.ID, raw); err != nil {
 		c.a.Log.Warn("android: could not remove the passcode from a stored command", "command", cmd.ID, "err", err)
 	}
 }
