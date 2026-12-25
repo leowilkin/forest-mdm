@@ -175,6 +175,11 @@ SQL must run unchanged on SQLite and PostgreSQL:
 - Schema changes are new files in `internal/store/migrations/`, never edits.
 
 Run the suite on PostgreSQL with `FOREST_TEST_DATABASE_URL=postgres://...`.
+In each test harness, use `testdb.URL(t)` from `forestmdm/internal/testdb`.
+It returns a temporary SQLite file or creates a private PostgreSQL schema
+and drops it at cleanup. Reuse the returned URL when several connections
+should share data. Register store cleanup after calling the helper so the
+connections close before the schema is dropped.
 
 ## Security model
 

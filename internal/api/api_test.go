@@ -3,7 +3,6 @@ package api_test
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,8 +10,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -27,6 +24,7 @@ import (
 	"forestmdm/internal/core"
 	"forestmdm/internal/metrics"
 	"forestmdm/internal/op"
+	"forestmdm/internal/testdb"
 )
 
 // harness boots a full server on a temporary database. Set
@@ -39,41 +37,10 @@ type harness struct {
 	token  string // admin API token, set by setup()
 }
 
-// Give every connection in the pool the same private search path. Never
-// migrate the caller's default schema, even when tests run concurrently.
-func postgresSchema(t *testing.T, dsn string) string {
-	t.Helper()
-	u, err := url.Parse(dsn)
-	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
-		t.Fatal("FOREST_TEST_DATABASE_URL must be a PostgreSQL URL")
-	}
-	db, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	schema := "forest_test_" + app.NewSecret(12)
-	if _, err := db.ExecContext(t.Context(), "CREATE SCHEMA "+schema); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := db.Exec("DROP SCHEMA " + schema + " CASCADE"); err != nil {
-			t.Error(err)
-		}
-	})
-	q := u.Query()
-	q.Set("search_path", schema)
-	u.RawQuery = q.Encode()
-	return u.String()
-}
-
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	dir := t.TempDir()
-	cfg := app.Config{DataDir: dir, DatabaseURL: "sqlite:" + filepath.Join(dir, "forest.db"), SetupCode: "TEST-CODE", AgentDir: filepath.Join(dir, "agents"), Dev: true}
-	if pg := os.Getenv("FOREST_TEST_DATABASE_URL"); pg != "" {
-		cfg.DatabaseURL = postgresSchema(t, pg)
-	}
+	cfg := app.Config{DataDir: dir, DatabaseURL: testdb.URL(t), SetupCode: "TEST-CODE", AgentDir: filepath.Join(dir, "agents"), Dev: true}
 	a, err := app.New(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
@@ -854,7 +821,7 @@ func TestSetupCodeIsThrottled(t *testing.T) {
 	}
 	// Generated codes carry 80 bits.
 	dir := t.TempDir()
-	a, err := app.New(context.Background(), app.Config{DataDir: dir, DatabaseURL: "sqlite:" + filepath.Join(dir, "forest.db")}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	a, err := app.New(context.Background(), app.Config{DataDir: dir, DatabaseURL: testdb.URL(t)}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
