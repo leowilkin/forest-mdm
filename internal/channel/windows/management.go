@@ -23,10 +23,9 @@ func (c *channel) acquire(ctx context.Context, id string) (context.Context, func
 	const bucket = "windows.leases"
 	key := app.HashSecret(id)
 	now := time.Now()
-	value := []byte(fmt.Sprintf("%020d%s", now.Add(time.Minute).UnixMilli(), app.NewSecret(12)))
-	n, err := c.a.Store.Exec(ctx, `INSERT INTO kv (bucket,key,value) VALUES (?,?,?)
- ON CONFLICT (bucket,key) DO UPDATE SET value = excluded.value WHERE kv.value < ?`, bucket, key, value, []byte(fmt.Sprintf("%020d", now.UnixMilli())))
-	if err != nil || n != 1 {
+	holder := app.NewSecret(16)
+	ok, err := c.a.Store.KVAcquire(ctx, bucket, key, holder, time.Minute)
+	if err != nil || !ok {
 		return ctx, nil, false
 	}
 	request, cancel := context.WithDeadline(ctx, now.Add(45*time.Second))
@@ -34,7 +33,7 @@ func (c *channel) acquire(ctx context.Context, id string) (context.Context, func
 		cancel()
 		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer stop()
-		_, _ = c.a.Store.Exec(cleanup, "DELETE FROM kv WHERE bucket=? AND key=? AND value=?", bucket, key, value)
+		_ = c.a.Store.KVRelease(cleanup, bucket, key, holder)
 	}, true
 }
 
