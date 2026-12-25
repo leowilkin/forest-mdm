@@ -38,10 +38,11 @@ func (*channel) Info() app.ChannelInfo {
 		Settings: map[core.Platform][]string{core.Windows: settingKeys},
 		Notes: []string{
 			"PCs poll on a schedule. There is no WNS push or reliable desktop remote lock. A successful wipe or restart means Windows accepted the request.",
+			"Device certificates last one year. Automatic renewal is unavailable. Unenroll and enroll again to replace a certificate.",
 			"Use the Forest agent for installed software and scripts. Some PCs omit storage totals, battery or security information.",
 			"DeviceLock follows Windows password complexity rules. Failed sign-ins can trigger BitLocker recovery. Forest does not escrow recovery keys or configure a lock grace period.",
 			"Wi-Fi supports open, WPA2 Personal and WPA3 Personal. Use a custom WLAN profile for enterprise authentication.",
-			"Store blocking requires Enterprise or Education. Account restrictions cover adding email and Microsoft accounts. USB storage also covers SD cards. Voice assistant control applies to Cortana only.",
+			"Cloud backup controls Windows Backup on supported builds. Sideloading restrictions cover trusted packaged apps. Store blocking requires Enterprise or Education. Account restrictions cover adding email and Microsoft accounts. USB storage also covers SD cards. Voice assistant control applies to Cortana only.",
 			"Removing a policy deletes settings where supported. Firewall profile switches are replace-only. Removing an encryption requirement leaves disks encrypted.",
 			"For raw commands supply a syncml field containing one XML command, for example <Get><Item><Target><LocURI>./DevInfo/Mod</LocURI></Target></Item></Get>. Forest assigns the command ID.",
 		}}
@@ -152,7 +153,7 @@ func (c *channel) Guide(ctx context.Context) (*app.Guide, error) {
 	g.Steps = []app.Step{
 		{ID: "address", Title: "Use a trusted HTTPS address", State: done(https(s.PublicURL)), Blocks: []app.Block{
 			app.Status("HTTPS server address", https(s.PublicURL), s.PublicURL),
-			app.Text("Set the public address in Forest setup, for example https://mdm.example.test with no path. Use a certificate the PC trusts. Forward /EnrollmentServer/ and /ManagementServer/ over HTTPS to Forest without a sign-in page or client certificate requirement. Keep request bodies out of proxy logs."),
+			app.Text("Set the public address in Forest setup, for example https://mdm.example.test with no path. Use a certificate the PC trusts. Forward /EnrollmentServer/ and /ManagementServer/ over HTTPS to Forest without a sign-in page or client certificate requirement. Preserve Content-Length on responses. Keep request bodies out of proxy logs."),
 		}},
 		{ID: "settings", Title: "Enable Windows enrollment", State: done(s.Enabled && domainOK(s.Domain)), Blocks: []app.Block{
 			app.Text("Use a domain you control. The address identifies your server. The enrollment password proves permission to join. PCs poll after enrollment, at sign-in and on the schedule below."),

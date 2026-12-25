@@ -6,8 +6,10 @@ import (
 	"crypto/md5" // OMA-DM 1.2 DIGEST
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
@@ -15,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -86,9 +89,12 @@ func (e *envelope) reply(w http.ResponseWriter, code int, action, body string) {
 	}
 	w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(code)
-	fmt.Fprintf(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:o="%s" xmlns:u="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+	payload := fmt.Sprintf(`<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:o="%s" xmlns:u="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 <s:Header><a:Action s:mustUnderstand="1">%s</a:Action><a:RelatesTo>%s</a:RelatesTo>%s</s:Header><s:Body>%s</s:Body></s:Envelope>`, securityNS, action, escape(e.Message), security, body)
+	// MS-MDE2 clients require a non-chunked policy response.
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	w.WriteHeader(code)
+	_, _ = io.WriteString(w, payload)
 }
 func (e *envelope) fault(w http.ResponseWriter, code int, msg string) {
 	e.reply(w, code, "http://www.w3.org/2005/08/addressing/fault", `<s:Fault><s:Code><s:Value>s:Sender</s:Value></s:Code><s:Reason><s:Text xml:lang="en-US">`+escape(msg)+`</s:Text></s:Reason></s:Fault>`)
@@ -142,8 +148,8 @@ func (c *channel) soap(w http.ResponseWriter, r *http.Request) {
 	}
 	id := attrs["DeviceID"]
 	der, err := b64.DecodeString(strings.TrimSpace(e.Request.Token.Data))
-	csr, parseErr := x509.ParseCertificateRequest(der)
-	if id == "" || len(id) > 256 || err != nil || parseErr != nil || !validCSR(csr) {
+	csr := parseCSR(der)
+	if id == "" || len(id) > 256 || err != nil || csr == nil {
 		e.fault(w, 400, "Start enrollment again with a valid device ID and signed RSA request.")
 		return
 	}
@@ -159,7 +165,11 @@ func (c *channel) soap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret := app.NewSecret(32)
-	verifier := md5.Sum([]byte(id + ":" + secret))
+	// Bind APPSRV to the issued certificate rather than a user-selected
+	// name. Behind a TLS terminator the challenge proves possession of the
+	// matching enrollment secret, not possession of the RSA private key.
+	username := fmt.Sprintf("%x", sha256.Sum256(cert))
+	verifier := md5.Sum([]byte(username + ":" + secret))
 	state, _ := json.Marshal(identity{Verifier: c.a.Encrypt(verifier[:]), Poll: s.PollMinutes})
 	// A reusable enrollment password does not authorize replacing an existing
 	// identity. Never use caller-supplied hardware identifiers to select a link.
@@ -169,11 +179,7 @@ func (c *channel) soap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	if _, err = c.a.Store.ChannelLink(ctx, ID, id); !errors.Is(err, store.ErrNotFound) {
-		e.fault(w, 409, "Check for an existing enrollment before trying again.")
-		return
-	}
-	_, err = c.a.Enroll(ctx, app.EnrollRequest{Channel: ID, ExternalID: id, Platform: core.Windows, Name: attrs["DeviceName"], OSVersion: attrs["OSVersion"], Token: tok, State: state})
+	_, err = c.a.Enroll(ctx, app.EnrollRequest{Channel: ID, ExternalID: id, Platform: core.Windows, Name: attrs["DeviceName"], HardwareUUID: attrs["HWDevID"], OSVersion: attrs["OSVersion"], Token: tok, State: state})
 	if err != nil {
 		var oe *op.Error
 		if errors.As(err, &oe) {
@@ -183,13 +189,46 @@ func (c *channel) soap(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	doc := provision(s, id, secret, attrs["EnrollmentType"], ca.cert.Raw, cert)
+	doc := provision(s, username, secret, attrs["EnrollmentType"], ca.cert.Raw, cert)
 	e.reply(w, 200, enrollmentNS+"/RSTRC/wstep", `<RequestSecurityTokenResponseCollection xmlns="http://docs.oasis-open.org/ws-sx/ws-trust/200512"><RequestSecurityTokenResponse><TokenType>`+tokenNS+`DeviceEnrollmentToken</TokenType><RequestedSecurityToken><o:BinarySecurityToken ValueType="`+tokenNS+`DeviceEnrollmentProvisionDoc" EncodingType="`+securityNS+`#base64binary">`+b64.EncodeToString([]byte(doc))+`</o:BinarySecurityToken></RequestedSecurityToken><RequestID xmlns="`+enrollmentNS+`">0</RequestID><DispositionMessage xmlns="`+enrollmentNS+`"/></RequestSecurityTokenResponse></RequestSecurityTokenResponseCollection>`)
 }
 
-func validCSR(req *x509.CertificateRequest) bool {
+// Some Windows clients encode ! or NUL in a PrintableString subject.
+// We issue our own subject and ignore all requested extensions. For these
+// requests treat the subject as opaque, retaining the exact signed bytes.
+// Only accept the RSA/SHA-256 algorithm advertised by our XCEP policy.
+func parseCSR(der []byte) *x509.CertificateRequest {
+	req, err := x509.ParseCertificateRequest(der)
+	if err != nil {
+		var wire struct {
+			Info struct {
+				Raw        asn1.RawContent
+				Version    int
+				Subject    asn1.RawValue
+				SPKI       asn1.RawValue
+				Attributes asn1.RawValue `asn1:"tag:0,optional"`
+			}
+			Algorithm pkix.AlgorithmIdentifier
+			Signature asn1.BitString
+		}
+		rest, err := asn1.Unmarshal(der, &wire)
+		if err != nil || len(rest) != 0 || wire.Info.Version != 0 || wire.Info.Subject.Tag != asn1.TagSequence ||
+			!wire.Algorithm.Algorithm.Equal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 11}) ||
+			wire.Signature.BitLength != len(wire.Signature.Bytes)*8 {
+			return nil
+		}
+		key, err := x509.ParsePKIXPublicKey(wire.Info.SPKI.FullBytes)
+		if err != nil {
+			return nil
+		}
+		req = &x509.CertificateRequest{PublicKey: key, RawTBSCertificateRequest: wire.Info.Raw, Signature: wire.Signature.Bytes, SignatureAlgorithm: x509.SHA256WithRSA}
+	}
+
 	key, ok := req.PublicKey.(*rsa.PublicKey)
-	return ok && key.N.BitLen() >= 2048 && key.N.BitLen() <= 8192 && req.CheckSignature() == nil
+	if !ok || key.N.BitLen() < 2048 || key.N.BitLen() > 8192 || req.SignatureAlgorithm != x509.SHA256WithRSA && req.SignatureAlgorithm != x509.SHA256WithRSAPSS || req.CheckSignature() != nil {
+		return nil
+	}
+	return req
 }
 
 type issuer struct {
