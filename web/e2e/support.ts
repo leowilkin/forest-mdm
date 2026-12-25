@@ -32,12 +32,15 @@ export async function adminApi(request: APIRequestContext) {
     const res = await request.fetch(`${SERVER}/api/v1${path}`, { method, data, headers });
     const text = await res.text();
     expect(res.ok(), `${method} ${path}: ${text}`).toBeTruthy();
-    return (text ? JSON.parse(text) : undefined) as T;
+    const body = text ? JSON.parse(text) : undefined;
+    // Any change to the admin's factors (a new passkey, fresh recovery codes)
+    // replaces every recovery code, so keep the pool in step with the server.
+    if (path === "/auth/security" && body?.codes?.length) writeFileSync(codesPath, JSON.stringify(body.codes));
+    return body as T;
   };
   await call("POST", "/auth/security", { action: "verify", code: nextCode() });
   if (JSON.parse(readFileSync(codesPath, "utf8")).length < 5) {
-    const { codes } = await call<{ codes: string[] }>("POST", "/auth/security", { action: "recovery" });
-    writeFileSync(codesPath, JSON.stringify(codes));
+    await call("POST", "/auth/security", { action: "recovery" });
   }
   return call;
 }

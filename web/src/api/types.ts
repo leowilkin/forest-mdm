@@ -41,6 +41,10 @@ export type PolicyStatus = Item<"policies.status">;
 export type Command = Ok<"commands.get">;
 export type BulkResult = Ok<"commands.bulk">;
 
+export type Person = Item<"people.list">;
+export type Team = Item<"teams.list">;
+export type OwnerLabel = Item<"people.unmatched_labels">;
+
 export type Group = Ok<"groups.get">;
 export type GroupRule = NonNullable<Group["rule"]>;
 

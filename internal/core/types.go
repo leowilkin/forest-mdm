@@ -93,7 +93,12 @@ type Device struct {
 	Manufacturer string          `json:"manufacturer,omitempty"`
 	OSVersion    string          `json:"os_version,omitempty"`
 	Status       string          `json:"status" jsonschema:"pending, enrolled or unenrolled"`
-	AssignedUser string          `json:"assigned_user,omitempty" jsonschema:"free-form owner label, e.g. an email"`
+	PersonID     string          `json:"person_id,omitempty" jsonschema:"the person this device is assigned to; see people_list"`
+	Person       *PersonRef      `json:"person,omitempty" jsonschema:"read-only: name and email of the assigned person"`
+	TeamID       string          `json:"team_id,omitempty" jsonschema:"a team the device belongs to directly, for shared devices nobody owns"`
+	Team         *TeamRef        `json:"team,omitempty" jsonschema:"read-only: name of the team in team_id"`
+	TeamIDs      []string        `json:"team_ids" jsonschema:"read-only: every team the device belongs to: team_id plus the teams of the assigned person"`
+	AssignedUser string          `json:"assigned_user,omitempty" jsonschema:"older free-text owner label. Assign a person with person_id instead; doing so clears this label. people_unmatched_labels lists the labels still in use"`
 	Notes        string          `json:"notes,omitempty"`
 	Facts        Facts           `json:"facts"`
 	Channels     []DeviceChannel `json:"channels" jsonschema:"the management channels this device is connected through"`
@@ -188,7 +193,46 @@ type GroupRule struct {
 	OSVersionMin         string     `json:"os_version_min,omitempty" jsonschema:"dotted version, inclusive"`
 	OSVersionMax         string     `json:"os_version_max,omitempty" jsonschema:"dotted version, inclusive"`
 	Supervised           *bool      `json:"supervised,omitempty"`
-	AssignedUserContains string     `json:"assigned_user_contains,omitempty"`
+	AssignedUserContains string     `json:"assigned_user_contains,omitempty" jsonschema:"text in the assigned person's name or email, or in the older owner label"`
+	PersonIDs            []string   `json:"person_ids,omitempty" jsonschema:"match devices assigned to any of these people"`
+	TeamIDs              []string   `json:"team_ids,omitempty" jsonschema:"match devices that belong to any of these teams, directly or through their person"`
+}
+
+// Person is someone devices are assigned to. People are not console users:
+// they do not sign in, they own devices.
+type Person struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Email       string   `json:"email,omitempty" jsonschema:"unique when set; stored in lowercase"`
+	ExternalID  string   `json:"external_id,omitempty" jsonschema:"the person's id in another directory, unique when set"`
+	TeamIDs     []string `json:"team_ids" jsonschema:"teams this person is on"`
+	DeviceCount int      `json:"device_count"`
+	CreatedAt   Time     `json:"created_at"`
+	UpdatedAt   Time     `json:"updated_at"`
+}
+
+// PersonRef is the part of a person shown alongside a device.
+type PersonRef struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Email string `json:"email,omitempty"`
+}
+
+// TeamRef is the part of a team shown alongside a device.
+type TeamRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// Team is a set of people. A device belongs to the teams of its person, and
+// can also belong to one team directly.
+type Team struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	PersonCount int    `json:"person_count"`
+	DeviceCount int    `json:"device_count" jsonschema:"devices assigned to the team directly or to its people"`
+	CreatedAt   Time   `json:"created_at"`
 }
 
 // Policy is a named, versioned set of settings assigned to groups. One policy

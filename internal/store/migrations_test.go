@@ -16,10 +16,12 @@ import (
 // database that already applied it would silently miss the edit. To change
 // the schema, add a new file and add its hash here.
 var applied = map[string]string{
-	"0004_security.sql":             "b141ed47886f2182cbd70b07cdc2a71c88f879c36d496a105f112d6c8dd40cc1",
 	"0001_init.sql":                 "2a0cdc18569f43a8645a3f5ecbc26cbcaf3639c567eb5ea12d514183a8709d21",
 	"0002_token_device.sql":         "7d9f7acd6d82fcc0a8518b681a7876cb64fa644e2a16c6705b141db59bfb497f",
 	"0003_one_link_per_channel.sql": "e0f393ff5ad61842b0288312103250f7b0c0e230273071366d009bc277788de5",
+	"0004_security.sql":             "b141ed47886f2182cbd70b07cdc2a71c88f879c36d496a105f112d6c8dd40cc1",
+	"0005_people_and_teams.sql":     "067272aef4337b80bd23d4c84aedb87366c68f174cb94a79603984d8b5ea1bf6",
+	"0006_device_team.sql":          "b6143e1c6fc257d17da1e8f3446beed4889c402ee7700017753fa8a63baa9235",
 }
 
 func TestMigrationsAreNeverEdited(t *testing.T) {

@@ -104,6 +104,9 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 		Description: "Every device in this instance.", Builtin: true, CreatedAt: core.Now()}); err != nil {
 		return nil, err
 	}
+	if err := a.adoptOwnerLabels(ctx); err != nil {
+		return nil, fmt.Errorf("assign devices to people: %w", err)
+	}
 	return a, nil
 }
 

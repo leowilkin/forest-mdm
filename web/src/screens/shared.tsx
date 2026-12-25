@@ -67,6 +67,15 @@ export function useGroups() {
   return useQuery({ queryKey: ["groups"], queryFn: api.groups, staleTime: 15_000 });
 }
 
+export function useTeams() {
+  return useQuery({ queryKey: ["teams"], queryFn: api.teams, staleTime: 15_000 });
+}
+
+/** Who a device belongs to: its person, else its own team, else the older free-text label. */
+export function ownerOf(d: Device): string {
+  return d.person?.name || (d.team ? `${d.team.name} (team)` : "") || d.assigned_user || "";
+}
+
 /** A dialog to choose devices by searching, for adding to groups and running scripts. */
 export function DevicePicker({
   open,
@@ -160,7 +169,7 @@ export function DevicePicker({
               <input type="checkbox" className="check" checked={picked.has(d.id)} onChange={() => toggle(d.id)} />
               <Icon name={platformIcon(d.platform)} />
               <span className="pickrow__name">{d.name}</span>
-              <span className="pickrow__hint">{[platformLabel(d.platform), d.assigned_user].filter(Boolean).join(", ")}</span>
+              <span className="pickrow__hint">{[platformLabel(d.platform), ownerOf(d)].filter(Boolean).join(", ")}</span>
             </label>
           </li>
         ))}
