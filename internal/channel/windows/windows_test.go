@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"database/sql"
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
@@ -17,9 +16,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,6 +24,7 @@ import (
 	"forestmdm/internal/app"
 	"forestmdm/internal/channel/windows"
 	"forestmdm/internal/core"
+	"forestmdm/internal/testdb"
 )
 
 const (
@@ -51,33 +48,7 @@ type harness struct {
 func boot(t *testing.T) *harness {
 	t.Helper()
 	dir := t.TempDir()
-	cfg := app.Config{DataDir: dir, DatabaseURL: "sqlite:" + filepath.Join(dir, "test.db"), SetupCode: "TEST-CODE", PublicURL: base, Dev: true}
-	// Optional isolated PostgreSQL runs use the same schema on both
-	// replicas and a fresh schema per test, including the setup wizard.
-	if pg := os.Getenv("FOREST_TEST_DATABASE_URL"); pg != "" {
-		u, err := url.Parse(pg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		db, err := sql.Open("pgx", pg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { db.Close() })
-		schema := "windows_test_" + app.NewSecret(8)
-		if _, err = db.Exec("CREATE SCHEMA " + schema); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if _, err := db.Exec("DROP SCHEMA " + schema + " CASCADE"); err != nil {
-				t.Error(err)
-			}
-		})
-		params := u.Query()
-		params.Set("search_path", schema)
-		u.RawQuery = params.Encode()
-		cfg.DatabaseURL = u.String()
-	}
+	cfg := app.Config{DataDir: dir, DatabaseURL: testdb.URL(t), SetupCode: "TEST-CODE", PublicURL: base, Dev: true}
 	h := &harness{t: t}
 	for i := range h.servers {
 		a, err := app.New(t.Context(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))

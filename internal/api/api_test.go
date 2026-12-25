@@ -1008,7 +1008,7 @@ func TestCommandSecrets(t *testing.T) {
 // Replicas that start together on an empty database must all come up.
 func TestConcurrentFirstStart(t *testing.T) {
 	dir := t.TempDir()
-	cfg := app.Config{DataDir: dir, DatabaseURL: "sqlite:" + filepath.Join(dir, "forest.db"), SecretKey: "test-key", SetupCode: "TEST-CODE"}
+	cfg := app.Config{DataDir: dir, DatabaseURL: testdb.URL(t), SecretKey: "test-key", SetupCode: "TEST-CODE"}
 	errs := make(chan error, 6)
 	for i := 0; i < cap(errs); i++ {
 		go func() {
