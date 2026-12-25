@@ -1,0 +1,633 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+
+	"forestmdm/internal/core"
+)
+
+// ---- groups ----
+
+const groupCols = `g.id, g.name, g.description, g.dynamic, g.rule, g.builtin, g.created_at`
+
+func scanGroup(sc scanner) (*core.Group, error) {
+	var g core.Group
+	var rule string
+	if err := sc.Scan(&g.ID, &g.Name, &g.Description, &g.Dynamic, &rule, &g.Builtin, &g.CreatedAt, &g.DeviceCount); err != nil {
+		return nil, err
+	}
+	if rule != "" {
+		g.Rule = &core.GroupRule{}
+		_ = json.Unmarshal([]byte(rule), g.Rule)
+	}
+	return &g, nil
+}
+
+const groupSelect = `SELECT ` + groupCols + `,
+	CASE WHEN g.id = 'all' THEN (SELECT COUNT(*) FROM devices)
+	     ELSE (SELECT COUNT(*) FROM group_members m WHERE m.group_id = g.id) END
+	FROM device_groups g`
+
+func (s *Store) Groups(ctx context.Context) ([]*core.Group, error) {
+	rows, err := s.Query(ctx, groupSelect+` ORDER BY g.builtin DESC, LOWER(g.name)`)
+	return collect(rows, err, scanGroup)
+}
+
+func (s *Store) Group(ctx context.Context, id string) (*core.Group, error) {
+	g, err := scanGroup(s.QueryRow(ctx, groupSelect+` WHERE g.id = ?`, id))
+	return g, notFound(err)
+}
+
+func ruleJSON(r *core.GroupRule) string {
+	if r == nil {
+		return ""
+	}
+	b, _ := json.Marshal(r)
+	return string(b)
+}
+
+func (s *Store) InsertGroup(ctx context.Context, g *core.Group) error {
+	_, err := s.Exec(ctx, `INSERT INTO device_groups (id, name, description, dynamic, rule, builtin, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		g.ID, g.Name, g.Description, g.Dynamic, ruleJSON(g.Rule), g.Builtin, g.CreatedAt)
+	return err
+}
+
+func (s *Store) UpdateGroup(ctx context.Context, g *core.Group) error {
+	_, err := s.Exec(ctx, `UPDATE device_groups SET name = ?, description = ?, dynamic = ?, rule = ? WHERE id = ?`,
+		g.Name, g.Description, g.Dynamic, ruleJSON(g.Rule), g.ID)
+	return err
+}
+
+func (s *Store) DeleteGroup(ctx context.Context, id string) error {
+	_, err := s.Exec(ctx, `DELETE FROM device_groups WHERE id = ? AND builtin = FALSE`, id)
+	return err
+}
+
+func (s *Store) AddGroupMembers(ctx context.Context, groupID string, deviceIDs []string) error {
+	for _, id := range deviceIDs {
+		if _, err := s.Exec(ctx, `INSERT INTO group_members (group_id, device_id) VALUES (?, ?) ON CONFLICT DO NOTHING`, groupID, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) RemoveGroupMembers(ctx context.Context, groupID string, deviceIDs []string) error {
+	for _, id := range deviceIDs {
+		if _, err := s.Exec(ctx, `DELETE FROM group_members WHERE group_id = ? AND device_id = ?`, groupID, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetGroupMembers replaces the membership of a group (used for dynamic groups).
+func (s *Store) SetGroupMembers(ctx context.Context, groupID string, deviceIDs []string) error {
+	return s.Tx(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM group_members WHERE group_id = ?`, groupID); err != nil {
+			return err
+		}
+		for _, id := range deviceIDs {
+			if _, err := tx.Exec(ctx, `INSERT INTO group_members (group_id, device_id) VALUES (?, ?)`, groupID, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// DeviceGroupIDs returns the groups a device is in, always including "all".
+func (s *Store) DeviceGroupIDs(ctx context.Context, deviceID string) ([]string, error) {
+	rows, err := s.Query(ctx, `SELECT group_id FROM group_members WHERE device_id = ?`, deviceID)
+	ids, err := collect(rows, err, func(sc scanner) (string, error) {
+		var id string
+		return id, sc.Scan(&id)
+	})
+	return append([]string{core.AllDevicesGroupID}, ids...), err
+}
+
+// GroupDeviceIDs returns the devices in a group.
+func (s *Store) GroupDeviceIDs(ctx context.Context, groupID string) ([]string, error) {
+	q, args := `SELECT device_id FROM group_members WHERE group_id = ?`, []any{groupID}
+	if groupID == core.AllDevicesGroupID {
+		q, args = `SELECT id FROM devices`, nil
+	}
+	rows, err := s.Query(ctx, q, args...)
+	return collect(rows, err, func(sc scanner) (string, error) {
+		var id string
+		return id, sc.Scan(&id)
+	})
+}
+
+// ---- policies ----
+
+const policyCols = `id, name, description, enabled, priority, version, spec, created_at, updated_at`
+
+func scanPolicy(sc scanner) (*core.Policy, error) {
+	var p core.Policy
+	var spec string
+	if err := sc.Scan(&p.ID, &p.Name, &p.Description, &p.Enabled, &p.Priority, &p.Version, &spec, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(spec), &p.Spec)
+	p.GroupIDs = []string{}
+	return &p, nil
+}
+
+func (s *Store) attachPolicyGroups(ctx context.Context, ps []*core.Policy) error {
+	if len(ps) == 0 {
+		return nil
+	}
+	byID := map[string]*core.Policy{}
+	for _, p := range ps {
+		byID[p.ID] = p
+	}
+	rows, err := s.Query(ctx, `SELECT policy_id, group_id FROM policy_groups ORDER BY group_id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pid, gid string
+		if err := rows.Scan(&pid, &gid); err != nil {
+			return err
+		}
+		if p := byID[pid]; p != nil {
+			p.GroupIDs = append(p.GroupIDs, gid)
+		}
+	}
+	return rows.Err()
+}
+
+func (s *Store) Policies(ctx context.Context) ([]*core.Policy, error) {
+	rows, err := s.Query(ctx, `SELECT `+policyCols+` FROM policies ORDER BY priority DESC, LOWER(name)`)
+	ps, err := collect(rows, err, scanPolicy)
+	if err != nil {
+		return nil, err
+	}
+	return ps, s.attachPolicyGroups(ctx, ps)
+}
+
+func (s *Store) Policy(ctx context.Context, id string) (*core.Policy, error) {
+	p, err := scanPolicy(s.QueryRow(ctx, `SELECT `+policyCols+` FROM policies WHERE id = ?`, id))
+	if err != nil {
+		return nil, notFound(err)
+	}
+	return p, s.attachPolicyGroups(ctx, []*core.Policy{p})
+}
+
+// SavePolicy inserts or updates a policy and its group assignments.
+func (s *Store) SavePolicy(ctx context.Context, p *core.Policy) error {
+	spec, _ := json.Marshal(p.Spec)
+	return s.Tx(ctx, func(tx *Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO policies (`+policyCols+`) VALUES (`+placeholders(9)+`)
+			ON CONFLICT (id) DO UPDATE SET name = excluded.name, description = excluded.description, enabled = excluded.enabled,
+			priority = excluded.priority, version = excluded.version, spec = excluded.spec, updated_at = excluded.updated_at`,
+			p.ID, p.Name, p.Description, p.Enabled, p.Priority, p.Version, string(spec), p.CreatedAt, p.UpdatedAt)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM policy_groups WHERE policy_id = ?`, p.ID); err != nil {
+			return err
+		}
+		for _, gid := range p.GroupIDs {
+			if _, err := tx.Exec(ctx, `INSERT INTO policy_groups (policy_id, group_id) VALUES (?, ?)`, p.ID, gid); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) DeletePolicy(ctx context.Context, id string) error {
+	_, err := s.Exec(ctx, `DELETE FROM policies WHERE id = ?`, id)
+	return err
+}
+
+// PoliciesForDevice returns the enabled policies assigned to a device through
+// any of its groups, highest priority first.
+func (s *Store) PoliciesForDevice(ctx context.Context, deviceID string) ([]*core.Policy, error) {
+	rows, err := s.Query(ctx, `SELECT `+policyCols+` FROM policies WHERE enabled = TRUE AND id IN (
+		SELECT policy_id FROM policy_groups WHERE group_id = 'all' OR group_id IN (SELECT group_id FROM group_members WHERE device_id = ?))
+		ORDER BY priority DESC, LOWER(name)`, deviceID)
+	return collect(rows, err, scanPolicy)
+}
+
+func scanPolicyStatus(sc scanner) (core.PolicyStatus, error) {
+	var p core.PolicyStatus
+	return p, sc.Scan(&p.DeviceID, &p.PolicyID, &p.Channel, &p.Version, &p.Status, &p.Detail, &p.UpdatedAt)
+}
+
+const policyStatusCols = `device_id, policy_id, channel, version, status, detail, updated_at`
+
+func (s *Store) SetPolicyStatus(ctx context.Context, ps core.PolicyStatus) error {
+	_, err := s.Exec(ctx, `INSERT INTO policy_status (`+policyStatusCols+`) VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (device_id, policy_id, channel) DO UPDATE SET version = excluded.version, status = excluded.status,
+		detail = excluded.detail, updated_at = excluded.updated_at`,
+		ps.DeviceID, ps.PolicyID, ps.Channel, ps.Version, ps.Status, ps.Detail, ps.UpdatedAt)
+	return err
+}
+
+// PolicyStatuses lists statuses filtered by device and/or policy (either may be empty).
+func (s *Store) PolicyStatuses(ctx context.Context, deviceID, policyID string) ([]core.PolicyStatus, error) {
+	var conds []string
+	var args []any
+	if deviceID != "" {
+		conds, args = append(conds, `device_id = ?`), append(args, deviceID)
+	}
+	if policyID != "" {
+		conds, args = append(conds, `policy_id = ?`), append(args, policyID)
+	}
+	q := `SELECT ` + policyStatusCols + ` FROM policy_status`
+	if len(conds) > 0 {
+		q += ` WHERE ` + strings.Join(conds, " AND ")
+	}
+	rows, err := s.Query(ctx, q+` ORDER BY updated_at DESC`, args...)
+	return collect(rows, err, scanPolicyStatus)
+}
+
+// DeletePolicyStatusExcept removes a device's statuses for policies no longer assigned to it.
+func (s *Store) DeletePolicyStatusExcept(ctx context.Context, deviceID string, keepPolicyIDs []string) error {
+	q, args := `DELETE FROM policy_status WHERE device_id = ?`, []any{deviceID}
+	if len(keepPolicyIDs) > 0 {
+		q += ` AND policy_id NOT IN (` + placeholders(len(keepPolicyIDs)) + `)`
+		args = append(args, anySlice(keepPolicyIDs)...)
+	}
+	_, err := s.Exec(ctx, q, args...)
+	return err
+}
+
+// ---- commands ----
+
+const commandCols = `id, device_id, channel, type, payload, status, result, error, created_by, created_at, updated_at, expires_at`
+
+func scanCommand(sc scanner) (*core.Command, error) {
+	var c core.Command
+	var payload, result string
+	if err := sc.Scan(&c.ID, &c.DeviceID, &c.Channel, &c.Type, &payload, &c.Status, &result, &c.Error, &c.CreatedBy,
+		&c.CreatedAt, &c.UpdatedAt, &c.ExpiresAt); err != nil {
+		return nil, err
+	}
+	if payload != "" {
+		c.Payload = json.RawMessage(payload)
+	}
+	if result != "" {
+		c.Result = json.RawMessage(result)
+	}
+	return &c, nil
+}
+
+func (s *Store) InsertCommand(ctx context.Context, c *core.Command) error {
+	_, err := s.Exec(ctx, `INSERT INTO commands (`+commandCols+`) VALUES (`+placeholders(12)+`)`,
+		c.ID, c.DeviceID, c.Channel, c.Type, string(c.Payload), c.Status, string(c.Result), c.Error, c.CreatedBy,
+		c.CreatedAt, c.UpdatedAt, c.ExpiresAt)
+	return err
+}
+
+func (s *Store) Command(ctx context.Context, id string) (*core.Command, error) {
+	c, err := scanCommand(s.QueryRow(ctx, `SELECT `+commandCols+` FROM commands WHERE id = ?`, id))
+	return c, notFound(err)
+}
+
+// CommandFilter narrows a command listing.
+type CommandFilter struct {
+	DeviceID string
+	Status   string
+	Type     string
+	Limit    int
+	Offset   int
+}
+
+func (s *Store) Commands(ctx context.Context, f CommandFilter) ([]*core.Command, int, error) {
+	var conds []string
+	var args []any
+	if f.DeviceID != "" {
+		conds, args = append(conds, `device_id = ?`), append(args, f.DeviceID)
+	}
+	if f.Status != "" {
+		conds, args = append(conds, `status = ?`), append(args, f.Status)
+	}
+	if f.Type != "" {
+		conds, args = append(conds, `type = ?`), append(args, f.Type)
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = ` WHERE ` + strings.Join(conds, " AND ")
+	}
+	var total int
+	if err := s.QueryRow(ctx, `SELECT COUNT(*) FROM commands`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.Query(ctx, `SELECT `+commandCols+` FROM commands`+where+` ORDER BY created_at DESC, id LIMIT ? OFFSET ?`,
+		append(args, f.Limit, f.Offset)...)
+	out, err := collect(rows, err, scanCommand)
+	return out, total, err
+}
+
+// ClaimCommands atomically moves a device's queued commands on one channel to
+// "sent" and returns them, oldest first. Safe with several server replicas.
+func (s *Store) ClaimCommands(ctx context.Context, deviceID, channel string, max int) ([]*core.Command, error) {
+	var out []*core.Command
+	err := s.Tx(ctx, func(tx *Tx) error {
+		now := nowMillis()
+		if _, err := tx.Exec(ctx, `UPDATE commands SET status = ?, updated_at = ? WHERE device_id = ? AND channel = ? AND status = ? AND expires_at IS NOT NULL AND expires_at < ?`,
+			core.CmdExpired, now, deviceID, channel, core.CmdQueued, now); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT `+commandCols+` FROM commands WHERE device_id = ? AND channel = ? AND status = ? ORDER BY created_at, id LIMIT ?`,
+			deviceID, channel, core.CmdQueued, max)
+		cmds, err := collect(rows, err, scanCommand)
+		if err != nil {
+			return err
+		}
+		for _, c := range cmds {
+			n, err := tx.Exec(ctx, `UPDATE commands SET status = ?, updated_at = ? WHERE id = ? AND status = ?`, core.CmdSent, now, c.ID, core.CmdQueued)
+			if err != nil {
+				return err
+			}
+			if n == 1 {
+				c.Status = core.CmdSent
+				out = append(out, c)
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// HasQueuedCommands reports whether a device has commands waiting on a channel.
+func (s *Store) HasQueuedCommands(ctx context.Context, deviceID, channel string) (bool, error) {
+	var n int
+	err := s.QueryRow(ctx, `SELECT COUNT(*) FROM commands WHERE device_id = ? AND channel = ? AND status = ?`, deviceID, channel, core.CmdQueued).Scan(&n)
+	return n > 0, err
+}
+
+// FinishCommand records the outcome of a command that is still open.
+func (s *Store) FinishCommand(ctx context.Context, id, status string, result json.RawMessage, errText string) (bool, error) {
+	n, err := s.Exec(ctx, `UPDATE commands SET status = ?, result = ?, error = ?, updated_at = ? WHERE id = ? AND status IN (?, ?)`,
+		status, string(result), errText, nowMillis(), id, core.CmdQueued, core.CmdSent)
+	return n == 1, err
+}
+
+// ---- enrollment tokens ----
+
+const tokenCols = `id, name, secret, group_id, max_uses, uses, revoked, expires_at, created_by, created_at`
+
+func scanToken(sc scanner) (*core.EnrollmentToken, error) {
+	var t core.EnrollmentToken
+	return &t, sc.Scan(&t.ID, &t.Name, &t.Secret, &t.GroupID, &t.MaxUses, &t.Uses, &t.Revoked, &t.ExpiresAt, &t.CreatedBy, &t.CreatedAt)
+}
+
+func (s *Store) EnrollmentTokens(ctx context.Context) ([]*core.EnrollmentToken, error) {
+	rows, err := s.Query(ctx, `SELECT `+tokenCols+` FROM enrollment_tokens ORDER BY created_at DESC`)
+	return collect(rows, err, scanToken)
+}
+
+func (s *Store) EnrollmentToken(ctx context.Context, id string) (*core.EnrollmentToken, error) {
+	t, err := scanToken(s.QueryRow(ctx, `SELECT `+tokenCols+` FROM enrollment_tokens WHERE id = ?`, id))
+	return t, notFound(err)
+}
+
+func (s *Store) EnrollmentTokenBySecret(ctx context.Context, secret string) (*core.EnrollmentToken, error) {
+	t, err := scanToken(s.QueryRow(ctx, `SELECT `+tokenCols+` FROM enrollment_tokens WHERE secret = ?`, secret))
+	return t, notFound(err)
+}
+
+func (s *Store) InsertEnrollmentToken(ctx context.Context, t *core.EnrollmentToken) error {
+	_, err := s.Exec(ctx, `INSERT INTO enrollment_tokens (`+tokenCols+`) VALUES (`+placeholders(10)+`)`,
+		t.ID, t.Name, t.Secret, t.GroupID, t.MaxUses, t.Uses, t.Revoked, t.ExpiresAt, t.CreatedBy, t.CreatedAt)
+	return err
+}
+
+func (s *Store) RevokeEnrollmentToken(ctx context.Context, id string) error {
+	_, err := s.Exec(ctx, `UPDATE enrollment_tokens SET revoked = TRUE WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) DeleteEnrollmentToken(ctx context.Context, id string) error {
+	_, err := s.Exec(ctx, `DELETE FROM enrollment_tokens WHERE id = ?`, id)
+	return err
+}
+
+// UseEnrollmentToken counts one use, failing if the token ran out meanwhile.
+func (s *Store) UseEnrollmentToken(ctx context.Context, id string) (bool, error) {
+	n, err := s.Exec(ctx, `UPDATE enrollment_tokens SET uses = uses + 1 WHERE id = ? AND revoked = FALSE AND (max_uses = 0 OR uses < max_uses)`, id)
+	return n == 1, err
+}
+
+// ---- users, sessions, API tokens ----
+
+const userCols = `id, email, name, role, disabled, password_hash, created_at, last_login_at`
+
+func scanUser(sc scanner) (*core.User, error) {
+	var u core.User
+	return &u, sc.Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.Disabled, &u.PasswordHash, &u.CreatedAt, &u.LastLoginAt)
+}
+
+func (s *Store) Users(ctx context.Context) ([]*core.User, error) {
+	rows, err := s.Query(ctx, `SELECT `+userCols+` FROM users ORDER BY LOWER(email)`)
+	return collect(rows, err, scanUser)
+}
+
+func (s *Store) CountUsers(ctx context.Context) (int, error) {
+	var n int
+	return n, s.QueryRow(ctx, `SELECT COUNT(*) FROM users`).Scan(&n)
+}
+
+func (s *Store) User(ctx context.Context, id string) (*core.User, error) {
+	u, err := scanUser(s.QueryRow(ctx, `SELECT `+userCols+` FROM users WHERE id = ?`, id))
+	return u, notFound(err)
+}
+
+func (s *Store) UserByEmail(ctx context.Context, email string) (*core.User, error) {
+	u, err := scanUser(s.QueryRow(ctx, `SELECT `+userCols+` FROM users WHERE LOWER(email) = ?`, strings.ToLower(email)))
+	return u, notFound(err)
+}
+
+func (s *Store) InsertUser(ctx context.Context, u *core.User) error {
+	_, err := s.Exec(ctx, `INSERT INTO users (`+userCols+`) VALUES (`+placeholders(8)+`)`,
+		u.ID, u.Email, u.Name, u.Role, u.Disabled, u.PasswordHash, u.CreatedAt, u.LastLoginAt)
+	return err
+}
+
+func (s *Store) UpdateUser(ctx context.Context, u *core.User) error {
+	_, err := s.Exec(ctx, `UPDATE users SET email = ?, name = ?, role = ?, disabled = ?, password_hash = ?, last_login_at = ? WHERE id = ?`,
+		u.Email, u.Name, u.Role, u.Disabled, u.PasswordHash, u.LastLoginAt, u.ID)
+	return err
+}
+
+func (s *Store) DeleteUser(ctx context.Context, id string) error {
+	_, err := s.Exec(ctx, `DELETE FROM users WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) InsertSession(ctx context.Context, tokenHash, userID string, expires core.Time) error {
+	_, err := s.Exec(ctx, `INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)`, tokenHash, userID, nowMillis(), expires)
+	return err
+}
+
+// SessionUser returns the user owning a live session.
+func (s *Store) SessionUser(ctx context.Context, tokenHash string) (*core.User, error) {
+	var userID string
+	err := s.QueryRow(ctx, `SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?`, tokenHash, nowMillis()).Scan(&userID)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	return s.User(ctx, userID)
+}
+
+func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
+	_, err := s.Exec(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+	return err
+}
+
+func (s *Store) DeleteUserSessions(ctx context.Context, userID string) error {
+	_, err := s.Exec(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID)
+	return err
+}
+
+const apiTokenCols = `id, name, role, prefix, created_by, created_at, last_used_at, expires_at`
+
+func scanAPIToken(sc scanner) (*core.APIToken, error) {
+	var t core.APIToken
+	return &t, sc.Scan(&t.ID, &t.Name, &t.Role, &t.Prefix, &t.CreatedBy, &t.CreatedAt, &t.LastUsedAt, &t.ExpiresAt)
+}
+
+func (s *Store) APITokens(ctx context.Context) ([]*core.APIToken, error) {
+	rows, err := s.Query(ctx, `SELECT `+apiTokenCols+` FROM api_tokens ORDER BY created_at DESC`)
+	return collect(rows, err, scanAPIToken)
+}
+
+func (s *Store) InsertAPIToken(ctx context.Context, t *core.APIToken, tokenHash string) error {
+	_, err := s.Exec(ctx, `INSERT INTO api_tokens (id, name, role, prefix, token_hash, created_by, created_at, last_used_at, expires_at) VALUES (`+placeholders(9)+`)`,
+		t.ID, t.Name, t.Role, t.Prefix, tokenHash, t.CreatedBy, t.CreatedAt, t.LastUsedAt, t.ExpiresAt)
+	return err
+}
+
+// APITokenByHash returns a live token and notes that it was used.
+func (s *Store) APITokenByHash(ctx context.Context, tokenHash string) (*core.APIToken, error) {
+	t, err := scanAPIToken(s.QueryRow(ctx, `SELECT `+apiTokenCols+` FROM api_tokens WHERE token_hash = ? AND (expires_at IS NULL OR expires_at > ?)`, tokenHash, nowMillis()))
+	if err != nil {
+		return nil, notFound(err)
+	}
+	_, _ = s.Exec(ctx, `UPDATE api_tokens SET last_used_at = ? WHERE id = ?`, nowMillis(), t.ID)
+	return t, nil
+}
+
+func (s *Store) DeleteAPIToken(ctx context.Context, id string) error {
+	_, err := s.Exec(ctx, `DELETE FROM api_tokens WHERE id = ?`, id)
+	return err
+}
+
+// ---- settings ----
+
+// Setting returns the raw stored value and whether it is marked secret.
+func (s *Store) Setting(ctx context.Context, key string) (value string, secret bool, err error) {
+	err = s.QueryRow(ctx, `SELECT value, secret FROM settings WHERE key = ?`, key).Scan(&value, &secret)
+	return value, secret, notFound(err)
+}
+
+func (s *Store) SetSetting(ctx context.Context, key, value string, secret bool) error {
+	_, err := s.Exec(ctx, `INSERT INTO settings (key, value, secret, updated_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value, secret = excluded.secret, updated_at = excluded.updated_at`,
+		key, value, secret, nowMillis())
+	return err
+}
+
+func (s *Store) DeleteSetting(ctx context.Context, key string) error {
+	_, err := s.Exec(ctx, `DELETE FROM settings WHERE key = ?`, key)
+	return err
+}
+
+// ---- audit ----
+
+func (s *Store) InsertAudit(ctx context.Context, e *core.AuditEntry) error {
+	_, err := s.Exec(ctx, `INSERT INTO audit_log (id, at, actor_type, actor_id, actor_name, action, target_type, target_id, detail, ip) VALUES (`+placeholders(10)+`)`,
+		e.ID, e.At, e.ActorType, e.ActorID, e.ActorName, e.Action, e.TargetType, e.TargetID, string(e.Detail), e.IP)
+	return err
+}
+
+// AuditFilter narrows an audit listing.
+type AuditFilter struct {
+	Action   string // prefix match, e.g. "devices."
+	ActorID  string
+	TargetID string
+	Limit    int
+	Offset   int
+}
+
+func (s *Store) Audit(ctx context.Context, f AuditFilter) ([]*core.AuditEntry, int, error) {
+	var conds []string
+	var args []any
+	if f.Action != "" {
+		conds, args = append(conds, `action LIKE ? ESCAPE '\'`), append(args, strings.TrimSuffix(strings.TrimPrefix(like(f.Action), "%"), "%")+"%")
+	}
+	if f.ActorID != "" {
+		conds, args = append(conds, `actor_id = ?`), append(args, f.ActorID)
+	}
+	if f.TargetID != "" {
+		conds, args = append(conds, `target_id = ?`), append(args, f.TargetID)
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = ` WHERE ` + strings.Join(conds, " AND ")
+	}
+	var total int
+	if err := s.QueryRow(ctx, `SELECT COUNT(*) FROM audit_log`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.Query(ctx, `SELECT id, at, actor_type, actor_id, actor_name, action, target_type, target_id, detail, ip FROM audit_log`+where+
+		` ORDER BY at DESC, id DESC LIMIT ? OFFSET ?`, append(args, f.Limit, f.Offset)...)
+	out, err := collect(rows, err, func(sc scanner) (*core.AuditEntry, error) {
+		var e core.AuditEntry
+		var detail string
+		if err := sc.Scan(&e.ID, &e.At, &e.ActorType, &e.ActorID, &e.ActorName, &e.Action, &e.TargetType, &e.TargetID, &detail, &e.IP); err != nil {
+			return nil, err
+		}
+		if detail != "" {
+			e.Detail = json.RawMessage(detail)
+		}
+		return &e, nil
+	})
+	return out, total, err
+}
+
+// ---- scripts ----
+
+const scriptCols = `id, name, description, platforms, interpreter, content, created_at, updated_at`
+
+func scanScript(sc scanner) (*core.Script, error) {
+	var x core.Script
+	var platforms string
+	if err := sc.Scan(&x.ID, &x.Name, &x.Description, &platforms, &x.Interpreter, &x.Content, &x.CreatedAt, &x.UpdatedAt); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(platforms), &x.Platforms)
+	return &x, nil
+}
+
+func (s *Store) Scripts(ctx context.Context) ([]*core.Script, error) {
+	rows, err := s.Query(ctx, `SELECT `+scriptCols+` FROM scripts ORDER BY LOWER(name)`)
+	return collect(rows, err, scanScript)
+}
+
+func (s *Store) Script(ctx context.Context, id string) (*core.Script, error) {
+	x, err := scanScript(s.QueryRow(ctx, `SELECT `+scriptCols+` FROM scripts WHERE id = ?`, id))
+	return x, notFound(err)
+}
+
+func (s *Store) SaveScript(ctx context.Context, x *core.Script) error {
+	platforms, _ := json.Marshal(x.Platforms)
+	_, err := s.Exec(ctx, `INSERT INTO scripts (`+scriptCols+`) VALUES (`+placeholders(8)+`)
+		ON CONFLICT (id) DO UPDATE SET name = excluded.name, description = excluded.description, platforms = excluded.platforms,
+		interpreter = excluded.interpreter, content = excluded.content, updated_at = excluded.updated_at`,
+		x.ID, x.Name, x.Description, string(platforms), x.Interpreter, x.Content, x.CreatedAt, x.UpdatedAt)
+	return err
+}
+
+func (s *Store) DeleteScript(ctx context.Context, id string) error {
+	_, err := s.Exec(ctx, `DELETE FROM scripts WHERE id = ?`, id)
+	return err
+}

@@ -1,0 +1,205 @@
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/mail"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/argon2"
+
+	"forestmdm/internal/core"
+	"forestmdm/internal/op"
+	"forestmdm/internal/store"
+)
+
+const (
+	SessionTTL     = 14 * 24 * time.Hour
+	APITokenPrefix = "fst_"
+)
+
+// HashPassword returns an argon2id hash in the standard encoded form.
+func HashPassword(password string) string {
+	salt := make([]byte, 16)
+	_, _ = rand.Read(salt)
+	key := argon2.IDKey([]byte(password), salt, 2, 64*1024, 2, 32)
+	return fmt.Sprintf("$argon2id$v=19$m=65536,t=2,p=2$%s$%s",
+		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key))
+}
+
+func CheckPassword(encoded, password string) bool {
+	parts := strings.Split(encoded, "$")
+	if len(parts) != 6 || parts[1] != "argon2id" {
+		return false
+	}
+	var m, t uint32
+	var p uint8
+	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &m, &t, &p); err != nil {
+		return false
+	}
+	salt, err1 := base64.RawStdEncoding.DecodeString(parts[4])
+	want, err2 := base64.RawStdEncoding.DecodeString(parts[5])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	got := argon2.IDKey([]byte(password), salt, t, m, p, uint32(len(want)))
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+func validatePerson(email, password string, needPassword bool) error {
+	if a, err := mail.ParseAddress(email); err != nil || a.Address != email {
+		return op.Invalid("email", "enter a valid email address")
+	}
+	if needPassword || password != "" {
+		if len(password) < 10 {
+			return op.Invalid("password", "use at least 10 characters")
+		}
+	}
+	return nil
+}
+
+// CreateUser adds a console user.
+func (a *App) CreateUser(ctx context.Context, email, name, role, password string) (*core.User, error) {
+	email = strings.TrimSpace(email)
+	if err := validatePerson(email, password, true); err != nil {
+		return nil, err
+	}
+	if !op.ValidRole(role) {
+		return nil, op.Invalid("role", "must be viewer, operator or admin")
+	}
+	if _, err := a.Store.UserByEmail(ctx, email); err == nil {
+		return nil, op.Conflict("a user with this email already exists")
+	}
+	u := &core.User{ID: NewID(), Email: email, Name: strings.TrimSpace(name), Role: role, PasswordHash: HashPassword(password), CreatedAt: core.Now()}
+	if err := a.Store.InsertUser(ctx, u); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+// CreateFirstAdmin creates the first administrator, guarded by the setup code.
+func (a *App) CreateFirstAdmin(ctx context.Context, code, email, name, password string) (*core.User, error) {
+	a.setupMu.Lock()
+	initialized := a.Initialized(ctx)
+	a.setupMu.Unlock()
+	if initialized {
+		return nil, op.Conflict("this instance is already set up; sign in instead")
+	}
+	norm := func(s string) string { return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(s), "-", "")) }
+	if subtle.ConstantTimeCompare([]byte(norm(code)), []byte(norm(a.SetupCode()))) != 1 {
+		return nil, op.Invalid("setup_code", "that is not the setup code from the server log")
+	}
+	return a.CreateUser(ctx, email, name, string(op.Admin), password)
+}
+
+// loginLimiter slows down password guessing: 10 failures per address or email per 15 minutes.
+type loginLimiter struct {
+	mu    sync.Mutex
+	fails map[string][]time.Time
+}
+
+var limiter = loginLimiter{fails: map[string][]time.Time{}}
+
+func (l *loginLimiter) blocked(keys ...string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cut := time.Now().Add(-15 * time.Minute)
+	for _, k := range keys {
+		recent := l.fails[k][:0]
+		for _, t := range l.fails[k] {
+			if t.After(cut) {
+				recent = append(recent, t)
+			}
+		}
+		l.fails[k] = recent
+		if len(recent) >= 10 {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *loginLimiter) fail(keys ...string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, k := range keys {
+		l.fails[k] = append(l.fails[k], time.Now())
+	}
+}
+
+// Login checks credentials and returns the user and a new session token.
+func (a *App) Login(ctx context.Context, email, password string) (*core.User, string, error) {
+	ip := op.ActorFrom(ctx).IP
+	keys := []string{"ip:" + ip, "email:" + strings.ToLower(email)}
+	if limiter.blocked(keys...) {
+		return nil, "", op.Errorf(429, "too_many_attempts", "too many failed sign-ins; wait a few minutes")
+	}
+	u, err := a.Store.UserByEmail(ctx, strings.TrimSpace(email))
+	if errors.Is(err, store.ErrNotFound) {
+		CheckPassword(HashPassword("x"), password) // keep timing similar for unknown emails
+		limiter.fail(keys...)
+		return nil, "", op.Errorf(401, "bad_credentials", "wrong email or password")
+	} else if err != nil {
+		return nil, "", err
+	}
+	if u.Disabled || !CheckPassword(u.PasswordHash, password) {
+		limiter.fail(keys...)
+		return nil, "", op.Errorf(401, "bad_credentials", "wrong email or password")
+	}
+	token := NewSecret(32)
+	if err := a.Store.InsertSession(ctx, HashSecret(token), u.ID, core.Now().After(SessionTTL)); err != nil {
+		return nil, "", err
+	}
+	u.LastLoginAt = core.Now()
+	_ = a.Store.UpdateUser(ctx, u)
+	actx := op.WithActor(ctx, &op.Actor{Type: "user", ID: u.ID, Name: u.Email, IP: ip})
+	a.Audit(actx, "auth.login", "user", u.ID, nil)
+	return u, token, nil
+}
+
+// ActorForSession resolves a session cookie value to an actor.
+func (a *App) ActorForSession(ctx context.Context, token string) *op.Actor {
+	if token == "" {
+		return nil
+	}
+	u, err := a.Store.SessionUser(ctx, HashSecret(token))
+	if err != nil || u.Disabled {
+		return nil
+	}
+	return &op.Actor{Type: "user", ID: u.ID, Name: u.Email, Role: op.Role(u.Role)}
+}
+
+// ActorForAPIToken resolves a bearer token to an actor.
+func (a *App) ActorForAPIToken(ctx context.Context, token string) *op.Actor {
+	if !strings.HasPrefix(token, APITokenPrefix) {
+		return nil
+	}
+	t, err := a.Store.APITokenByHash(ctx, HashSecret(token))
+	if err != nil {
+		return nil
+	}
+	return &op.Actor{Type: "token", ID: t.ID, Name: t.Name, Role: op.Role(t.Role)}
+}
+
+// CreateAPIToken makes an API token and returns it with its one-time secret.
+func (a *App) CreateAPIToken(ctx context.Context, name, role string, expires core.Time) (*core.APIToken, string, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, "", op.Invalid("name", "give the token a name")
+	}
+	if !op.ValidRole(role) {
+		return nil, "", op.Invalid("role", "must be viewer, operator or admin")
+	}
+	secret := APITokenPrefix + NewSecret(24)
+	t := &core.APIToken{ID: NewID(), Name: strings.TrimSpace(name), Role: role, Prefix: secret[:10],
+		CreatedBy: op.ActorFrom(ctx).Name, CreatedAt: core.Now(), ExpiresAt: expires}
+	if err := a.Store.InsertAPIToken(ctx, t, HashSecret(secret)); err != nil {
+		return nil, "", err
+	}
+	return t, secret, nil
+}

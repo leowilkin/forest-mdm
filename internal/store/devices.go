@@ -1,0 +1,356 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"strings"
+	"time"
+
+	"forestmdm/internal/core"
+)
+
+func nowMillis() int64 { return time.Now().UnixMilli() }
+
+const deviceCols = `id, platform, name, serial, hardware_uuid, model, manufacturer, os_version, status,
+	assigned_user, notes, facts, compliant, enrolled_at, last_seen_at, created_at, updated_at`
+
+func scanDevice(sc scanner) (*core.Device, error) {
+	var d core.Device
+	var facts string
+	var compliant sql.NullBool
+	err := sc.Scan(&d.ID, &d.Platform, &d.Name, &d.Serial, &d.HardwareUUID, &d.Model, &d.Manufacturer, &d.OSVersion,
+		&d.Status, &d.AssignedUser, &d.Notes, &facts, &compliant, &d.EnrolledAt, &d.LastSeenAt, &d.CreatedAt, &d.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(facts), &d.Facts)
+	if compliant.Valid {
+		d.Compliant = &compliant.Bool
+	}
+	d.Channels = []core.DeviceChannel{}
+	return &d, nil
+}
+
+func (s *Store) InsertDevice(ctx context.Context, q Q, d *core.Device) error {
+	facts, _ := json.Marshal(d.Facts)
+	_, err := q.Exec(ctx, `INSERT INTO devices (`+deviceCols+`) VALUES (`+placeholders(17)+`)`,
+		d.ID, d.Platform, d.Name, d.Serial, d.HardwareUUID, d.Model, d.Manufacturer, d.OSVersion, d.Status,
+		d.AssignedUser, d.Notes, string(facts), d.Compliant, d.EnrolledAt, d.LastSeenAt, d.CreatedAt, d.UpdatedAt)
+	return err
+}
+
+// SaveDevice writes every mutable column of d.
+func (s *Store) SaveDevice(ctx context.Context, q Q, d *core.Device) error {
+	facts, _ := json.Marshal(d.Facts)
+	d.UpdatedAt = core.Now()
+	_, err := q.Exec(ctx, `UPDATE devices SET platform = ?, name = ?, serial = ?, hardware_uuid = ?, model = ?,
+		manufacturer = ?, os_version = ?, status = ?, assigned_user = ?, notes = ?, facts = ?, compliant = ?,
+		enrolled_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`,
+		d.Platform, d.Name, d.Serial, d.HardwareUUID, d.Model, d.Manufacturer, d.OSVersion, d.Status, d.AssignedUser,
+		d.Notes, string(facts), d.Compliant, d.EnrolledAt, d.LastSeenAt, d.UpdatedAt, d.ID)
+	return err
+}
+
+// Device loads one device with its channels.
+func (s *Store) Device(ctx context.Context, id string) (*core.Device, error) {
+	d, err := scanDevice(s.QueryRow(ctx, `SELECT `+deviceCols+` FROM devices WHERE id = ?`, id))
+	if err != nil {
+		return nil, notFound(err)
+	}
+	d.Channels, err = s.DeviceChannels(ctx, id)
+	return d, err
+}
+
+// DeviceFilter narrows a device listing. Zero fields do not filter.
+type DeviceFilter struct {
+	Search    string // matches name, serial, model, assigned user
+	Platform  core.Platform
+	Status    string
+	GroupID   string
+	Compliant *bool
+	Channel   string
+	Limit     int
+	Offset    int
+}
+
+func (f DeviceFilter) where() (string, []any) {
+	var conds []string
+	var args []any
+	if f.Search != "" {
+		p := like(f.Search)
+		conds = append(conds, `(LOWER(d.name) LIKE ? ESCAPE '\' OR LOWER(d.serial) LIKE ? ESCAPE '\' OR LOWER(d.model) LIKE ? ESCAPE '\' OR LOWER(d.assigned_user) LIKE ? ESCAPE '\')`)
+		args = append(args, p, p, p, p)
+	}
+	if f.Platform != "" {
+		conds = append(conds, `d.platform = ?`)
+		args = append(args, f.Platform)
+	}
+	if f.Status != "" {
+		conds = append(conds, `d.status = ?`)
+		args = append(args, f.Status)
+	}
+	if f.GroupID != "" && f.GroupID != core.AllDevicesGroupID {
+		conds = append(conds, `d.id IN (SELECT device_id FROM group_members WHERE group_id = ?)`)
+		args = append(args, f.GroupID)
+	}
+	if f.Compliant != nil {
+		conds = append(conds, `d.compliant = ?`)
+		args = append(args, *f.Compliant)
+	}
+	if f.Channel != "" {
+		conds = append(conds, `d.id IN (SELECT device_id FROM device_channels WHERE channel = ?)`)
+		args = append(args, f.Channel)
+	}
+	if len(conds) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+// Devices lists devices matching f, newest first, with their channels attached.
+func (s *Store) Devices(ctx context.Context, f DeviceFilter) ([]*core.Device, int, error) {
+	where, args := f.where()
+	var total int
+	if err := s.QueryRow(ctx, `SELECT COUNT(*) FROM devices d`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	q := `SELECT ` + prefixCols("d", deviceCols) + ` FROM devices d` + where + ` ORDER BY d.created_at DESC, d.id`
+	if f.Limit > 0 {
+		q += ` LIMIT ? OFFSET ?`
+		args = append(args, f.Limit, f.Offset)
+	}
+	rows, err := s.Query(ctx, q, args...)
+	devs, err := collect(rows, err, scanDevice)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := s.attachChannels(ctx, devs); err != nil {
+		return nil, 0, err
+	}
+	return devs, total, nil
+}
+
+func prefixCols(alias, cols string) string {
+	parts := strings.Split(cols, ",")
+	for i, p := range parts {
+		parts[i] = alias + "." + strings.TrimSpace(p)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func scanChannel(sc scanner) (core.DeviceChannel, error) {
+	var c core.DeviceChannel
+	var state string
+	err := sc.Scan(&c.DeviceID, &c.Channel, &c.ExternalID, &state, &c.EnrolledAt, &c.LastSeenAt)
+	c.State = json.RawMessage(state)
+	return c, err
+}
+
+const channelCols = `device_id, channel, external_id, state, enrolled_at, last_seen_at`
+
+func (s *Store) DeviceChannels(ctx context.Context, deviceID string) ([]core.DeviceChannel, error) {
+	rows, err := s.Query(ctx, `SELECT `+channelCols+` FROM device_channels WHERE device_id = ? ORDER BY channel`, deviceID)
+	return collect(rows, err, scanChannel)
+}
+
+func (s *Store) attachChannels(ctx context.Context, devs []*core.Device) error {
+	if len(devs) == 0 {
+		return nil
+	}
+	byID := map[string]*core.Device{}
+	ids := make([]string, 0, len(devs))
+	for _, d := range devs {
+		byID[d.ID] = d
+		ids = append(ids, d.ID)
+	}
+	rows, err := s.Query(ctx, `SELECT `+channelCols+` FROM device_channels WHERE device_id IN (`+placeholders(len(ids))+`) ORDER BY channel`, anySlice(ids)...)
+	chans, err := collect(rows, err, scanChannel)
+	if err != nil {
+		return err
+	}
+	for _, c := range chans {
+		if d := byID[c.DeviceID]; d != nil {
+			d.Channels = append(d.Channels, c)
+		}
+	}
+	return nil
+}
+
+// ChannelLink finds the link for a channel-side identifier.
+func (s *Store) ChannelLink(ctx context.Context, channel, externalID string) (*core.DeviceChannel, error) {
+	c, err := scanChannel(s.QueryRow(ctx, `SELECT `+channelCols+` FROM device_channels WHERE channel = ? AND external_id = ?`, channel, externalID))
+	if err != nil {
+		return nil, notFound(err)
+	}
+	return &c, nil
+}
+
+// ChannelLinkForDevice finds a device's link on one channel.
+func (s *Store) ChannelLinkForDevice(ctx context.Context, deviceID, channel string) (*core.DeviceChannel, error) {
+	c, err := scanChannel(s.QueryRow(ctx, `SELECT `+channelCols+` FROM device_channels WHERE device_id = ? AND channel = ?`, deviceID, channel))
+	if err != nil {
+		return nil, notFound(err)
+	}
+	return &c, nil
+}
+
+func (s *Store) UpsertChannelLink(ctx context.Context, q Q, c *core.DeviceChannel) error {
+	state := string(c.State)
+	if state == "" {
+		state = "{}"
+	}
+	_, err := q.Exec(ctx, `INSERT INTO device_channels (channel, external_id, device_id, state, enrolled_at, last_seen_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (channel, external_id) DO UPDATE SET device_id = excluded.device_id, state = excluded.state,
+		enrolled_at = excluded.enrolled_at, last_seen_at = excluded.last_seen_at`,
+		c.Channel, c.ExternalID, c.DeviceID, state, c.EnrolledAt, c.LastSeenAt)
+	return err
+}
+
+func (s *Store) SetChannelState(ctx context.Context, channel, externalID string, state json.RawMessage) error {
+	_, err := s.Exec(ctx, `UPDATE device_channels SET state = ? WHERE channel = ? AND external_id = ?`, string(state), channel, externalID)
+	return err
+}
+
+func (s *Store) DeleteChannelLink(ctx context.Context, channel, externalID string) error {
+	_, err := s.Exec(ctx, `DELETE FROM device_channels WHERE channel = ? AND external_id = ?`, channel, externalID)
+	return err
+}
+
+// TouchDevice records that a device was just seen on a channel.
+func (s *Store) TouchDevice(ctx context.Context, deviceID, channel string) error {
+	now := nowMillis()
+	if _, err := s.Exec(ctx, `UPDATE devices SET last_seen_at = ? WHERE id = ?`, now, deviceID); err != nil {
+		return err
+	}
+	_, err := s.Exec(ctx, `UPDATE device_channels SET last_seen_at = ? WHERE device_id = ? AND channel = ?`, now, deviceID, channel)
+	return err
+}
+
+// FindDeviceByHardware finds a device by serial or hardware UUID, for merging
+// the same machine arriving through a second channel.
+func (s *Store) FindDeviceByHardware(ctx context.Context, serial, hardwareUUID string) (*core.Device, error) {
+	if hardwareUUID != "" {
+		d, err := scanDevice(s.QueryRow(ctx, `SELECT `+deviceCols+` FROM devices WHERE hardware_uuid = ? ORDER BY created_at LIMIT 1`, hardwareUUID))
+		if err == nil {
+			return d, nil
+		} else if notFound(err) != ErrNotFound {
+			return nil, err
+		}
+	}
+	if serial != "" {
+		d, err := scanDevice(s.QueryRow(ctx, `SELECT `+deviceCols+` FROM devices WHERE serial = ? ORDER BY created_at LIMIT 1`, serial))
+		if err == nil {
+			return d, nil
+		} else if notFound(err) != ErrNotFound {
+			return nil, err
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (s *Store) DeleteDevice(ctx context.Context, id string) error {
+	n, err := s.Exec(ctx, `DELETE FROM devices WHERE id = ?`, id)
+	if err == nil && n == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+// DeviceCounts returns device totals per platform and overall status figures for the dashboard.
+type DeviceCounts struct {
+	Total        int            `json:"total"`
+	ByPlatform   map[string]int `json:"by_platform"`
+	ByStatus     map[string]int `json:"by_status"`
+	Online       int            `json:"online" jsonschema:"seen in the last 15 minutes"`
+	Compliant    int            `json:"compliant"`
+	NonCompliant int            `json:"non_compliant"`
+}
+
+func (s *Store) DeviceCounts(ctx context.Context) (*DeviceCounts, error) {
+	c := &DeviceCounts{ByPlatform: map[string]int{}, ByStatus: map[string]int{}}
+	rows, err := s.Query(ctx, `SELECT platform, status, compliant, last_seen_at FROM devices`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cutoff := time.Now().Add(-15 * time.Minute)
+	for rows.Next() {
+		var platform, status string
+		var compliant sql.NullBool
+		var seen core.Time
+		if err := rows.Scan(&platform, &status, &compliant, &seen); err != nil {
+			return nil, err
+		}
+		c.Total++
+		c.ByPlatform[platform]++
+		c.ByStatus[status]++
+		if !seen.IsZero() && seen.Time.After(cutoff) {
+			c.Online++
+		}
+		if compliant.Valid && status == core.DeviceEnrolled {
+			if compliant.Bool {
+				c.Compliant++
+			} else {
+				c.NonCompliant++
+			}
+		}
+	}
+	return c, rows.Err()
+}
+
+// ---- software ----
+
+// ReplaceSoftware swaps a device's software inventory for a new list.
+func (s *Store) ReplaceSoftware(ctx context.Context, deviceID string, list []core.Software) error {
+	return s.Tx(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM device_software WHERE device_id = ?`, deviceID); err != nil {
+			return err
+		}
+		for _, sw := range list {
+			if sw.Name == "" {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO device_software (device_id, name, version, source, bundle_id, vendor) VALUES (?, ?, ?, ?, ?, ?)`,
+				deviceID, sw.Name, sw.Version, sw.Source, sw.BundleID, sw.Vendor); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) DeviceSoftware(ctx context.Context, deviceID string) ([]core.Software, error) {
+	rows, err := s.Query(ctx, `SELECT name, version, source, bundle_id, vendor FROM device_software WHERE device_id = ? ORDER BY LOWER(name), version`, deviceID)
+	return collect(rows, err, func(sc scanner) (core.Software, error) {
+		var sw core.Software
+		return sw, sc.Scan(&sw.Name, &sw.Version, &sw.Source, &sw.BundleID, &sw.Vendor)
+	})
+}
+
+// SoftwareTitle is one name+version across the fleet.
+type SoftwareTitle struct {
+	Name        string `json:"name"`
+	Version     string `json:"version"`
+	Source      string `json:"source"`
+	DeviceCount int    `json:"device_count"`
+}
+
+func (s *Store) SoftwareTitles(ctx context.Context, search string, limit, offset int) ([]SoftwareTitle, int, error) {
+	where, args := "", []any{}
+	if search != "" {
+		where, args = ` WHERE LOWER(name) LIKE ? ESCAPE '\'`, []any{like(search)}
+	}
+	var total int
+	if err := s.QueryRow(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM device_software`+where+` GROUP BY name, version, source) t`, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.Query(ctx, `SELECT name, version, source, COUNT(DISTINCT device_id) FROM device_software`+where+
+		` GROUP BY name, version, source ORDER BY LOWER(name), version LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	out, err := collect(rows, err, func(sc scanner) (SoftwareTitle, error) {
+		var t SoftwareTitle
+		return t, sc.Scan(&t.Name, &t.Version, &t.Source, &t.DeviceCount)
+	})
+	return out, total, err
+}
