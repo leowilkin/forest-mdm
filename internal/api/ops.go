@@ -234,7 +234,8 @@ func checkCommandRole(ctx context.Context, cmdType string) error {
 //     returned to anyone; they exist for the device.
 //   - A payload is shown only to people who could have sent that command
 //     type: scripts and native payloads often embed credentials.
-//   - Output of scripts and native commands is shown to operators and up.
+//   - Output of scripts and native commands, including the error text of a
+//     failed one, is shown to operators and up.
 func readCommand(ctx context.Context, c *core.Command) *core.Command {
 	if c == nil {
 		return nil
@@ -259,8 +260,10 @@ func readCommand(ctx context.Context, c *core.Command) *core.Command {
 			}
 		}
 	}
-	if len(out.Result) > 0 && !role.Allows(op.Operator) && (out.Type == core.CmdRunScript || out.Type == core.CmdRaw) {
-		out.Result, out.ResultHidden = nil, true
+	// What a script or native command printed, on success or failure, can hold
+	// anything; the error text is part of that output.
+	if !role.Allows(op.Operator) && (out.Type == core.CmdRunScript || out.Type == core.CmdRaw) && (len(out.Result) > 0 || out.Error != "") {
+		out.Result, out.Error, out.ResultHidden = nil, "", true
 	}
 	return &out
 }

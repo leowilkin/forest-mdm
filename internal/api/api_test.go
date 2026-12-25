@@ -908,6 +908,24 @@ func TestCommandSecrets(t *testing.T) {
 	if got := read(viewer.Token); strings.Contains(got, "deploy-key-123") || strings.Contains(got, "output-secret-456") || !strings.Contains(got, `"result_hidden":true`) {
 		t.Fatalf("viewers should see neither: %s", got)
 	}
+	// A failed script's error text is output too.
+	var failed core.Command
+	h.must("POST", "/api/v1/devices/"+ag.deviceID+"/commands", map[string]any{"type": "run_script", "payload": map[string]any{"script": "false"}}, &failed)
+	ag.checkin(agent.CheckinRequest{})
+	ag.checkin(agent.CheckinRequest{Results: []agent.CommandResult{{ID: failed.ID, OK: false, ExitCode: 1, Error: "stderr-secret-000"}}})
+	var storedErr string
+	if err := h.app.Store.QueryRow(ctx, `SELECT error FROM commands WHERE id = ?`, failed.ID).Scan(&storedErr); err != nil || storedErr == "" || strings.Contains(storedErr, "stderr-secret-000") {
+		t.Fatalf("command error text is not encrypted at rest: %q %v", storedErr, err)
+	}
+	var one json.RawMessage
+	h.do("GET", "/api/v1/commands/"+failed.ID, nil, viewer.Token, &one)
+	if strings.Contains(string(one), "stderr-secret-000") || !strings.Contains(string(one), `"result_hidden":true`) || !strings.Contains(string(one), `"status":"failed"`) {
+		t.Fatalf("viewers must see that it failed but not the error text: %s", one)
+	}
+	h.do("GET", "/api/v1/commands/"+failed.ID, nil, operator.Token, &one)
+	if !strings.Contains(string(one), "stderr-secret-000") {
+		t.Fatalf("operators should read the error text: %s", one)
+	}
 	if code := h.do("GET", "/api/v1/scripts", nil, viewer.Token, nil); code != 403 {
 		t.Fatalf("viewer listing saved scripts: want 403, got %d", code)
 	}
