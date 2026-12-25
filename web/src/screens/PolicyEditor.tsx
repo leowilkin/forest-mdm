@@ -1,7 +1,7 @@
 // The policy editor: a real form over PolicySpec. Every setting says which
 // platforms can enforce it, taken from what the server's channels report, so
 // the hints are exactly what reaches devices.
-import { useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -27,16 +27,26 @@ import { DeviceRef, useDeviceIndex, useGroups } from "./shared";
 
 // ---- which platforms enforce a setting ----
 
+/** Ids of the channels that are set up, from channels.list. Undefined while unknown. */
+const ReadyChannels = createContext<ReadonlySet<string> | undefined>(undefined);
+
 export function Supports({ caps, setting }: { caps: Capabilities | undefined; setting: string }) {
+  const ready = useContext(ReadyChannels);
   if (!caps) return null;
-  const support = supportFor(caps, setting);
+  const support = supportFor(caps, setting, ready);
   const on = support.filter((s) => s.channels.length > 0);
-  const off = support.filter((s) => s.channels.length === 0);
+  const later = support.filter((s) => s.channels.length === 0 && s.pending.length > 0);
+  const off = support.filter((s) => s.channels.length === 0 && s.pending.length === 0);
+  const laterChannels = [...new Set(later.flatMap((s) => s.pending))];
+  const laterText =
+    later.length > 0 ? `${platformList(later.map((s) => s.platform))} once ${laterChannels.join(" and ")} ${laterChannels.length === 1 ? "is" : "are"} set up` : "";
   if (on.length === 0) {
     return (
       <p className="caps caps--none">
         <Icon name="warning" size={15} />
-        Nothing Forest is connected to can enforce this yet, on any platform. It is saved but has no effect.
+        {later.length > 0
+          ? `Nothing that is set up can enforce this yet. It will work on ${laterText}. Until then it is saved but has no effect.`
+          : "Nothing Forest is connected to can enforce this yet, on any platform. It is saved but has no effect."}
       </p>
     );
   }
@@ -52,6 +62,7 @@ export function Supports({ caps, setting }: { caps: Capabilities | undefined; se
           </li>
         ))}
       </ul>
+      {later.length > 0 ? <span className="caps__later">Also on {laterText}</span> : null}
       {off.length > 0 ? <span className="caps__off">Not on {platformList(off.map((s) => s.platform)).replace(/ and /, " or ")}</span> : null}
     </div>
   );
@@ -256,6 +267,8 @@ function PolicyEditorFor({ id }: { id: string }) {
   const q = useQuery({ queryKey: ["policies", "one", id], queryFn: () => api.policy(id), enabled: !isNew, retry: (n, e) => !(e instanceof ApiError && e.status === 404) && n < 2 });
   const caps = useQuery({ queryKey: ["capabilities"], queryFn: api.capabilities, staleTime: 60_000 }).data;
   const groups = useGroups();
+  const channels = useQuery({ queryKey: ["channels"], queryFn: api.channels, staleTime: 60_000 }).data;
+  const readyChannels = useMemo(() => (channels ? new Set(arr(channels.items).filter((c) => c.ready).map((c) => c.id)) : undefined), [channels]);
 
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -355,6 +368,7 @@ function PolicyEditorFor({ id }: { id: string }) {
   const custom = (p: Partial<PolicyForm["custom"]>) => sec("custom", p);
 
   const settings = (
+    <ReadyChannels.Provider value={readyChannels}>
     <div className="peditor">
       <nav className="peditor__nav" aria-label="Policy sections">
         <ul>
@@ -754,6 +768,7 @@ function PolicyEditorFor({ id }: { id: string }) {
         </div>
       </form>
     </div>
+    </ReadyChannels.Provider>
   );
 
   return (

@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CommandDialog, commandRole } from "./commands";
+import { CommandDialog, Fields, commandRole } from "./commands";
 
 type Devices = Parameters<typeof CommandDialog>[0]["devices"];
 
@@ -82,5 +82,17 @@ describe("destructive commands", () => {
   it("knows which commands are for administrators only", () => {
     expect(["run_script", "raw", "install_app", "wipe", "unenroll"].map(commandRole)).toEqual(Array(5).fill("admin"));
     expect(["lock", "restart", "message", "refresh"].map(commandRole)).toEqual(Array(4).fill("operator"));
+  });
+});
+
+describe("fields the server hides", () => {
+  it("shows a hidden secret as muted words, never as a value", () => {
+    render(<Fields data={{ pin: "(hidden)", message: "Return to the front desk", attempts: 3, nested: { a: 1 }, output: "x" }} skip={["output"]} />);
+    expect(screen.getByText("Pin").nextElementSibling).toHaveTextContent(/^Hidden$/);
+    expect(screen.queryByText("(hidden)")).toBeNull();
+    expect(screen.getByText("Message").nextElementSibling).toHaveTextContent("Return to the front desk");
+    expect(screen.getByText("Attempts").nextElementSibling).toHaveTextContent("3");
+    expect(screen.queryByText("Nested")).toBeNull();
+    expect(screen.queryByText("Output")).toBeNull();
   });
 });

@@ -393,6 +393,35 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
 
 // ---- results ----
 
+/** What the server puts in place of a secret field it will not show. */
+const HIDDEN = "(hidden)";
+
+function fieldLabel(key: string): string {
+  const words = key.replace(/_/g, " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/**
+ * Plain fields of a payload or result, as a short list. Secrets the server
+ * replaced with "(hidden)" are shown as muted words, never as a value to copy.
+ */
+export function Fields({ data, skip = [] }: { data: Record<string, unknown>; skip?: string[] }) {
+  const rows = Object.entries(data).filter(([k, v]) => !skip.includes(k) && (typeof v === "string" || typeof v === "number" || typeof v === "boolean") && v !== "");
+  if (rows.length === 0) return null;
+  return (
+    <dl className="cmd__fields">
+      {rows.map(([k, v]) => (
+        <div key={k}>
+          <dt>{fieldLabel(k)}</dt>
+          <dd>{v === HIDDEN ? <span className="muted">Hidden</span> : typeof v === "boolean" ? (v ? "Yes" : "No") : String(v)}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+const shown = (v: unknown): v is string => typeof v === "string" && v !== "" && v !== HIDDEN;
+
 function Payload({ cmd }: { cmd: Command }) {
   if (cmd.payload_hidden) return <p className="cmd__hidden">What was sent is hidden for your role.</p>;
   const p = asRecord(cmd.payload);
@@ -421,28 +450,25 @@ function Payload({ cmd }: { cmd: Command }) {
     return (
       <div className="cmd__part">
         <p className="cmd__label">Lock screen message</p>
-        <p>{[p.message, p.phone, p.footnote].filter((x) => typeof x === "string" && x).join(" / ")}</p>
+        {[p.message, p.phone, p.footnote].some(shown) ? <p>{[p.message, p.phone, p.footnote].filter(shown).join(" / ")}</p> : <p className="muted">Hidden</p>}
       </div>
     );
   }
   if (cmd.type === "clear_passcode") {
     return <p className="muted">{p.new_passcode ? "A new passcode was set. Forest does not keep it readable." : "The passcode was removed."}</p>;
   }
-  return <RawDisclosure data={cmd.payload} label="View what was sent" />;
+  return (
+    <>
+      <Fields data={p} />
+      <RawDisclosure data={cmd.payload} label="View what was sent" />
+    </>
+  );
 }
 
 function Result({ cmd }: { cmd: Command }) {
   if (cmd.result_hidden) {
-    return (
-      <>
-        {cmd.error ? (
-          <Note tone="danger" title="The device reported an error">
-            <p>{cmd.error}</p>
-          </Note>
-        ) : null}
-        <p className="cmd__hidden">The result is hidden for your role.</p>
-      </>
-    );
+    // The server withholds the error text together with the result.
+    return <p className="cmd__hidden">{cmd.status === "failed" ? "The command failed. The details are hidden for your role." : "The result is hidden for your role."}</p>;
   }
   const r = asRecord(cmd.result);
   const output = r && typeof r.output === "string" ? r.output : "";
@@ -471,6 +497,7 @@ function Result({ cmd }: { cmd: Command }) {
       ) : isScript && cmd.status === "succeeded" ? (
         <p className="muted">The script finished without printing anything.</p>
       ) : null}
+      {r && other.length > 0 ? <Fields data={r} skip={["output", "exit_code"]} /> : null}
       {other.length > 0 || (!r && cmd.result !== undefined && cmd.result !== null) ? <RawDisclosure data={cmd.result} label="View the full result" /> : null}
     </>
   );

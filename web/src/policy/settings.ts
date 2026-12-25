@@ -45,17 +45,25 @@ export function settingLabel(key: string): string {
 
 export interface Support {
   platform: string;
-  /** Names of the channels that enforce the setting on this platform. Empty means nobody does. */
+  /** Names of the channels that are set up and enforce the setting on this platform. Empty means nobody does today. */
   channels: string[];
+  /** Names of channels that could enforce it here but are not set up yet. */
+  pending: string[];
 }
 
 /** For one setting key: every platform, and which channels enforce the setting there. */
-export function supportFor(caps: Capabilities | undefined, key: string): Support[] {
+export function supportFor(caps: Capabilities | undefined, key: string, ready?: ReadonlySet<string>): Support[] {
   const channels = arr(caps?.channels);
-  return PLATFORMS.map((platform) => ({
-    platform,
-    channels: channels.filter((c) => arr(c.settings?.[platform]).includes(key)).map((c) => c.name),
-  }));
+  // Without readiness data every channel counts as set up, which is what the capability list alone says.
+  const isReady = (id: string) => !ready || ready.has(id);
+  return PLATFORMS.map((platform) => {
+    const able = channels.filter((c) => arr(c.settings?.[platform]).includes(key));
+    return {
+      platform,
+      channels: able.filter((c) => isReady(c.id)).map((c) => c.name),
+      pending: able.filter((c) => !isReady(c.id)).map((c) => c.name),
+    };
+  });
 }
 
 /** The setting keys a spec uses, mirroring the server's UsedSettings. */

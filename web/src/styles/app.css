@@ -1800,6 +1800,9 @@ a.devname:hover span {
   color: var(--ok);
   font-weight: 600;
 }
+.caps__later {
+  flex-basis: 100%;
+}
 .caps--none {
   color: var(--warn);
 }
@@ -1903,4 +1906,29 @@ a.devname:hover span {
 .savebar__text {
   flex: 1 1 220px;
   color: var(--ink-2);
+}
+
+/* Plain fields of a command's payload or result. */
+.cmd__fields {
+  margin: 0;
+  display: grid;
+  gap: 4px;
+}
+.cmd__fields > div {
+  display: grid;
+  grid-template-columns: minmax(8rem, 14rem) 1fr;
+  gap: 12px;
+}
+.cmd__fields dt {
+  color: var(--muted);
+}
+.cmd__fields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 560px) {
+  .cmd__fields > div {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
 }

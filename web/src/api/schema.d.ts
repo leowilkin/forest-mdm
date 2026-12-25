@@ -226,6 +226,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/apple/csr": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download the pending push request
+         * @description Give this public CSR to your vendor for signing before using Apple’s portal. The private key stays in Forest.
+         */
+        get: operations["apple.csr.download"];
+        put?: never;
+        /**
+         * Generate a push certificate request
+         * @description Replace the pending request and its key. The current push certificate stays active. Download the request for an MDM vendor to sign.
+         */
+        post: operations["apple.csr.generate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/apple/push-certificate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Install or renew the Apple push certificate
+         * @description Check the key, MDM topic and dates before activating the certificate. Renewals must keep the original topic.
+         */
+        post: operations["apple.push_cert.upload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/apple/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Check Apple enrollment setup
+         * @description Show the device CA fingerprint, HTTPS setting, push topic and certificate expiry. Validity checks use the local clock and key pair.
+         */
+        get: operations["apple.status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/audit": {
         parameters: {
             query?: never;
@@ -986,6 +1050,46 @@ export interface paths {
         head?: never;
         /** Change a console user */
         patch: operations["users.update"];
+        trace?: never;
+    };
+    "/windows/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Configure Windows enrollment and polling
+         * @description Choose the address suffix users type and how often PCs contact Forest. Existing PCs pick up a new interval at their next sync. Turning enrollment off keeps existing PCs managed.
+         */
+        post: operations["windows.settings"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/windows/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Check Windows enrollment settings
+         * @description Shows the public address, enrollment domain and polling interval. Ready means Forest can accept enrollment requests. Check DNS and the HTTPS certificate separately.
+         */
+        get: operations["windows.status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
 }
@@ -1761,6 +1865,198 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "apple.csr.download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description File */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "apple.csr.generate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        https: boolean;
+                        ca_sha256: string;
+                        csr_ready: boolean;
+                        topic?: string;
+                        /** Format: date-time */
+                        expires_at: null | string;
+                        valid: boolean;
+                        renew_soon: boolean;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "apple.push_cert.upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description The PEM certificate from the Apple Push Certificates Portal. */
+                    certificate: string;
+                    /** @description Matching unencrypted PEM private key. Omit for a request generated here. */
+                    key?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        https: boolean;
+                        ca_sha256: string;
+                        csr_ready: boolean;
+                        topic?: string;
+                        /** Format: date-time */
+                        expires_at: null | string;
+                        valid: boolean;
+                        renew_soon: boolean;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "apple.status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        https: boolean;
+                        ca_sha256: string;
+                        csr_ready: boolean;
+                        topic?: string;
+                        /** Format: date-time */
+                        expires_at: null | string;
+                        valid: boolean;
+                        renew_soon: boolean;
+                    };
+                };
             };
             /** @description Error */
             default: {
@@ -6081,6 +6377,113 @@ export interface operations {
                         created_at: null | string;
                         /** Format: date-time */
                         last_login_at: null | string;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "windows.settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description allow new Windows enrollments */
+                    enabled: boolean;
+                    /** @description domain used for enrollment addresses, for example example.test */
+                    domain: string;
+                    /** @description minutes between scheduled check-ins, from 1 to 1440 */
+                    poll_minutes: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description allow new Windows enrollments */
+                        enabled: boolean;
+                        /** @description domain used for enrollment addresses, for example example.test */
+                        domain: string;
+                        /** @description minutes between scheduled check-ins, from 1 to 1440 */
+                        poll_minutes: number;
+                        public_url: string;
+                        ready: boolean;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "windows.status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description allow new Windows enrollments */
+                        enabled: boolean;
+                        /** @description domain used for enrollment addresses, for example example.test */
+                        domain: string;
+                        /** @description minutes between scheduled check-ins, from 1 to 1440 */
+                        poll_minutes: number;
+                        public_url: string;
+                        ready: boolean;
                     };
                 };
             };

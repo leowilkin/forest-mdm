@@ -15,12 +15,15 @@ test("a policy is built from a form, and every setting says which platforms can 
   await page.getByLabel("Name", { exact: true }).fill("Office basics");
   await page.getByRole("checkbox", { name: /All devices/ }).check();
 
-  // Capability comes from the server: the agent is connected, Apple MDM is not.
+  // Capability comes from the server. Only the agent is set up here, so what Apple
+  // and Android could do is listed apart from what is enforced today.
   const passcode = page.getByRole("region", { name: "Passcode" });
-  await expect(passcode.getByRole("listitem").filter({ hasText: "Linux" })).toContainText("through Forest agent");
-  await expect(passcode).toContainText("Not on iOS, iPadOS or tvOS");
+  await expect(passcode.getByRole("listitem")).toHaveText(["macOS through Forest agent", "Windows through Forest agent", "Linux through Forest agent"]);
+  await expect(passcode).toContainText("Also on iOS, iPadOS and Android once Apple devices and Android devices are set up");
+  await expect(passcode).toContainText("Not on tvOS");
   const wifi = page.getByRole("region", { name: "Wi-Fi" });
-  await expect(wifi).toContainText("Not on macOS, iOS, iPadOS, tvOS, Windows or Linux");
+  await expect(wifi).toContainText("Nothing that is set up can enforce this yet.");
+  await expect(wifi.getByRole("listitem")).toHaveCount(0);
 
   await passcode.getByRole("switch", { name: "Not managed" }).click();
   await expect(passcode.getByRole("switch", { name: "Managed" })).toBeChecked();

@@ -166,6 +166,13 @@ describe("capabilities", () => {
     expect(supportFor(undefined, "passcode").every((s) => s.channels.length === 0)).toBe(true);
   });
 
+  it("keeps channels that are not set up apart from the ones that enforce today", () => {
+    const by = Object.fromEntries(supportFor(caps, "passcode", new Set(["agent"])).map((s) => [s.platform, s]));
+    expect(by.macos).toMatchObject({ channels: ["Forest agent"], pending: [] });
+    expect(by.android).toMatchObject({ channels: [], pending: ["Android management"] });
+    expect(by.ios).toMatchObject({ channels: [], pending: [] });
+  });
+
   it("lists the setting keys a spec uses, like the server does", () => {
     expect(usedSettings(FULL as Record<string, unknown>).sort()).toEqual(
       [
