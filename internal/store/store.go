@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
@@ -75,10 +76,25 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 			s.db.SetMaxOpenConns(8)
 		}
 	}
-	if err := s.db.PingContext(ctx); err != nil {
+	// Switching a new SQLite file to WAL needs the file to itself for a moment
+	// and does not wait for a lock, so a second process opening it at the same
+	// instant is told "busy". Trying again is all it takes.
+	for wait := 20 * time.Millisecond; ; wait *= 2 {
+		err = s.db.PingContext(ctx)
+		if err == nil || s.postgres || wait > 3*time.Second || !strings.Contains(err.Error(), "SQLITE_BUSY") {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
+	}
+	if err != nil {
+		s.db.Close()
 		return nil, fmt.Errorf("database: %w", err)
 	}
 	if err := s.migrate(ctx); err != nil {
+		s.db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return s, nil
