@@ -48,7 +48,9 @@ type EnrollRequest struct {
 // existing device on the strength of those values. A second channel for the
 // same machine becomes its own record, which an administrator can combine
 // with MergeDevices (the console suggests it when serials match). Coming back
-// on the same channel id needs Reenroll.
+// on the same channel id needs Reenroll. The one way to join an existing
+// record directly is an enrollment link an administrator made for that device
+// (Token.DeviceID): single use, and only for a channel the device lacks.
 func (a *App) Enroll(ctx context.Context, r EnrollRequest) (*core.Device, error) {
 	if r.Channel == "" || r.ExternalID == "" || !r.Platform.Valid() {
 		return nil, fmt.Errorf("enroll: channel, external id and a valid platform are required")
@@ -69,6 +71,29 @@ func (a *App) Enroll(ctx context.Context, r EnrollRequest) (*core.Device, error)
 		}
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
+	}
+	if r.Token != nil && r.Token.DeviceID != "" {
+		// The link was made by an administrator for one device: attach to it.
+		target, err := a.Store.Device(ctx, r.Token.DeviceID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, op.Forbidden("the device this enrollment link was made for no longer exists")
+		} else if err != nil {
+			return nil, err
+		}
+		if d != nil && d.ID != target.ID {
+			return nil, op.Conflict("this device is already enrolled as a different device; remove that record first")
+		}
+		if target.Platform != r.Platform {
+			return nil, op.Conflict("this enrollment link was made for a %s device", target.Platform)
+		}
+		if d == nil {
+			if _, err := a.Store.ChannelLinkForDevice(ctx, target.ID, r.Channel); err == nil {
+				return nil, op.Conflict("that device is already connected this way; remove the old connection first")
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return nil, err
+			}
+			d = target
+		}
 	}
 	if r.Token != nil {
 		ok, err := a.Store.UseEnrollmentToken(ctx, r.Token.ID)
