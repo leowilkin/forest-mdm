@@ -22,6 +22,10 @@ import (
 
 const googleTokenURL = "https://oauth2.googleapis.com/token"
 
+// tokenTimeout bounds one request for an access token unless
+// Options.TokenTimeout says otherwise.
+const tokenTimeout = 20 * time.Second
+
 // serviceAccountKey is the part of a Google Cloud service account key file
 // Forest needs.
 type serviceAccountKey struct {
@@ -70,8 +74,20 @@ func (c *Channel) buildClient(k *serviceAccountKey) (*client, error) {
 	}
 	conf := &jwt.Config{Email: k.ClientEmail, PrivateKey: []byte(k.PrivateKey), PrivateKeyID: k.PrivateKeyID,
 		Scopes: []string{androidmanagement.AndroidmanagementScope}, TokenURL: tokenURL}
-	// The token source outlives any one request, so it must not hang off a request context.
-	hc := conf.Client(context.WithValue(context.Background(), oauth2.HTTPClient, base))
+	// The token source fetches access tokens with the client it is given here,
+	// not with the client built from it below, so that one needs a timeout of
+	// its own: without it a token endpoint that stops answering would hold a
+	// request, and the lease with it, for as long as it liked. The source
+	// outlives any one request, so it must not hang off a request context.
+	limit := c.opt.TokenTimeout
+	if limit <= 0 {
+		limit = tokenTimeout
+	}
+	tokenClient := *base
+	if tokenClient.Timeout == 0 || tokenClient.Timeout > limit {
+		tokenClient.Timeout = limit
+	}
+	hc := conf.Client(context.WithValue(context.Background(), oauth2.HTTPClient, &tokenClient))
 	hc.Timeout = 30 * time.Second
 	opts := []option.ClientOption{option.WithHTTPClient(hc), option.WithUserAgent("forest-mdm/" + app.Version)}
 	if c.opt.Endpoint != "" {

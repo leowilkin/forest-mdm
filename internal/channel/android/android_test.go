@@ -35,9 +35,52 @@ type harness struct {
 	ch     *android.Channel
 	client *http.Client
 	token  string
+	cfg    app.Config
+	link   string // id of the enrollment link phone() enrolls with
 }
 
-func newHarness(t *testing.T) *harness {
+// replica boots a second server on the same database, talking to the same
+// fake Google: its own app, its own store connections and its own channel
+// instance, as a second replica of the deployment would have.
+func (h *harness) replica(tune ...func(*android.Options)) *harness {
+	h.t.Helper()
+	a, err := app.New(context.Background(), h.cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	o := android.Options{Endpoint: h.g.srv.URL, TokenURL: h.g.srv.URL + "/token", SyncInterval: -1}
+	for _, f := range tune {
+		f(&o)
+	}
+	ch := android.NewWith(o)
+	a.AddChannel(ch)
+	s := api.New(a)
+	if err := ch.Start(context.Background(), a); err != nil {
+		h.t.Fatal(err)
+	}
+	srv := httptest.NewServer(s)
+	h.t.Cleanup(func() { srv.Close(); a.Close() })
+	return &harness{t: h.t, app: a, srv: srv, g: h.g, ch: ch, client: h.client, token: h.token, cfg: h.cfg}
+}
+
+// phone adds a device that enrolled with a working Forest enrollment link,
+// the way Forest's own QR code enrolls one.
+func (h *harness) phone(id string, fields obj) string {
+	h.t.Helper()
+	if h.link == "" {
+		h.link, _ = h.enrollmentLink(map[string]any{"name": "test phones"})
+	}
+	f := obj{"enrollmentTokenData": tokenData(h.link)}
+	for k, v := range fields {
+		f[k] = v
+	}
+	return h.g.addDevice(id, f)
+}
+
+// at formats a moment the way Google reports enrollment times.
+func at(d time.Duration) string { return time.Now().Add(d).UTC().Format(time.RFC3339) }
+
+func newHarness(t *testing.T, tune ...func(*android.Options)) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := app.Config{DataDir: dir, DatabaseURL: testdb.URL(t), SetupCode: "TEST-CODE", AgentDir: filepath.Join(dir, "agents"), Dev: true}
@@ -47,7 +90,11 @@ func newHarness(t *testing.T) *harness {
 	}
 	g := newFakeGoogle(t)
 	// The background loop is off: tests call SyncNow so nothing depends on timing.
-	ch := android.NewWith(android.Options{Endpoint: g.srv.URL, TokenURL: g.srv.URL + "/token", SyncInterval: -1})
+	o := android.Options{Endpoint: g.srv.URL, TokenURL: g.srv.URL + "/token", SyncInterval: -1}
+	for _, f := range tune {
+		f(&o)
+	}
+	ch := android.NewWith(o)
 	a.AddChannel(ch)
 	s := api.New(a)
 	if err := ch.Start(context.Background(), a); err != nil {
@@ -55,7 +102,7 @@ func newHarness(t *testing.T) *harness {
 	}
 	srv := httptest.NewServer(s)
 	jar, _ := cookiejar.New(nil)
-	h := &harness{t: t, app: a, srv: srv, g: g, ch: ch, client: &http.Client{Jar: jar}}
+	h := &harness{t: t, app: a, srv: srv, g: g, ch: ch, client: &http.Client{Jar: jar}, cfg: cfg}
 	t.Cleanup(func() { srv.Close(); a.Close() })
 
 	admin := map[string]string{"setup_code": "test-code", "email": "admin@example.test", "name": "Admin", "password": "correct horse battery"}
@@ -464,16 +511,38 @@ func TestCompleteByHandAndAdopt(t *testing.T) {
 	}
 
 	// Devices that were in the enterprise before it was connected here are
-	// taken in even though this server never issued their enrollment link.
-	// One that enrolls afterwards with such a link is not.
-	h2.g.addDevice("before", obj{"enrollmentTokenData": tokenData("tok_from_an_earlier_server"), "enrollmentTime": time.Now().Add(-48 * time.Hour).UTC().Format(time.RFC3339)})
-	after := h2.g.addDevice("after", obj{"enrollmentTokenData": tokenData("tok_from_an_earlier_server"), "enrollmentTime": time.Now().Add(time.Minute).UTC().Format(time.RFC3339)})
+	// taken in even though this server never issued their enrollment link, and
+	// connecting changes nothing on them: no policy is written for them and
+	// they are not pointed at another one.
+	oldPolicy := fakeEnterprise + "/policies/from-the-old-server"
+	before := h2.g.addDevice("before", obj{"enrollmentTokenData": tokenData("tok_from_an_earlier_server"), "enrollmentTime": at(-48 * time.Hour), "policyName": oldPolicy})
+	// One that enrolls afterwards with a link this server does not know is
+	// neither taken in nor erased: Forest cannot prove the link was invalid.
+	h2.g.addDevice("after", obj{"enrollmentTokenData": tokenData("tok_from_an_earlier_server"), "enrollmentTime": at(time.Minute)})
 	res := h2.sync()
-	if res.Enrolled != 1 || res.Rejected != 1 || res.Held != 0 || len(h2.devices()) != 1 || h2.devices()[0].Serial != "SER-before" {
+	if res.Enrolled != 1 || res.Rejected != 0 || res.Held != 1 || len(h2.devices()) != 1 || h2.devices()[0].Serial != "SER-before" {
 		t.Fatalf("sync after adopting: %+v", res)
 	}
-	if len(h2.g.deletes) != 1 || !strings.HasPrefix(h2.g.deletes[0], after+"?") {
-		t.Fatalf("deletes: %v", h2.g.deletes)
+	adopted := h2.devices()[0]
+	if len(h2.g.deletes) != 0 || len(h2.g.devicePatches) != 0 || h2.g.devices[before]["policyName"] != oldPolicy || h2.g.patches[policyOf(adopted.ID)] != 0 {
+		t.Fatalf("adopting touched a device: deletes=%v patches=%v policy=%v", h2.g.deletes, h2.g.devicePatches, h2.g.devices[before]["policyName"])
+	}
+	h2.g.set(before, obj{})
+	if h2.sync(); len(h2.g.devicePatches) != 0 || h2.g.patches[policyOf(adopted.ID)] != 0 {
+		t.Fatalf("a later sync replaced an adopted device's policy: %v", h2.g.devicePatches)
+	}
+	// Assigning a Forest policy is what replaces the old one.
+	yes := true
+	h2.must("POST", "/api/v1/policies", map[string]any{"name": "Phones", "group_ids": []string{"all"}, "spec": core.PolicySpec{
+		Restrictions: &core.Restrictions{AppStore: &yes}}}, nil)
+	if h2.g.devices[before]["policyName"] != policyOf(adopted.ID) || h2.g.policy(policyOf(adopted.ID))["playStoreMode"] != "BLACKLIST" {
+		t.Fatalf("after assigning a Forest policy: %v %v", h2.g.devices[before]["policyName"], h2.g.policy(policyOf(adopted.ID)))
+	}
+	// The guide says what adopting does to apps before anyone does it.
+	var st2 android.Status
+	h2.must("GET", "/api/v1/android/status", nil, &st2)
+	if len(st2.HeldDevices) != 1 || st2.HeldDevices[0].ID != "after" || !st2.HeldDevices[0].NeedsErase {
+		t.Fatalf("held devices after adopting: %+v", st2.HeldDevices)
 	}
 }
 
@@ -640,7 +709,7 @@ func TestDeviceSync(t *testing.T) {
 		t.Fatalf("extra facts: %v", f.Extra)
 	}
 	f2 := d2.Facts
-	if !no(f2.Supervised) || !yes(f2.Rooted) || !no(f2.PasscodeSet) || f2.UpdatesPending == nil || *f2.UpdatesPending != 1 || d2.OSVersion != "13" {
+	if !no(f2.Supervised) || f2.Rooted != nil || !no(f2.PasscodeSet) || f2.UpdatesPending == nil || *f2.UpdatesPending != 1 || d2.OSVersion != "13" {
 		t.Fatalf("work profile facts: %+v", f2)
 	}
 	if !contains(d1.Commands, "lock") || !contains(d1.Commands, "wipe") || contains(d1.Commands, "run_script") {
@@ -669,14 +738,16 @@ func TestDeviceSync(t *testing.T) {
 		t.Fatalf("software: %+v", sw.Items)
 	}
 
-	// Each device was given its own policy and pointed at it.
-	if h.g.devices[name]["policyName"] != policyOf(d1.ID) || h.g.patches[policyOf(d1.ID)] != 1 || len(h.g.devicePatches) != 3 {
+	// Each device Forest enrolled was given its own policy and pointed at it.
+	// The one that came some other way keeps the policy it has.
+	if h.g.devices[name]["policyName"] != policyOf(d1.ID) || h.g.patches[policyOf(d1.ID)] != 1 || len(h.g.devicePatches) != 2 ||
+		h.g.devices[fakeEnterprise+"/devices/dev3"]["policyName"] != fakeEnterprise+"/policies/forest-default" {
 		t.Fatalf("policy assignment: %v %v", h.g.devices[name]["policyName"], h.g.devicePatches)
 	}
 
 	// Nothing changed: the next sync writes nothing to Google and enrolls nobody.
 	res = h.sync()
-	if res.Enrolled != 0 || res.Updated != 0 || h.g.patches[policyOf(d1.ID)] != 1 || len(h.g.devicePatches) != 3 || len(h.devices()) != 3 || toks.Items[0].Uses != 2 {
+	if res.Enrolled != 0 || res.Updated != 0 || h.g.patches[policyOf(d1.ID)] != 1 || len(h.g.devicePatches) != 2 || len(h.devices()) != 3 || toks.Items[0].Uses != 2 {
 		t.Fatalf("idle sync: %+v patches=%d", res, h.g.patches[policyOf(d1.ID)])
 	}
 	// A new report updates inventory.
@@ -709,34 +780,47 @@ func TestEnrollmentLimits(t *testing.T) {
 	h := newHarness(t)
 	h.connect()
 	tokenID, _ := h.enrollmentLink(map[string]any{"name": "two phones", "max_uses": 2})
-	h.g.addDevice("a", obj{"enrollmentTokenData": tokenData(tokenID)})
-	h.g.addDevice("b", obj{"enrollmentTokenData": tokenData(tokenID)})
+	with := func(d time.Duration, more obj) obj {
+		f := obj{"enrollmentTokenData": tokenData(tokenID), "enrollmentTime": at(d)}
+		for k, v := range more {
+			f[k] = v
+		}
+		return f
+	}
+	h.g.addDevice("a", with(-3*time.Hour, nil))
+	h.g.addDevice("b", with(-2*time.Hour, nil))
 	if res := h.sync(); res.Enrolled != 2 {
 		t.Fatalf("sync: %+v", res)
 	}
-	// A third device squeezed in after the limit: Google cannot count, so
-	// Forest removes it again.
-	c := h.g.addDevice("c", obj{"enrollmentTokenData": tokenData(tokenID)})
+	// A third device squeezed in after the limit. Google cannot count, and
+	// Forest's records show both uses went to devices that enrolled earlier,
+	// so the link was already used up when this one enrolled: it is removed.
+	c := h.g.addDevice("c", with(-time.Hour, nil))
 	res := h.sync()
-	if res.Rejected != 1 || res.Enrolled != 0 || len(h.devices()) != 2 {
+	if res.Rejected != 1 || res.Enrolled != 0 || res.Held != 0 || len(h.devices()) != 2 {
 		t.Fatalf("over the limit: %+v, %d devices", res, len(h.devices()))
 	}
 	if len(h.g.deletes) != 1 || !strings.HasPrefix(h.g.deletes[0], c+"?") || !strings.Contains(h.g.deletes[0], "wipeReasonMessage=") {
 		t.Fatalf("deletes: %v", h.g.deletes)
 	}
-	// A device that has been in the enterprise for a long time is never erased
-	// for this, and is not taken in either: it is held for an administrator.
-	old := time.Now().Add(-48 * time.Hour).UTC().Format(time.RFC3339)
-	h.g.addDevice("old1", obj{"enrollmentTokenData": tokenData(tokenID), "enrollmentTime": old})
-	old2 := h.g.addDevice("old2", obj{"enrollmentTokenData": tokenData(tokenID), "enrollmentTime": old, "managementMode": "PROFILE_OWNER"})
+	// Devices that enrolled before the two Forest counted are a different
+	// matter: the link still had uses when they enrolled, so nothing proves
+	// they were over the limit. They are held, never erased.
+	h.g.addDevice("old1", with(-48*time.Hour, nil))
+	old2 := h.g.addDevice("old2", with(-48*time.Hour, obj{"managementMode": "PROFILE_OWNER"}))
+	old3 := h.g.addDevice("old3", with(-48*time.Hour, obj{"managementMode": "PROFILE_OWNER", "ownership": "PERSONALLY_OWNED"}))
+	old4 := h.g.addDevice("old4", with(-48*time.Hour, obj{"managementMode": "PROFILE_OWNER", "ownership": "OWNERSHIP_UNSPECIFIED"}))
 	res = h.sync()
-	if res.Rejected != 0 || res.Enrolled != 0 || res.Held != 2 || len(h.g.deletes) != 1 || len(h.devices()) != 2 {
+	if res.Rejected != 0 || res.Enrolled != 0 || res.Held != 4 || len(h.g.deletes) != 1 || len(h.devices()) != 2 {
 		t.Fatalf("old devices: %+v deletes=%v", res, h.g.deletes)
 	}
 	var st android.Status
 	h.must("GET", "/api/v1/android/status", nil, &st)
-	if len(st.HeldDevices) != 2 || st.HeldDevices[0].ID != "old1" || st.HeldDevices[0].Serial != "SER-old1" || st.HeldDevices[1].Mode != "PROFILE_OWNER" {
-		t.Fatalf("held devices: %+v", st.HeldDevices)
+	hd := st.HeldDevices
+	if len(hd) != 4 || hd[0].ID != "old1" || hd[0].Serial != "SER-old1" || hd[0].Mode != "DEVICE_OWNER" || !hd[0].NeedsErase ||
+		hd[1].Mode != "PROFILE_OWNER" || hd[1].Ownership != "COMPANY_OWNED" || !hd[1].NeedsErase ||
+		hd[2].Ownership != "PERSONALLY_OWNED" || hd[2].NeedsErase || !hd[3].NeedsErase || hd[0].Reason == "" {
+		t.Fatalf("held devices: %+v", hd)
 	}
 	// A held device has no Forest policy: it was never pointed at one.
 	if len(h.g.devicePatches) != 2 {
@@ -748,27 +832,64 @@ func TestEnrollmentLimits(t *testing.T) {
 	if code := h.do("POST", "/api/v1/android/held/old1/accept", nil, op.Token, nil); code != 403 {
 		t.Fatalf("operator accepting a held device: want 403, got %d", code)
 	}
+	if code := h.do("DELETE", "/api/v1/android/held/old3", nil, op.Token, nil); code != 403 {
+		t.Fatalf("operator removing a held device: want 403, got %d", code)
+	}
 	if code := h.do("POST", "/api/v1/android/held/nobody/accept", nil, h.token, nil); code != 404 {
 		t.Fatalf("accepting an unknown device: want 404, got %d", code)
 	}
-	if code := h.do("DELETE", "/api/v1/android/held/a", nil, h.token, nil); code != 404 {
+	if code := h.do("DELETE", "/api/v1/android/held/a?erase=true", nil, h.token, nil); code != 404 {
 		t.Fatalf("removing an enrolled device as if it were held: want 404, got %d", code)
 	}
-	// Accepted: it is enrolled without counting a use of the dead link.
+
+	// Removing a held device erases it unless it is positively a personally
+	// owned phone with a work profile, so every other kind needs erase=true,
+	// and the refusal says which kind it is.
+	refused := func(id, want string) {
+		t.Helper()
+		var e apiError
+		if code := h.do("DELETE", "/api/v1/android/held/"+id, nil, h.token, &e); code != 409 || e.Error.Code != "erase_required" || !strings.Contains(e.Error.Message, want) {
+			t.Fatalf("removing %s without erase: %d %+v", id, code, e)
+		}
+		if len(h.g.deletes) != 1 {
+			t.Fatalf("removing %s without erase reached Google: %v", id, h.g.deletes)
+		}
+	}
+	refused("old1", "fully managed")
+	refused("old2", "company-owned device with a work profile")
+	refused("old4", "ownership unknown")
+	// What the list said a minute ago does not count: Google is asked again.
+	h.g.with(func() { h.g.devices[old3]["ownership"] = "COMPANY_OWNED" })
+	refused("old3", "company-owned device with a work profile")
+	h.g.with(func() { h.g.devices[old3]["ownership"] = "PERSONALLY_OWNED" })
+	h.must("DELETE", "/api/v1/android/held/old3", nil, nil)
+	if len(h.g.deletes) != 2 || !strings.HasPrefix(h.g.deletes[1], old3+"?") {
+		t.Fatalf("removing a personal work profile: %v", h.g.deletes)
+	}
+	h.must("DELETE", "/api/v1/android/held/old2?erase=true", nil, nil)
+	h.must("DELETE", "/api/v1/android/held/old4?erase=true", nil, nil)
+	if len(h.g.deletes) != 4 || !strings.HasPrefix(h.g.deletes[2], old2+"?") || !strings.HasPrefix(h.g.deletes[3], old4+"?") {
+		t.Fatalf("removing with erase: %v", h.g.deletes)
+	}
+	h.must("GET", "/api/v1/android/status", nil, &st)
+	if len(st.HeldDevices) != 1 || st.HeldDevices[0].ID != "old1" {
+		t.Fatalf("after removing held devices: %+v", st.HeldDevices)
+	}
+
+	// Accepted: it is enrolled without counting a use of the dead link, and
+	// keeps the policy it has.
 	h.must("POST", "/api/v1/android/held/old1/accept", nil, &res)
-	if res.Enrolled != 1 || res.Held != 1 || len(h.devices()) != 3 || len(h.g.deletes) != 1 {
-		t.Fatalf("accept: %+v", res)
+	if res.Enrolled != 1 || res.Held != 0 || len(h.devices()) != 3 || len(h.g.deletes) != 4 || len(h.g.devicePatches) != 2 {
+		t.Fatalf("accept: %+v patches=%v", res, h.g.devicePatches)
 	}
 	var toks struct{ Items []core.EnrollmentToken }
 	h.must("GET", "/api/v1/enrollment-tokens", nil, &toks)
 	if toks.Items[0].Uses != 2 {
 		t.Fatalf("uses after accepting: %d", toks.Items[0].Uses)
 	}
-	// Removed: gone from Google and from the list.
-	h.must("DELETE", "/api/v1/android/held/old2", nil, nil)
-	h.must("GET", "/api/v1/android/status", nil, &st)
-	if len(st.HeldDevices) != 0 || len(h.g.deletes) != 2 || !strings.HasPrefix(h.g.deletes[1], old2+"?") {
-		t.Fatalf("after removing a held device: %+v %v", st.HeldDevices, h.g.deletes)
+	// Once it is in Forest it cannot be removed as a held device any more.
+	if code := h.do("DELETE", "/api/v1/android/held/old1?erase=true", nil, h.token, nil); code != 404 || len(h.g.deletes) != 4 {
+		t.Fatalf("removing an accepted device as held: %d %v", code, h.g.deletes)
 	}
 	if res = h.sync(); res.Held != 0 || res.Enrolled != 0 || res.Rejected != 0 {
 		t.Fatalf("sync after settling: %+v", res)
@@ -783,27 +904,173 @@ func TestEnrollmentLimits(t *testing.T) {
 		}
 	}
 	h.must("DELETE", "/api/v1/devices/"+gone, nil, nil)
-	if res = h.sync(); res.Enrolled != 1 || res.Rejected != 0 || res.Held != 0 || len(h.g.deletes) != 2 {
+	if res = h.sync(); res.Enrolled != 1 || res.Rejected != 0 || res.Held != 0 || len(h.g.deletes) != 4 {
 		t.Fatalf("device whose Forest record was deleted: %+v deletes=%v", res, h.g.deletes)
 	}
 
-	// While still in the setup wizard, a device with a dead link is refused
-	// and one with a good link is left to finish.
+	// A device still in the setup wizard is never removed, whatever its link:
+	// it is judged once it has finished.
 	freshID, _ := h.enrollmentLink(map[string]any{"name": "fresh"})
-	h.g.addDevice("wizard-bad", obj{"state": "PROVISIONING", "enrollmentTokenData": tokenData(tokenID)})
+	bad := h.g.addDevice("wizard-bad", obj{"state": "PROVISIONING", "enrollmentTokenData": tokenData(tokenID)})
 	h.g.addDevice("wizard-ok", obj{"state": "PROVISIONING", "enrollmentTokenData": tokenData(freshID)})
-	if res = h.sync(); res.Rejected != 1 || res.Enrolled != 0 || len(h.g.deletes) != 3 {
+	if res = h.sync(); res.Rejected != 0 || res.Enrolled != 0 || res.Held != 0 || len(h.g.deletes) != 4 {
 		t.Fatalf("devices in the setup wizard: %+v deletes=%v", res, h.g.deletes)
 	}
+	h.g.set(bad, obj{"state": "ACTIVE"})
 	h.g.set(fakeEnterprise+"/devices/wizard-ok", obj{"state": "ACTIVE"})
-	if res = h.sync(); res.Enrolled != 1 {
-		t.Fatalf("device that finished setup: %+v", res)
+	if res = h.sync(); res.Enrolled != 1 || res.Rejected != 1 || len(h.g.deletes) != 5 || !strings.HasPrefix(h.g.deletes[4], bad+"?") {
+		t.Fatalf("devices that finished setup: %+v deletes=%v", res, h.g.deletes)
 	}
 
-	// Token data the device could not have forged into a valid link is ignored.
+	// Token data that does not name a Forest link is not a reason to refuse a
+	// device: only someone with the project's key can make such a token.
 	h.g.addDevice("odd", obj{"enrollmentTokenData": "not json"})
 	if res = h.sync(); res.Enrolled != 1 || res.Rejected != 0 {
 		t.Fatalf("device with unreadable token data: %+v", res)
+	}
+}
+
+// A link that stops working between a device's enrollment and the sync that
+// sees it does not make the device a stranger. Forest removes a device only
+// when its records prove the link was already invalid when Google says the
+// device enrolled; anything it cannot prove is held.
+func TestLinkValidityAtEnrollment(t *testing.T) {
+	h := newHarness(t)
+	h.connect()
+	ctx := context.Background()
+	var group core.Group
+	h.must("POST", "/api/v1/groups", map[string]any{"name": "Phones"}, &group)
+	link := func(name string) string {
+		id, secret := h.enrollmentLink(map[string]any{"name": name, "group_id": group.ID})
+		h.methods(secret) // the enrollment page makes the Google token Forest tracks the link by
+		return id
+	}
+	dev := func(id, token string, d time.Duration) string {
+		return h.g.addDevice(id, obj{"enrollmentTokenData": tokenData(token), "enrollmentTime": at(d)})
+	}
+	uses := func(id string) int {
+		tok, err := h.app.Store.EnrollmentToken(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok.Uses
+	}
+	serials := func() map[string]bool {
+		m := map[string]bool{}
+		for _, d := range h.devices() {
+			if d.Status == core.DeviceEnrolled {
+				m[d.Serial] = true
+			}
+		}
+		return m
+	}
+	reasons := func() map[string]string {
+		var st android.Status
+		h.must("GET", "/api/v1/android/status", nil, &st)
+		m := map[string]string{}
+		for _, d := range st.HeldDevices {
+			m[d.ID] = d.Reason
+		}
+		return m
+	}
+
+	revoked, deleted := link("revoked later"), link("deleted later")
+	h.sync() // Forest sees both links working
+
+	// ---- revoked ----
+	h.must("POST", "/api/v1/enrollment-tokens/"+revoked+"/revoke", nil, nil)
+	dev("rev-before", revoked, -time.Hour)            // enrolled while the link worked
+	dev("rev-around", revoked, time.Minute)           // enrolled around the time it was revoked
+	late := dev("rev-after", revoked, 30*time.Minute) // enrolled well after Forest saw it revoked
+	res := h.sync()
+	if res.Enrolled != 1 || res.Held != 1 || res.Rejected != 1 {
+		t.Fatalf("revoked link: %+v", res)
+	}
+	if !serials()["SER-rev-before"] || len(h.g.deletes) != 1 || !strings.HasPrefix(h.g.deletes[0], late+"?") {
+		t.Fatalf("revoked link: enrolled %v deletes %v", serials(), h.g.deletes)
+	}
+	if r := reasons()["rev-around"]; !strings.Contains(r, "revoked around the time") {
+		t.Fatalf("reason for the device in doubt: %q", r)
+	}
+	// The device is in the link's group; the revoked link's count is untouched.
+	var grp struct {
+		DeviceCount int `json:"device_count"`
+	}
+	h.must("GET", "/api/v1/groups/"+group.ID, nil, &grp)
+	if grp.DeviceCount != 1 || uses(revoked) != 0 {
+		t.Fatalf("group has %d devices, revoked link has %d uses", grp.DeviceCount, uses(revoked))
+	}
+
+	// ---- deleted ----
+	h.must("DELETE", "/api/v1/enrollment-tokens/"+deleted, nil, nil)
+	dev("del-before", deleted, -time.Hour)
+	gone := dev("del-after", deleted, 30*time.Minute)
+	res = h.sync()
+	if res.Enrolled != 0 || res.Held != 2 || res.Rejected != 1 || len(h.g.deletes) != 2 || !strings.HasPrefix(h.g.deletes[1], gone+"?") {
+		t.Fatalf("deleted link: %+v deletes=%v", res, h.g.deletes)
+	}
+	if r := reasons()["del-before"]; !strings.Contains(r, "has been deleted") {
+		t.Fatalf("reason for the device of a deleted link: %q", r)
+	}
+
+	// ---- expired ----
+	expired := &core.EnrollmentToken{ID: app.NewID(), Name: "expired", Secret: app.NewSecret(16), GroupID: group.ID,
+		CreatedAt: core.Now(), ExpiresAt: core.Now().After(-30 * time.Minute)}
+	if err := h.app.Store.InsertEnrollmentToken(ctx, expired); err != nil {
+		t.Fatal(err)
+	}
+	dev("exp-before", expired.ID, -time.Hour)
+	tooLate := dev("exp-after", expired.ID, -10*time.Minute)
+	res = h.sync()
+	if res.Enrolled != 1 || res.Rejected != 1 || res.Held != 2 || !serials()["SER-exp-before"] || len(h.g.deletes) != 3 || !strings.HasPrefix(h.g.deletes[2], tooLate+"?") {
+		t.Fatalf("expired link: %+v enrolled=%v deletes=%v", res, serials(), h.g.deletes)
+	}
+	h.must("GET", "/api/v1/groups/"+group.ID, nil, &grp)
+	if grp.DeviceCount != 2 {
+		t.Fatalf("the device of the expired link is not in its group: %d", grp.DeviceCount)
+	}
+
+	// ---- no enrollment time ----
+	// Without Google's time nothing can be proven, so nothing is removed.
+	h.g.addDevice("untimed", obj{"enrollmentTokenData": tokenData(revoked), "enrollmentTime": nil})
+	if res = h.sync(); res.Rejected != 0 || res.Held != 3 || len(h.g.deletes) != 3 {
+		t.Fatalf("device without an enrollment time: %+v", res)
+	}
+
+	// ---- a device Forest already knows never costs a second use ----
+	one, _ := h.enrollmentLink(map[string]any{"name": "one phone", "max_uses": 2})
+	dev("known", one, -time.Hour)
+	if res = h.sync(); res.Enrolled != 1 || uses(one) != 1 {
+		t.Fatalf("first enrollment: %+v uses=%d", res, uses(one))
+	}
+	for _, d := range h.devices() {
+		if d.Serial == "SER-known" {
+			h.must("DELETE", "/api/v1/devices/"+d.ID, nil, nil)
+		}
+	}
+	if res = h.sync(); res.Enrolled != 1 || uses(one) != 1 || !serials()["SER-known"] {
+		t.Fatalf("the same device again: %+v uses=%d", res, uses(one))
+	}
+
+	// ---- a record that cannot be read defers the decision ----
+	// Forest's note about the revoked link is unreadable: the device that
+	// would otherwise be removed is left for the next sync instead.
+	note, err := h.app.Store.KVGet(ctx, "android.dead", revoked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.app.Store.KVSet(ctx, "android.dead", revoked, []byte("{damaged")); err != nil {
+		t.Fatal(err)
+	}
+	dev("rev-unreadable", revoked, 30*time.Minute)
+	if res = h.sync(); res.Rejected != 0 || len(h.g.deletes) != 3 {
+		t.Fatalf("decision made on an unreadable record: %+v deletes=%v", res, h.g.deletes)
+	}
+	if err := h.app.Store.KVSet(ctx, "android.dead", revoked, note); err != nil {
+		t.Fatal(err)
+	}
+	if res = h.sync(); res.Rejected != 1 || len(h.g.deletes) != 4 {
+		t.Fatalf("once the record is readable again: %+v deletes=%v", res, h.g.deletes)
 	}
 }
 
@@ -812,7 +1079,7 @@ func TestEnrollmentLimits(t *testing.T) {
 func TestPolicyCompilation(t *testing.T) {
 	h := newHarness(t)
 	h.connect()
-	name := h.g.addDevice("dev1", obj{})
+	name := h.phone("dev1", obj{})
 	h.sync()
 	dev := h.devices()[0]
 	pn := policyOf(dev.ID)
@@ -936,7 +1203,7 @@ func TestPolicyCompilation(t *testing.T) {
 		t.Fatalf("applied: %+v %+v", sb, ss)
 	}
 	// What could not be expressed is said, not hidden; and no secret leaks into it.
-	for _, wantNote := range []string{"wpa2_enterprise", "passcode is set by the higher-priority policy", "installer URL is ignored", "com.example.game is already set"} {
+	for _, wantNote := range []string{"wpa2_enterprise", "passcode is set by the higher-priority policy", "installer URL is ignored", "com.example.game: installType is already set"} {
 		if !strings.Contains(sb.Detail, wantNote) {
 			t.Errorf("baseline detail lacks %q: %s", wantNote, sb.Detail)
 		}
@@ -1003,7 +1270,7 @@ func TestPolicyCompilation(t *testing.T) {
 func TestCommands(t *testing.T) {
 	h := newHarness(t)
 	h.connect()
-	name := h.g.addDevice("dev1", obj{})
+	name := h.phone("dev1", obj{})
 	h.sync()
 	dev := h.devices()[0]
 
@@ -1125,7 +1392,7 @@ func TestCommands(t *testing.T) {
 	}
 
 	// Work profile: unenroll removes the profile, no erase flag needed.
-	wp := h.g.addDevice("dev2", obj{"managementMode": "PROFILE_OWNER", "ownership": "PERSONALLY_OWNED"})
+	wp := h.phone("dev2", obj{"managementMode": "PROFILE_OWNER", "ownership": "PERSONALLY_OWNED"})
 	h.sync()
 	var dev2 deviceView
 	for _, d := range h.devices() {
@@ -1141,7 +1408,7 @@ func TestCommands(t *testing.T) {
 		t.Fatalf("after unenroll: %s", d.Status)
 	}
 	// And with erase, a fully managed device can be unenrolled.
-	h.g.addDevice("dev3", obj{})
+	h.phone("dev3", obj{})
 	h.sync()
 	for _, d := range h.devices() {
 		if d.Status == core.DeviceEnrolled {
@@ -1159,28 +1426,39 @@ func TestUnbind(t *testing.T) {
 	h.connect()
 	_, secret := h.enrollmentLink(map[string]any{"name": "phones"})
 	h.methods(secret)
-	h.g.addDevice("dev1", obj{})
-	h.g.addDevice("dev2", obj{})
+	h.phone("dev1", obj{})
+	h.phone("dev2", obj{"managementMode": "PROFILE_OWNER", "ownership": "PERSONALLY_OWNED"})
 	h.sync()
 
 	var viewer struct{ Token string }
 	h.must("POST", "/api/v1/api-tokens", map[string]any{"name": "op", "role": "operator"}, &viewer)
-	if code := h.do("DELETE", "/api/v1/android/enterprise", nil, viewer.Token, nil); code != 403 {
+	if code := h.do("DELETE", "/api/v1/android/enterprise?delete_enterprise=true", nil, viewer.Token, nil); code != 403 {
 		t.Fatalf("operator disconnecting: want 403, got %d", code)
 	}
 
-	// Google refuses to delete this kind of enterprise: say so, disconnect anyway,
-	// and leave the devices alone.
-	h.g.with(func() { h.g.refuseEnterpriseDelete = true })
-	var out struct {
+	type result struct {
 		DevicesRemoved  int    `json:"devices_removed"`
 		DeletedAtGoogle bool   `json:"deleted_at_google"`
 		Message         string `json:"message"`
 	}
-	h.must("DELETE", "/api/v1/android/enterprise", nil, &out)
-	if out.DeletedAtGoogle || out.DevicesRemoved != 0 || !strings.Contains(out.Message, "play.google.com/work") || len(h.g.deletes) != 0 || len(h.g.devices) != 2 {
-		t.Fatalf("disconnect: %+v deletes=%v", out, h.g.deletes)
+	intact := func(when string) {
+		t.Helper()
+		h.g.with(func() {
+			if h.g.enterprise == nil || len(h.g.devices) != 2 || len(h.g.deletes) != 0 || len(h.g.cascaded) != 0 {
+				t.Fatalf("%s: enterprise=%v devices=%d deletes=%v cascaded=%v", when, h.g.enterprise, len(h.g.devices), h.g.deletes, h.g.cascaded)
+			}
+		})
 	}
+
+	// The default only forgets the connection and deletes Forest's enrollment
+	// codes. The enterprise and every device in it stay as they are at Google,
+	// which would delete all of them with the enterprise.
+	var out result
+	h.must("DELETE", "/api/v1/android/enterprise", nil, &out)
+	if out.DeletedAtGoogle || out.DevicesRemoved != 0 || !strings.Contains(out.Message, "Nothing was removed from any device") {
+		t.Fatalf("disconnect: %+v", out)
+	}
+	intact("default disconnect")
 	if len(h.g.tokens) != 0 {
 		t.Fatalf("enrollment codes left at Google: %d", len(h.g.tokens))
 	}
@@ -1201,16 +1479,43 @@ func TestUnbind(t *testing.T) {
 		t.Fatalf("sync while disconnected: want 409, got %d", code)
 	}
 
-	// Reconnect by adopting, then disconnect removing the devices too.
+	// Connected again, the devices come back without being touched.
+	reconnect := func() {
+		t.Helper()
+		h.must("POST", "/api/v1/android/enterprise/adopt", map[string]string{"name": fakeEnterprise}, nil)
+		if res := h.sync(); res.Enrolled != 2 || res.Rejected != 0 {
+			t.Fatalf("sync after adopting: %+v", res)
+		}
+	}
+	reconnect()
+	intact("after connecting again")
+
+	// Asking Google to delete the enterprise is its own choice. When Google
+	// refuses, the answer says so and the devices are still untouched.
+	h.g.with(func() { h.g.refuseEnterpriseDelete = true })
+	h.must("DELETE", "/api/v1/android/enterprise?delete_enterprise=true", nil, &out)
+	if out.DeletedAtGoogle || out.DevicesRemoved != 0 || !strings.Contains(out.Message, "play.google.com/work") || !strings.Contains(out.Message, "did not delete the enterprise") {
+		t.Fatalf("delete refused by Google: %+v", out)
+	}
+	intact("delete refused by Google")
+
+	// remove_devices removes them one by one and leaves the enterprise.
 	h.g.with(func() { h.g.refuseEnterpriseDelete = false })
-	h.must("POST", "/api/v1/android/enterprise/adopt", map[string]string{"name": fakeEnterprise}, nil)
-	if res := h.sync(); res.Enrolled != 2 {
-		t.Fatalf("sync after adopting: %+v", res)
-	}
+	reconnect()
 	h.must("DELETE", "/api/v1/android/enterprise?remove_devices=true", nil, &out)
-	if !out.DeletedAtGoogle || out.DevicesRemoved != 2 || len(h.g.deletes) != 2 || len(h.g.devices) != 0 {
-		t.Fatalf("disconnect removing devices: %+v", out)
+	if out.DeletedAtGoogle || out.DevicesRemoved != 2 || len(h.g.deletes) != 2 || len(h.g.devices) != 0 || h.g.enterprise == nil || len(h.g.cascaded) != 0 {
+		t.Fatalf("disconnect removing devices: %+v deletes=%v", out, h.g.deletes)
 	}
+
+	// delete_enterprise, when Google allows it, takes every device with it.
+	h.must("POST", "/api/v1/android/enterprise/adopt", map[string]string{"name": fakeEnterprise}, nil)
+	h.phone("dev3", obj{})
+	h.sync()
+	h.must("DELETE", "/api/v1/android/enterprise?delete_enterprise=true", nil, &out)
+	if !out.DeletedAtGoogle || !strings.Contains(out.Message, "every device in it") || h.g.enterprise != nil || len(h.g.cascaded) != 1 {
+		t.Fatalf("deleting the enterprise: %+v cascaded=%v", out, h.g.cascaded)
+	}
+
 	h.must("DELETE", "/api/v1/android/service-account", nil, nil)
 	var end android.Status
 	h.must("GET", "/api/v1/android/status", nil, &end)

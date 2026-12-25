@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -23,40 +24,34 @@ type SyncResult struct {
 	Enrolled int `json:"enrolled" jsonschema:"devices that were new to Forest"`
 	Updated  int `json:"updated" jsonschema:"known devices whose report had changed"`
 	Removed  int `json:"removed" jsonschema:"devices that are gone from Google and were marked unenrolled"`
-	Rejected int `json:"rejected" jsonschema:"devices removed again because their enrollment link was revoked, expired or used up"`
-	Held     int `json:"held" jsonschema:"devices in the enterprise that Forest did not enroll because their enrollment link no longer works and Forest has no record of them; android.status lists them and android.devices.accept or android.devices.remove settles each one"`
+	Rejected int `json:"rejected" jsonschema:"devices removed from the enterprise again because Forest's records prove their enrollment link was already invalid when they enrolled"`
+	Held     int `json:"held" jsonschema:"devices in the enterprise that Forest did not enroll and did not remove, because it cannot prove either way whether their enrollment link was valid; android.status lists them and android.devices.accept or android.devices.remove settles each one"`
 }
 
-// HeldDevice is a device Google lists that Forest will not enroll on its own.
+// HeldDevice is a device Google lists that Forest will neither enroll nor
+// remove on its own.
 type HeldDevice struct {
 	ID         string `json:"id" jsonschema:"Google's id for the device; pass it to android.devices.accept or android.devices.remove"`
 	Name       string `json:"name"`
 	Serial     string `json:"serial,omitempty"`
-	Mode       string `json:"mode,omitempty" jsonschema:"DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile)"`
+	Mode       string `json:"mode,omitempty" jsonschema:"DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile), as Google reports it"`
+	Ownership  string `json:"ownership,omitempty" jsonschema:"COMPANY_OWNED or PERSONALLY_OWNED, as Google reports it"`
 	EnrolledAt string `json:"enrolled_at,omitempty"`
 	Reason     string `json:"reason"`
+	NeedsErase bool   `json:"needs_erase" jsonschema:"true unless Google reports a personally owned device with a work profile. android.devices.remove then needs erase=true, because removing the device can erase all of it"`
 }
-
-// errSyncBusy means another sync holds the lease.
-var errSyncBusy = errors.New("another sync is running")
-
-// syncLease is how long one sync may hold the lease before another replica
-// may assume it died. It is longer than the longest sync is allowed to run.
-const syncLease = 6 * time.Minute
 
 type lastSync struct {
 	At      core.Time `json:"at"`
 	Problem string    `json:"problem,omitempty"`
 }
 
-// A device that turns up with an enrollment link that no longer works is
-// removed again if it enrolled this recently. An older one may be a device
-// Forest lost track of (the server was restored from a backup), and erasing it
-// for that would be wrong, so it is held for an administrator to decide.
-const rejectWindow = time.Hour
+// clockGrace allows for Google's clock and Forest's disagreeing when an
+// enrollment time is compared with a moment Forest recorded.
+const clockGrace = 5 * time.Minute
 
-// loop reads the device list on an interval. Every replica runs it; a lease in
-// the database lets one of them do the work each round.
+// loop reads the device list on an interval. Every replica runs it; the lease
+// lets one of them do the work each round.
 func (c *Channel) loop(ctx context.Context) {
 	every := c.opt.SyncInterval
 	if every == 0 {
@@ -73,7 +68,7 @@ func (c *Channel) loop(ctx context.Context) {
 		if !c.Ready(ctx) {
 			continue
 		}
-		if _, err := c.syncOnce(ctx, 0); err != nil && !errors.Is(err, errSyncBusy) && ctx.Err() == nil {
+		if _, err := c.syncOnce(ctx, 0); err != nil && !errors.Is(err, errBusy) && ctx.Err() == nil {
 			c.a.Log.Warn("android: sync failed", "err", err)
 		}
 	}
@@ -89,87 +84,48 @@ func listDevices(ctx context.Context, cl *client) ([]*androidmanagement.Device, 
 }
 
 // SyncNow reads the enterprise's devices from Google and reconciles Forest
-// with them: new devices are enrolled, known ones get fresh inventory and
-// policy results, and devices Google no longer lists are marked unenrolled.
-//
-// One sync runs at a time, in this process and across replicas: deciding
-// whether a device may use an enrollment link, and removing one that may not,
-// must not interleave with another sync counting the same link. SyncNow waits
-// a short while for a sync that is already running and then gives up.
+// with them: new devices are enrolled, known ones get fresh inventory, queued
+// commands and policy results, and devices Google no longer lists are marked
+// unenrolled. It waits a while for the lease if something else holds it.
 func (c *Channel) SyncNow(ctx context.Context) (*SyncResult, error) {
-	res, err := c.syncOnce(ctx, 20*time.Second)
-	if errors.Is(err, errSyncBusy) {
-		return nil, op.Conflict("a sync is already running; try again in a moment")
-	}
+	res, err := c.syncOnce(ctx, waitInteractive)
+	return res, busyError(err)
+}
+
+func (c *Channel) syncOnce(ctx context.Context, wait time.Duration) (*SyncResult, error) {
+	var res *SyncResult
+	err := c.exclusive(ctx, wait, func(ctx context.Context, l *lease) error {
+		var err error
+		res, err = c.syncLocked(ctx, l)
+		return err
+	})
 	return res, err
 }
 
-// syncOnce takes the sync lease, waiting up to wait for it, runs one sync and
-// gives the lease back.
-func (c *Channel) syncOnce(ctx context.Context, wait time.Duration) (*SyncResult, error) {
-	deadline := time.Now().Add(wait)
-	if wait <= 0 {
-		if !c.syncing.TryLock() {
-			return nil, errSyncBusy
-		}
-	} else {
-		for !c.syncing.TryLock() {
-			if time.Now().After(deadline) {
-				return nil, errSyncBusy
-			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(50 * time.Millisecond):
-			}
-		}
-	}
-	defer c.syncing.Unlock()
-	for {
-		ok, err := c.a.Store.KVAcquire(ctx, bucketState, "sync_lease", c.holder, syncLease)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			break
-		}
-		if time.Now().After(deadline) {
-			return nil, errSyncBusy
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
-	defer func() {
-		// Released even if the caller went away, so the next sync need not
-		// wait for the lease to run out.
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if err := c.a.Store.KVRelease(rctx, bucketState, "sync_lease", c.holder); err != nil {
-			c.a.Log.Warn("android: release sync lease", "err", err)
-		}
-	}()
+// syncLocked is one sync. The caller holds the lease.
+func (c *Channel) syncLocked(ctx context.Context, l *lease) (*SyncResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-
-	res, err := c.sync(ctx)
+	res, err := c.sync(ctx, l)
 	ls := lastSync{At: core.Now()}
 	if err != nil {
 		ls.Problem = explain(err, c.a.Setting(ctx, setProject)).Message
 	}
 	raw, _ := json.Marshal(ls)
-	_ = c.a.Store.KVSet(ctx, bucketState, "last_sync", raw)
+	_ = c.a.Store.KVSet(context.WithoutCancel(ctx), bucketState, "last_sync", raw)
 	return res, err
 }
 
-func (c *Channel) sync(ctx context.Context) (*SyncResult, error) {
+func (c *Channel) sync(ctx context.Context, l *lease) (*SyncResult, error) {
 	cl, err := c.bound(ctx)
 	if err != nil {
 		return nil, err
 	}
 	c.pollOperations(ctx, cl)
+	// Before any device is judged: note which links have stopped working.
+	if err := c.markDeadLinks(ctx); err != nil {
+		return nil, err
+	}
 
 	listed, err := listDevices(ctx, cl)
 	if err != nil {
@@ -181,17 +137,30 @@ func (c *Channel) sync(ctx context.Context) (*SyncResult, error) {
 	}
 	links := map[string]string{} // external id -> Forest device id
 	for _, d := range known {
-		for _, l := range d.Channels {
-			if l.Channel == ID {
-				links[l.ExternalID] = d.ID
+		for _, dl := range d.Channels {
+			if dl.Channel == ID {
+				links[dl.ExternalID] = d.ID
 			}
 		}
 	}
+	// Oldest enrollment first, so that when several new devices used one
+	// link, its uses go to the ones that enrolled first.
+	sort.SliceStable(listed, func(i, j int) bool {
+		ti, ei := time.Parse(time.RFC3339, listed[i].EnrollmentTime)
+		tj, ej := time.Parse(time.RFC3339, listed[j].EnrollmentTime)
+		if ei != nil || ej != nil {
+			return ei == nil && ej != nil
+		}
+		return ti.Before(tj)
+	})
 
 	res := &SyncResult{}
-	held := []HeldDevice{}
+	held := map[string]bool{}
 	present := map[string]bool{}
 	for _, g := range listed {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
 		ext := path.Base(g.Name)
 		if g.State == "DELETED" {
 			continue // being removed: treated as gone below
@@ -200,11 +169,13 @@ func (c *Channel) sync(ctx context.Context) (*SyncResult, error) {
 		present[ext] = true
 		deviceID, isKnown := links[ext]
 		if !isKnown {
-			d, verdict, err := c.enrollNew(ctx, cl, g)
+			d, verdict, reason, err := c.intake(ctx, cl, l, g)
 			if err != nil {
-				// Includes Forest refusing the enrollment, for example a link
-				// made for one existing device that is already connected.
-				c.a.Log.Warn("android: device not enrolled", "device", ext, "err", err)
+				// A decision that could not be made safely is not made: the
+				// device is looked at again at the next sync. This includes
+				// Forest refusing the enrollment, for example a link made for
+				// one existing device that is already connected.
+				c.a.Log.Warn("android: device left for the next sync", "device", ext, "err", err)
 				continue
 			}
 			switch verdict {
@@ -214,7 +185,11 @@ func (c *Channel) sync(ctx context.Context) (*SyncResult, error) {
 				continue
 			case verdictHeld:
 				res.Held++
-				held = append(held, heldDevice(g))
+				held[ext] = true
+				raw, _ := json.Marshal(heldDevice(g, reason))
+				if err := c.a.Store.KVSet(ctx, bucketHeld, ext, raw); err != nil {
+					c.a.Log.Warn("android: record held device", "device", ext, "err", err)
+				}
 				continue
 			case verdictWait:
 				continue
@@ -225,12 +200,21 @@ func (c *Channel) sync(ctx context.Context) (*SyncResult, error) {
 		if c.report(ctx, deviceID, ext, g) && isKnown {
 			res.Updated++
 		}
-		if err := c.applyPolicy(ctx, cl, deviceID, ext, g); err != nil {
+		// Commands a Notify could not deliver are issued here.
+		if queued, err := c.a.Store.HasQueuedCommands(ctx, deviceID, ID); err != nil {
+			c.a.Log.Warn("android: look for queued commands", "device", deviceID, "err", err)
+		} else if queued {
+			c.runCommands(ctx, cl, l, deviceID, ext)
+			if _, err := c.a.Store.ChannelLink(ctx, ID, ext); err != nil {
+				continue // a wipe or unenroll just removed it, or it cannot be read now
+			}
+		}
+		if err := c.applyPolicy(ctx, cl, l, deviceID, ext, g); err != nil {
 			c.a.Log.Warn("android: apply policy", "device", deviceID, "err", err)
 		}
 	}
 	// The whole list was read without error, so a linked device that is not
-	// in it has left the enterprise.
+	// in it has left the enterprise. This only updates Forest's own records.
 	for ext, deviceID := range links {
 		if present[ext] {
 			continue
@@ -238,7 +222,8 @@ func (c *Channel) sync(ctx context.Context) (*SyncResult, error) {
 		c.forget(ctx, cl, deviceID, ext)
 		res.Removed++
 	}
-	// Forget approvals and enrollment records of devices that no longer exist.
+	// Forget enrollment records and held entries of devices that no longer
+	// exist, and held entries of devices that are no longer held.
 	if keys, err := c.a.Store.KVKeys(ctx, bucketKnown, ""); err == nil {
 		for _, k := range keys {
 			if !present[k] {
@@ -246,13 +231,19 @@ func (c *Channel) sync(ctx context.Context) (*SyncResult, error) {
 			}
 		}
 	}
-	raw, _ := json.Marshal(held)
-	_ = c.a.Store.KVSet(ctx, bucketState, "held", raw)
+	if keys, err := c.a.Store.KVKeys(ctx, bucketHeld, ""); err == nil {
+		for _, k := range keys {
+			if !held[k] {
+				_ = c.a.Store.KVDelete(ctx, bucketHeld, k)
+			}
+		}
+	}
 	c.cleanupTokens(ctx, cl)
 	return res, nil
 }
 
-// forget records that a device left the enterprise and removes its policy.
+// forget records that a device left the enterprise and removes the policy
+// Forest generated for it.
 func (c *Channel) forget(ctx context.Context, cl *client, deviceID, ext string) {
 	if err := c.a.Unenrolled(ctx, ID, ext); err != nil && !errors.Is(err, store.ErrNotFound) {
 		c.a.Log.Warn("android: unenroll", "device", deviceID, "err", err)
@@ -263,12 +254,14 @@ func (c *Channel) forget(ctx context.Context, cl *client, deviceID, ext string) 
 	}
 }
 
-// What enrollNew decided about a device Forest does not know.
+// ---- taking new devices in ----
+
+// What intake decided about a device Forest does not know.
 const (
 	verdictEnrolled = iota
 	verdictRejected // removed from the enterprise again
 	verdictHeld     // left alone until an administrator decides
-	verdictWait     // still in the setup wizard
+	verdictWait     // looked at again at the next sync
 )
 
 const (
@@ -276,151 +269,391 @@ const (
 	knownAccepted = "accepted" // an administrator accepted it with android.devices.accept
 )
 
-func heldDevice(g *androidmanagement.Device) HeldDevice {
-	h := HeldDevice{ID: path.Base(g.Name), Name: deviceLabel(g), Mode: g.ManagementMode, EnrolledAt: g.EnrollmentTime,
-		Reason: "It enrolled with an enrollment link that is revoked, expired or used up, and Forest has no record of enrolling it."}
+// knownDevice is Forest's own record of a device it took in, kept apart from
+// the device record so that it survives the record being deleted. It is also
+// the evidence for how many devices used a link before another one enrolled.
+type knownDevice struct {
+	How   string `json:"how"`
+	Token string `json:"token,omitempty"` // the Forest link whose use this device counted as
+	At    string `json:"at,omitempty"`    // Google's enrollment time for the device
+}
+
+// known returns Forest's record of a device, or nil if there is none. An
+// error means the record could not be read, which is not the same thing.
+func (c *Channel) known(ctx context.Context, ext string) (*knownDevice, error) {
+	raw, err := c.a.Store.KVGet(ctx, bucketKnown, ext)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var k knownDevice
+	if json.Unmarshal(raw, &k) != nil || k.How == "" {
+		k = knownDevice{How: string(raw)} // written before records carried details
+	}
+	return &k, nil
+}
+
+// deadLink is when Forest noticed that a link had stopped working (revoked,
+// deleted, expired or used up) and when it had last seen it working.
+type deadLink struct {
+	LastUsable time.Time `json:"last_usable"` // zero if Forest never saw it working
+	FirstDead  time.Time `json:"first_dead"`
+}
+
+func (c *Channel) deadLink(ctx context.Context, tokenID string) (*deadLink, error) {
+	raw, err := c.a.Store.KVGet(ctx, bucketDead, tokenID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var d deadLink
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+// markDeadLinks notes, for every Forest link that has a Google enrollment
+// token, the first sync at which the link no longer worked. Forest does not
+// record when a link was revoked or deleted, so this bracket (working at the
+// previous sync, dead at this one) is what later decides whether a device
+// enrolled while its link was valid.
+func (c *Channel) markDeadLinks(ctx context.Context) error {
+	now := time.Now().UTC()
+	var prev time.Time
+	if raw, err := c.a.Store.KVGet(ctx, bucketState, "links_checked"); err == nil {
+		_ = prev.UnmarshalText(raw)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	keys, err := c.a.Store.KVKeys(ctx, bucketTokens, "")
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, key := range keys {
+		id, _, _ := strings.Cut(key, "/")
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		tok, err := c.a.Store.EnrollmentToken(ctx, id)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if err == nil && tok.Usable() {
+			continue
+		}
+		if d, err := c.deadLink(ctx, id); err != nil {
+			return err
+		} else if d != nil {
+			continue
+		}
+		raw, _ := json.Marshal(deadLink{LastUsable: prev, FirstDead: now})
+		if err := c.a.Store.KVSet(ctx, bucketDead, id, raw); err != nil {
+			return err
+		}
+	}
+	// Old notes are of no use once no device can still turn up with the link.
+	if dead, err := c.a.Store.KVKeys(ctx, bucketDead, ""); err == nil {
+		for _, id := range dead {
+			if d, err := c.deadLink(ctx, id); err == nil && d != nil && now.Sub(d.FirstDead) > 90*24*time.Hour {
+				_ = c.a.Store.KVDelete(ctx, bucketDead, id)
+			}
+		}
+	}
+	stamp, _ := now.MarshalText()
+	return c.a.Store.KVSet(ctx, bucketState, "links_checked", stamp)
+}
+
+func needsErase(mode, ownership string) bool {
+	return !(mode == "PROFILE_OWNER" && ownership == "PERSONALLY_OWNED")
+}
+
+func heldDevice(g *androidmanagement.Device, reason string) HeldDevice {
+	h := HeldDevice{ID: path.Base(g.Name), Name: deviceLabel(g), Mode: g.ManagementMode, Ownership: g.Ownership,
+		EnrolledAt: g.EnrollmentTime, Reason: reason, NeedsErase: needsErase(g.ManagementMode, g.Ownership)}
 	if g.HardwareInfo != nil {
 		h.Serial = g.HardwareInfo.SerialNumber
 	}
 	return h
 }
 
-// held returns the devices the last sync left for an administrator.
+// held returns the devices waiting for an administrator.
 func (c *Channel) held(ctx context.Context) []HeldDevice {
 	out := []HeldDevice{}
-	if raw, err := c.a.Store.KVGet(ctx, bucketState, "held"); err == nil {
-		_ = json.Unmarshal(raw, &out)
+	keys, err := c.a.Store.KVKeys(ctx, bucketHeld, "")
+	if err != nil {
+		return out
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if h, err := c.heldOne(ctx, k); err == nil {
+			out = append(out, *h)
+		}
 	}
 	return out
 }
 
-// enrollNew creates the Forest record for a device Google lists and Forest
-// does not know. The device name comes from Google's authenticated API, and
-// so does the enrollment token data that ties the device to a Forest link:
-// nothing here is taken from the device's word.
+func (c *Channel) heldOne(ctx context.Context, ext string) (*HeldDevice, error) {
+	raw, err := c.a.Store.KVGet(ctx, bucketHeld, ext)
+	if err != nil {
+		return nil, err
+	}
+	var h HeldDevice
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
+// assessment is what Forest's records say about a device it does not know.
+type assessment struct {
+	verdict  int
+	reason   string                // why it is held or rejected
+	token    *core.EnrollmentToken // the link to count a use of
+	group    string                // group to join when the link can no longer be counted
+	foreign  bool                  // keeps the policy it has until one is assigned
+	accepted bool                  // an administrator accepted it
+	recorded bool                  // Forest already has its record of this device, which is kept as it is
+	why      string                // why it is taken in without counting a link
+}
+
+// assess decides what to do with a device Google lists and Forest does not
+// know. The device name, the enrollment time and the token data all come
+// from Google's authenticated API; nothing is taken from the device's word.
 //
-// A device whose Forest link no longer works (revoked, expired, used up) is
-// only taken in on evidence that it was legitimately enrolled before:
-//
-//   - Forest's own record that it enrolled this device (its Forest record was
-//     deleted while Google still manages it), or an administrator's explicit
-//     acceptance;
-//   - it enrolled before an existing enterprise was connected with
-//     android.enterprise.adopt, so the link belonged to an earlier server.
-//
-// Without that, a device that enrolled within the last hour is removed from
-// the enterprise again, and an older one is held: it gets no Forest record
-// and no Forest policy until an administrator accepts or removes it. A device
-// enrolled without any Forest link data was enrolled with a token made
-// directly with the project's credentials, and is taken in.
+// The rule: a device is removed only when Forest's own stored records prove
+// that its link was already invalid at the moment Google says it enrolled.
+// Everything short of proof (a record that cannot be read, a time Google did
+// not report, a link revoked at an unknown moment, uses Forest cannot
+// account for) holds the device for an administrator, or returns an error so
+// that the next sync looks again. Nothing here removes anything by itself.
+func (c *Channel) assess(ctx context.Context, ext string, g *androidmanagement.Device) (assessment, error) {
+	if g.State == "PROVISIONING" {
+		return assessment{verdict: verdictWait}, nil // still in the setup wizard
+	}
+	// What Forest already knows comes first, before any link is looked at, so
+	// that a device it enrolled before never costs a second use.
+	k, err := c.known(ctx, ext)
+	if err != nil {
+		return assessment{}, err
+	}
+	if k != nil {
+		if k.How == knownAccepted {
+			return assessment{foreign: true, accepted: true, recorded: true, why: "an administrator accepted it"}, nil
+		}
+		return assessment{recorded: true, why: "Forest enrolled it before"}, nil
+	}
+	var data tokenData
+	if g.EnrollmentTokenData == "" || json.Unmarshal([]byte(g.EnrollmentTokenData), &data) != nil || data.ForestToken == "" {
+		// Enrolled with a token that was not made for a Forest link: only
+		// someone holding the project's credentials can make one.
+		return assessment{foreign: true, why: "it was enrolled without a Forest enrollment link"}, nil
+	}
+	at, atErr := time.Parse(time.RFC3339, g.EnrollmentTime)
+	timed := atErr == nil
+	before, _, err := c.a.Store.Setting(ctx, setAdoptBefore)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return assessment{}, err
+	}
+	if cut, perr := time.Parse(time.RFC3339, before); perr == nil && timed && at.Before(cut) {
+		return assessment{foreign: true, why: "it enrolled before this enterprise was connected to this server"}, nil
+	}
+	dead, err := c.deadLink(ctx, data.ForestToken)
+	if err != nil {
+		return assessment{}, err
+	}
+	tok, err := c.a.Store.EnrollmentToken(ctx, data.ForestToken)
+	if errors.Is(err, store.ErrNotFound) {
+		if dead != nil && timed && at.After(dead.FirstDead.Add(clockGrace)) {
+			return assessment{verdict: verdictRejected, reason: "its enrollment link had been deleted before it enrolled"}, nil
+		}
+		return assessment{verdict: verdictHeld, reason: "Its enrollment link has been deleted, and Forest cannot tell whether that was before or after the device enrolled."}, nil
+	}
+	if err != nil {
+		return assessment{}, err
+	}
+	if !timed {
+		if tok.Usable() {
+			return assessment{token: tok}, nil
+		}
+		return assessment{verdict: verdictHeld, reason: "Its enrollment link no longer works, and Google did not report when the device enrolled."}, nil
+	}
+	if tok.Revoked {
+		switch {
+		case dead == nil:
+			return assessment{verdict: verdictHeld, reason: "Its enrollment link is revoked, and Forest has no record of when."}, nil
+		case at.After(dead.FirstDead.Add(clockGrace)):
+			return assessment{verdict: verdictRejected, reason: "its enrollment link had been revoked before it enrolled"}, nil
+		case dead.LastUsable.IsZero() || at.After(dead.LastUsable):
+			return assessment{verdict: verdictHeld, reason: "Its enrollment link was revoked around the time it enrolled, and Forest cannot tell which came first."}, nil
+		}
+	}
+	if !tok.ExpiresAt.IsZero() && at.After(tok.ExpiresAt.Add(clockGrace)) {
+		return assessment{verdict: verdictRejected, reason: "its enrollment link had expired before it enrolled"}, nil
+	}
+	// As far as revocation and expiry go, the link was valid when it enrolled.
+	if tok.MaxUses > 0 && tok.Uses >= tok.MaxUses {
+		return c.overLimit(ctx, tok, ext, at)
+	}
+	if tok.Usable() {
+		return assessment{token: tok}, nil
+	}
+	// The link stopped working between the enrollment and this sync. The
+	// device is legitimate; only the use can no longer be counted.
+	if tok.DeviceID != "" {
+		return assessment{verdict: verdictHeld, reason: "Its enrollment link was made to connect one existing device and stopped working before Forest saw this device, so Forest cannot attach it by itself."}, nil
+	}
+	return assessment{group: tok.GroupID, why: "its enrollment link was valid when it enrolled and stopped working before Forest read the device list"}, nil
+}
+
+// overLimit judges a device whose link has no uses left. It is over the limit
+// for certain only if Forest's records show that the link's uses all went to
+// devices that enrolled before this one.
+func (c *Channel) overLimit(ctx context.Context, tok *core.EnrollmentToken, ext string, at time.Time) (assessment, error) {
+	keys, err := c.a.Store.KVKeys(ctx, bucketKnown, "")
+	if err != nil {
+		return assessment{}, err
+	}
+	earlier := 0
+	for _, k := range keys {
+		if k == ext {
+			continue
+		}
+		kd, err := c.known(ctx, k)
+		if err != nil {
+			return assessment{}, err
+		}
+		if kd == nil || kd.Token != tok.ID {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339, kd.At); err == nil && t.Before(at) {
+			earlier++
+		}
+	}
+	if earlier >= tok.MaxUses {
+		return assessment{verdict: verdictRejected, reason: fmt.Sprintf("its enrollment link allows %d device(s), and %d had enrolled with it before this one", tok.MaxUses, earlier)}, nil
+	}
+	return assessment{verdict: verdictHeld, reason: "Its enrollment link has no uses left, and Forest's records do not show that they were all used before this device enrolled."}, nil
+}
+
+// intake acts on assess for one device: enroll it, hold it, or remove it.
+func (c *Channel) intake(ctx context.Context, cl *client, l *lease, g *androidmanagement.Device) (*core.Device, int, string, error) {
+	ext := path.Base(g.Name)
+	as, err := c.assess(ctx, ext, g)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	if as.verdict == verdictEnrolled {
+		d, err := c.enroll(ctx, ext, g, as)
+		var oe *op.Error
+		if err == nil {
+			return d, verdictEnrolled, "", nil
+		}
+		if as.token == nil || !errors.As(err, &oe) || oe.Status != 403 {
+			return nil, 0, "", err
+		}
+		// The link's last use went elsewhere between the check and the count.
+		tok, terr := c.a.Store.EnrollmentToken(ctx, as.token.ID)
+		if terr != nil {
+			return nil, 0, "", terr
+		}
+		at, perr := time.Parse(time.RFC3339, g.EnrollmentTime)
+		if perr != nil || tok.MaxUses == 0 || tok.Uses < tok.MaxUses {
+			return nil, verdictHeld, "Forest refused its enrollment link, and cannot tell from its records whether the link was valid when the device enrolled.", nil
+		}
+		if as, err = c.overLimit(ctx, tok, ext, at); err != nil {
+			return nil, 0, "", err
+		}
+	}
+	switch as.verdict {
+	case verdictRejected:
+		if err := c.reject(ctx, cl, l, g, as.reason); err != nil {
+			return nil, 0, "", err
+		}
+	case verdictHeld:
+		c.a.Log.Warn("android: holding a device for an administrator", "device", ext, "because", as.reason)
+	}
+	return nil, as.verdict, as.reason, nil
+}
+
+// enroll creates the Forest record for a device.
 //
 // A device that was erased and enrolled again gets a new name from Google and
 // therefore a new Forest record; the old one is marked unenrolled when its
 // name disappears from the list.
-func (c *Channel) enrollNew(ctx context.Context, cl *client, g *androidmanagement.Device) (d *core.Device, verdict int, err error) {
-	ext := path.Base(g.Name)
-	var tok *core.EnrollmentToken
-	stale := false
-	var data tokenData
-	if g.EnrollmentTokenData != "" && json.Unmarshal([]byte(g.EnrollmentTokenData), &data) == nil && data.ForestToken != "" {
-		t, err := c.a.Store.EnrollmentToken(ctx, data.ForestToken)
-		switch {
-		case err == nil && t.Usable():
-			tok = t
-		case err == nil || errors.Is(err, store.ErrNotFound):
-			stale = true
-		default:
-			return nil, 0, err
-		}
-	}
-	if g.State == "PROVISIONING" {
-		// Still in the setup wizard, with nothing to report yet. A link that
-		// is already known to be dead is refused now, not after setup.
-		if stale && c.vouched(ctx, ext, g) == "" && fresh(g) {
-			return c.reject(ctx, cl, g)
-		}
-		return nil, verdictWait, nil
-	}
-	req := app.EnrollRequest{Channel: ID, ExternalID: ext, Platform: core.Android, Name: deviceLabel(g), Token: tok}
+func (c *Channel) enroll(ctx context.Context, ext string, g *androidmanagement.Device, as assessment) (*core.Device, error) {
+	req := app.EnrollRequest{Channel: ID, ExternalID: ext, Platform: core.Android, Name: deviceLabel(g), Token: as.token}
 	if hw := g.HardwareInfo; hw != nil {
 		req.Serial, req.Model, req.Manufacturer = hw.SerialNumber, hw.Model, hw.Manufacturer
 	}
 	if sw := g.SoftwareInfo; sw != nil {
 		req.OSVersion = sw.AndroidVersion
 	}
-	req.State, _ = json.Marshal(linkState{Name: g.Name, Mode: g.ManagementMode})
-
-	if !stale {
-		d, err = c.a.Enroll(ctx, req)
-		var oe *op.Error
-		if err == nil {
-			_ = c.a.Store.KVSet(ctx, bucketKnown, ext, []byte(knownEnrolled))
-			return d, verdictEnrolled, nil
-		}
-		if !errors.As(err, &oe) || oe.Status != 403 {
-			return nil, 0, err
-		}
-		// The link ran out of uses between the check and the count.
+	req.State, _ = json.Marshal(linkState{Name: g.Name, Mode: g.ManagementMode, Ownership: g.Ownership, Foreign: as.foreign})
+	d, err := c.a.Enroll(ctx, req)
+	if err != nil {
+		return nil, err
 	}
-	why := c.vouched(ctx, ext, g)
-	if why == "" {
-		if !fresh(g) {
-			c.a.Log.Warn("android: holding a device whose enrollment link is no longer valid", "device", ext)
-			return nil, verdictHeld, nil
+	if !as.recorded {
+		// The record of a device Forest took in before is left alone: it says
+		// which link the device counted against, which this pass does not know.
+		rec := knownDevice{How: knownEnrolled, At: g.EnrollmentTime}
+		if as.token != nil {
+			rec.Token = as.token.ID
 		}
-		// Removing a device erases it, so make sure nothing enrolled it in
-		// the meantime before doing that.
-		if l, lerr := c.a.Store.ChannelLink(ctx, ID, ext); lerr == nil && l != nil {
-			return nil, verdictWait, nil
-		} else if lerr != nil && !errors.Is(lerr, store.ErrNotFound) {
-			return nil, 0, lerr
+		raw, _ := json.Marshal(rec)
+		if err := c.a.Store.KVSet(ctx, bucketKnown, ext, raw); err != nil {
+			// Without the record a later over-limit device is held, not removed.
+			c.a.Log.Warn("android: record enrollment", "device", ext, "err", err)
 		}
-		return c.reject(ctx, cl, g)
 	}
-	// Taken in without counting a use of the dead link.
-	req.Token = nil
-	if d, err = c.a.Enroll(ctx, req); err != nil {
-		return nil, 0, err
+	if as.token == nil && as.group != "" && as.group != core.AllDevicesGroupID {
+		if err := c.a.Store.AddGroupMembers(ctx, as.group, []string{d.ID}); err != nil {
+			c.a.Log.Warn("android: add device to its link's group", "device", d.ID, "err", err)
+		}
 	}
-	c.a.Log.Info("android: took in a device enrolled earlier", "device", ext, "because", why)
-	c.a.Audit(ctx, "android.device.adopt", "device", d.ID, map[string]any{"because": why})
-	_ = c.a.Store.KVSet(ctx, bucketKnown, ext, []byte(knownEnrolled))
-	return d, verdictEnrolled, nil
+	if as.why != "" {
+		c.a.Log.Info("android: took in a device without counting an enrollment link", "device", ext, "because", as.why)
+		c.a.Audit(ctx, "android.device.adopt", "device", d.ID, map[string]any{"because": as.why})
+	}
+	return d, nil
 }
 
-// vouched says why a device with a dead enrollment link may still be taken
-// in, or "" if nothing vouches for it.
-func (c *Channel) vouched(ctx context.Context, ext string, g *androidmanagement.Device) string {
-	if v, err := c.a.Store.KVGet(ctx, bucketKnown, ext); err == nil {
-		if string(v) == knownAccepted {
-			return "an administrator accepted it"
-		}
-		return "Forest enrolled it before"
+// reject removes a device from the enterprise, which factory-resets a
+// company-owned device and deletes the work profile on a personal one. It is
+// the only removal Forest does without being asked, and only on proof (see
+// assess). Right before it, everything the decision rested on is read again:
+// the lease must still be held, and nothing may have enrolled or accepted the
+// device in the meantime. Any doubt is an error and the device stays.
+func (c *Channel) reject(ctx context.Context, cl *client, l *lease, g *androidmanagement.Device, reason string) error {
+	ext := path.Base(g.Name)
+	if err := l.holding(ctx); err != nil {
+		return err
 	}
-	before, err1 := time.Parse(time.RFC3339, c.a.Setting(ctx, setAdoptBefore))
-	enrolled, err2 := time.Parse(time.RFC3339, g.EnrollmentTime)
-	if err1 == nil && err2 == nil && enrolled.Before(before) {
-		return "it enrolled before this enterprise was connected to this server"
+	if _, err := c.a.Store.ChannelLink(ctx, ID, ext); err == nil {
+		return errors.New("the device was enrolled in the meantime")
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
 	}
-	return ""
-}
-
-// fresh reports whether the device enrolled within the reject window.
-func fresh(g *androidmanagement.Device) bool {
-	t, err := time.Parse(time.RFC3339, g.EnrollmentTime)
-	return err == nil && time.Since(t) < rejectWindow
-}
-
-// reject removes a device from the enterprise: a fully managed device is
-// factory reset, a work profile is deleted.
-func (c *Channel) reject(ctx context.Context, cl *client, g *androidmanagement.Device) (*core.Device, int, error) {
-	c.a.Log.Warn("android: removing a device that enrolled with a link that is no longer valid", "device", path.Base(g.Name))
+	if k, err := c.known(ctx, ext); err != nil {
+		return err
+	} else if k != nil {
+		return errors.New("the device was accepted in the meantime")
+	}
+	c.a.Log.Warn("android: removing a device whose enrollment link was invalid when it enrolled", "device", ext, "because", reason)
 	_, err := cl.svc.Enterprises.Devices.Delete(g.Name).WipeReasonMessage("This enrollment code is no longer valid. Ask your administrator for a new one.").Context(ctx).Do()
 	if err != nil && !isNotFound(err) {
-		return nil, 0, err
+		return err
 	}
-	c.a.Audit(ctx, "android.device.reject", "android", path.Base(g.Name), nil)
-	return nil, verdictRejected, nil
+	c.a.Audit(ctx, "android.device.reject", "android", ext, map[string]any{"because": reason})
+	_ = c.a.Store.KVDelete(ctx, bucketHeld, ext)
+	return nil
 }
 
 func deviceLabel(g *androidmanagement.Device) string {
@@ -439,16 +672,15 @@ func deviceLabel(g *androidmanagement.Device) string {
 // one processed. It returns true when something was stored.
 func (c *Channel) report(ctx context.Context, deviceID, ext string, g *androidmanagement.Device) bool {
 	seen := fmt.Sprintf("%s|%s|%s|%s|%d|%t", g.LastStatusReportTime, g.LastPolicySyncTime, g.State, g.AppliedState, g.AppliedPolicyVersion, g.PolicyCompliant)
-	c.work.Lock()
 	st, err := c.loadState(ctx, ext)
 	if err != nil || st.Seen == seen {
-		c.work.Unlock()
 		return false
 	}
 	st.Seen, st.Name, st.Mode = seen, g.Name, firstNonEmpty(g.ManagementMode, st.Mode)
-	err = c.saveState(ctx, ext, st)
-	c.work.Unlock()
-	if err != nil {
+	if g.Ownership != "" && g.Ownership != "OWNERSHIP_UNSPECIFIED" {
+		st.Ownership = g.Ownership
+	}
+	if err = c.saveState(ctx, ext, st); err != nil {
 		c.a.Log.Warn("android: save device state", "device", deviceID, "err", err)
 	}
 	if g.ApplicationReports != nil {
@@ -524,11 +756,12 @@ func facts(g *androidmanagement.Device) core.Facts {
 		f.Supervised = ptr(false)
 	}
 	if p := g.SecurityPosture; p != nil {
-		switch p.DevicePosture {
-		case "SECURE":
+		// Google's posture is a risk rating, not a root check: SECURE rules
+		// out a known compromise, but AT_RISK and POTENTIALLY_COMPROMISED do
+		// not establish rooting, so they leave it unknown. The posture
+		// itself is kept for the administrator to read.
+		if p.DevicePosture == "SECURE" {
 			f.Rooted = ptr(false)
-		case "POTENTIALLY_COMPROMISED":
-			f.Rooted = ptr(true)
 		}
 		extra("security_posture", p.DevicePosture)
 	}

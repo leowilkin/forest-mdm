@@ -33,6 +33,7 @@ type policyPart struct {
 	Custom   bool     `json:"custom,omitempty"`   // carries custom.android_policy
 	Encrypt  bool     `json:"encrypt,omitempty"`  // asks for disk encryption, which is verified
 	Notes    []string `json:"notes,omitempty"`    // things that could not be expressed
+	Errors   []string `json:"errors,omitempty"`   // contradictions that made Forest refuse part of the policy
 }
 
 type compiled struct {
@@ -86,57 +87,78 @@ func apiLevel(version string) (int, bool) {
 
 // compile merges the desired Forest policies into one Android policy.
 // desired is ordered highest priority first, as app.DesiredPolicies returns it.
+//
+// Precedence is per generated field, not per source: whatever a
+// higher-priority policy put into the Android policy, through a Forest
+// setting or through custom.android_policy, a lower-priority policy cannot
+// replace, by either route. Within one policy, custom.android_policy is laid
+// over that policy's own settings.
 func compile(desired []app.DesiredPolicy) compiled {
 	body := basePolicy()
 	out := compiled{Body: body}
-	taken := map[string]string{} // setting key (or item) -> name of the policy that won it
+	taken := map[string]string{} // Forest setting key -> name of the policy that won it
+	owner := map[string]string{} // generated field path, "app:<package>" or "net:<id>" -> policy that set it
 	apps := map[string]map[string]any{}
 	var appOrder []string
 	var networks []any
-	type customPart struct {
-		raw  json.RawMessage
-		part int
-	}
-	var customs []customPart
-
-	sub := func(key string) map[string]any {
-		m, _ := body[key].(map[string]any)
-		if m == nil {
-			m = map[string]any{}
-			body[key] = m
-		}
-		return m
-	}
+	oncExtra := false
 
 	for _, dp := range desired {
 		part := policyPart{ID: dp.ID, Version: dp.Version}
 		spec := dp.Spec
-		// claim reports whether this policy wins the setting.
+		frag := map[string]any{} // what this policy wants, before precedence
+		note := func(format string, a ...any) { part.Notes = append(part.Notes, fmt.Sprintf(format, a...)) }
+		// claim reports whether this policy wins the Forest setting.
 		claim := func(key string) bool {
 			if winner, ok := taken[key]; ok {
-				part.Notes = append(part.Notes, fmt.Sprintf("%s is set by the higher-priority policy %q", key, winner))
+				note("%s is set by the higher-priority policy %q", key, winner)
 				return false
 			}
 			taken[key] = dp.Name
 			return true
 		}
-		set := func(field string, v any) {
-			body[field] = v
-			part.Fields = append(part.Fields, field)
-		}
+		set := func(field string, v any) { frag[field] = v }
 		setSub := func(parent, field string, v any) {
-			sub(parent)[field] = v
-			part.Fields = append(part.Fields, parent+"."+field)
+			m, _ := frag[parent].(map[string]any)
+			if m == nil {
+				m = map[string]any{}
+				frag[parent] = m
+			}
+			m[field] = v
 		}
-		addApp := func(pkg, installType string) bool {
-			if _, ok := apps[pkg]; ok {
-				part.Notes = append(part.Notes, fmt.Sprintf("the app %s is already set by a higher-priority policy", pkg))
+		own := func(pkg string) {
+			for _, p := range part.Packages {
+				if p == pkg {
+					return
+				}
+			}
+			part.Packages = append(part.Packages, pkg)
+		}
+		// setApp sets one field of an app's entry unless a higher-priority
+		// policy already decided that field for that app.
+		setApp := func(pkg, field string, v any, quiet bool) bool {
+			key := "app:" + pkg + "." + field
+			if w, ok := owner[key]; ok && w != dp.Name {
+				if !quiet {
+					note("the app %s: %s is already set by the higher-priority policy %q", pkg, field, w)
+				}
 				return false
 			}
-			apps[pkg] = map[string]any{"packageName": pkg, "installType": installType}
-			appOrder = append(appOrder, pkg)
-			part.Packages = append(part.Packages, pkg)
+			if apps[pkg] == nil {
+				apps[pkg] = map[string]any{"packageName": pkg}
+				appOrder = append(appOrder, pkg)
+			}
+			apps[pkg][field] = v
+			owner[key] = dp.Name
+			own(pkg)
 			return true
+		}
+		addApp := func(pkg, installType string) bool {
+			if w := owner["app:"+pkg+".installType"]; w == dp.Name {
+				note("the app %s is listed twice in this policy; the first entry (%s) is used", pkg, apps[pkg]["installType"])
+				return false
+			}
+			return setApp(pkg, "installType", installType, false)
 		}
 		forAndroid := func(list []core.AppRef, what string) []string {
 			var pkgs []string
@@ -148,13 +170,26 @@ func compile(desired []app.DesiredPolicy) compiled {
 					continue
 				}
 				if a.URL != "" {
-					part.Notes = append(part.Notes, fmt.Sprintf("%s app %s: Android installs from Google Play only, so its installer URL is ignored", what, a.ID))
+					note("%s app %s: Android installs from Google Play only, so its installer URL is ignored", what, a.ID)
 				}
 				pkgs = append(pkgs, a.ID)
 			}
 			return pkgs
 		}
+		addNetwork := func(id string, cfg any) bool {
+			if w, ok := owner["net:"+id]; ok {
+				if w != dp.Name {
+					note("the Wi-Fi network %q is set by the higher-priority policy %q", id, w)
+				}
+				return false
+			}
+			owner["net:"+id] = dp.Name
+			networks = append(networks, cfg)
+			return true
+		}
 
+		var kiosk *core.KioskPolicy
+		var custom json.RawMessage
 		for _, key := range dp.Settings {
 			switch key {
 			case "passcode":
@@ -170,7 +205,7 @@ func compile(desired []app.DesiredPolicy) compiled {
 						set("maximumTimeToLock", strconv.FormatInt(int64(s.MaxIdleMinutes)*60_000, 10))
 					}
 					if s.GraceSeconds > 0 {
-						part.Notes = append(part.Notes, "screen_lock.grace_seconds has no Android equivalent; the screen asks for the passcode as soon as it locks")
+						note("screen_lock.grace_seconds has no Android equivalent; the screen asks for the passcode as soon as it locks")
 					}
 				}
 			case "os_updates":
@@ -179,7 +214,7 @@ func compile(desired []app.DesiredPolicy) compiled {
 					case u.DeferDays > 0:
 						set("systemUpdate", map[string]any{"type": "POSTPONE"})
 						if u.DeferDays != 30 {
-							part.Notes = append(part.Notes, "Android can only postpone system updates by a fixed 30 days")
+							note("Android can only postpone system updates by a fixed 30 days")
 						}
 					case u.AutoInstall:
 						set("systemUpdate", map[string]any{"type": "AUTOMATIC"})
@@ -188,11 +223,11 @@ func compile(desired []app.DesiredPolicy) compiled {
 						if lvl, ok := apiLevel(min); ok {
 							set("minimumApiLevel", lvl)
 						} else {
-							part.Notes = append(part.Notes, fmt.Sprintf("os_updates.min_version %q is not an Android version Forest knows; it is checked against the reported version only", min))
+							note("os_updates.min_version %q is not an Android version Forest knows; it is checked against the reported version only", min)
 						}
 					}
 					if u.DeadlineDays > 0 {
-						part.Notes = append(part.Notes, "os_updates.deadline_days has no Android equivalent")
+						note("os_updates.deadline_days has no Android equivalent")
 					}
 				}
 			case "wifi":
@@ -201,18 +236,14 @@ func compile(desired []app.DesiredPolicy) compiled {
 					if n.SSID == "" {
 						continue
 					}
-					if winner, ok := taken["wifi:"+n.SSID]; ok {
-						part.Notes = append(part.Notes, fmt.Sprintf("the Wi-Fi network %q is set by the higher-priority policy %q", n.SSID, winner))
+					cfg, problem := wifiConfig(n)
+					if problem != "" {
+						note("%s", problem)
 						continue
 					}
-					cfg, note := wifiConfig(n)
-					if note != "" {
-						part.Notes = append(part.Notes, note)
-						continue
+					if addNetwork(n.SSID, cfg) {
+						added = true
 					}
-					taken["wifi:"+n.SSID] = dp.Name
-					networks = append(networks, cfg)
-					added = true
 				}
 				if added {
 					part.Fields = append(part.Fields, "openNetworkConfiguration")
@@ -227,39 +258,21 @@ func compile(desired []app.DesiredPolicy) compiled {
 					}
 				}
 			case "kiosk":
+				// Decided after this policy's own apps, whatever order the keys come in.
 				if k := spec.Kiosk; k != nil && k.Enabled && claim(key) {
-					pkgs := forAndroid(k.Apps, "kiosk")
-					switch {
-					case len(pkgs) == 1:
-						// Single-app mode: the app is installed and pinned to the screen.
-						delete(apps, pkgs[0])
-						appOrder = remove(appOrder, pkgs[0])
-						addApp(pkgs[0], "KIOSK")
-					case len(pkgs) > 1:
-						// Locked-down launcher showing only these apps.
-						set("kioskCustomLauncherEnabled", true)
-						for _, pkg := range pkgs {
-							if _, ok := apps[pkg]; !ok {
-								addApp(pkg, "FORCE_INSTALLED")
-							} else {
-								part.Packages = append(part.Packages, pkg)
-							}
-						}
-					default:
-						part.Notes = append(part.Notes, "kiosk is enabled but lists no Android app")
-					}
+					kiosk = k
 				}
 			case "disk_encryption":
 				if e := spec.DiskEncryption; e != nil && e.Required && claim(key) {
 					part.Encrypt = true
 					if e.EscrowKey {
-						part.Notes = append(part.Notes, "Android has no recovery key to escrow")
+						note("Android has no recovery key to escrow")
 					}
 				}
 			case "custom.android_policy":
 				if cu := spec.Custom; cu != nil && len(cu.AndroidPolicy) > 0 {
 					part.Custom = true
-					customs = append(customs, customPart{raw: cu.AndroidPolicy, part: len(out.Parts)})
+					custom = cu.AndroidPolicy
 				}
 			default:
 				r := spec.Restrictions
@@ -316,11 +329,126 @@ func compile(desired []app.DesiredPolicy) compiled {
 				}
 			}
 		}
+
+		if kiosk != nil {
+			pkgs := forAndroid(kiosk.Apps, "kiosk")
+			// A kiosk needs its apps installed. If any of them is blocked by
+			// this or a higher-priority policy the two contradict each other,
+			// and neither silently wins: the kiosk is refused and says why.
+			var blocked []string
+			for _, pkg := range pkgs {
+				if a, ok := apps[pkg]; ok && a["installType"] == "BLOCKED" {
+					if w := owner["app:"+pkg+".installType"]; w == dp.Name {
+						blocked = append(blocked, fmt.Sprintf("%s is blocked by this same policy", pkg))
+					} else {
+						blocked = append(blocked, fmt.Sprintf("%s is blocked by the higher-priority policy %q", pkg, w))
+					}
+				}
+			}
+			switch {
+			case len(blocked) > 0:
+				part.Errors = append(part.Errors, "kiosk mode was not applied because it needs an app that is blocked: "+strings.Join(blocked, "; ")+". Remove the block or take the app out of the kiosk.")
+			case len(pkgs) == 0:
+				note("kiosk is enabled but lists no Android app")
+			case len(pkgs) == 1:
+				// Single-app mode: the app is installed and pinned to the screen.
+				// An app a higher-priority policy requires stays installed as
+				// the kiosk app, so pinning it does not go against that policy.
+				pkg := pkgs[0]
+				if a, ok := apps[pkg]; ok && a["installType"] != nil {
+					a["installType"] = "KIOSK"
+					own(pkg)
+				} else {
+					setApp(pkg, "installType", "KIOSK", false)
+				}
+			default:
+				// Locked-down launcher showing only these apps.
+				set("kioskCustomLauncherEnabled", true)
+				for _, pkg := range pkgs {
+					if a, ok := apps[pkg]; ok && a["installType"] != nil {
+						own(pkg) // installed already, by this or a higher-priority policy
+					} else {
+						setApp(pkg, "installType", "FORCE_INSTALLED", false)
+					}
+				}
+			}
+		}
+
+		if len(custom) > 0 {
+			var extra map[string]any
+			if err := json.Unmarshal(custom, &extra); err != nil {
+				note("custom.android_policy is not a JSON object and was ignored")
+			} else {
+				delete(extra, "name")
+				delete(extra, "version")
+				// Apps and Wi-Fi networks keep their per-item precedence.
+				if list, ok := extra["applications"].([]any); ok {
+					delete(extra, "applications")
+					for _, item := range list {
+						m, _ := item.(map[string]any)
+						pkg, _ := m["packageName"].(string)
+						if pkg == "" {
+							note("custom.android_policy: an applications entry without a packageName was ignored")
+							continue
+						}
+						fields := make([]string, 0, len(m))
+						for f := range m {
+							if f != "packageName" {
+								fields = append(fields, f)
+							}
+						}
+						sort.Strings(fields)
+						for _, f := range fields {
+							if !setApp(pkg, f, m[f], true) {
+								note("custom.android_policy: %s of the app %s is already set by the higher-priority policy %q", f, pkg, owner["app:"+pkg+"."+f])
+							}
+						}
+					}
+				}
+				if onc, ok := extra["openNetworkConfiguration"].(map[string]any); ok {
+					if list, ok := onc["NetworkConfigurations"].([]any); ok {
+						delete(onc, "NetworkConfigurations")
+						for _, item := range list {
+							m, _ := item.(map[string]any)
+							id, _ := m["Name"].(string)
+							if id == "" {
+								id, _ = m["GUID"].(string)
+							}
+							if id == "" {
+								note("custom.android_policy: a network without a Name or GUID was ignored")
+								continue
+							}
+							if addNetwork(id, item) {
+								part.Fields = append(part.Fields, "openNetworkConfiguration")
+							}
+						}
+					}
+					if len(onc) == 0 {
+						delete(extra, "openNetworkConfiguration")
+					} else {
+						oncExtra = true
+					}
+				}
+				mergeJSON(frag, extra)
+			}
+		}
+		layer(body, frag, "", dp.Name, owner, &part)
+		part.Fields = dedupe(part.Fields)
 		out.Parts = append(out.Parts, part)
 	}
 
-	if len(networks) > 0 {
-		body["openNetworkConfiguration"] = map[string]any{"Type": "UnencryptedConfiguration", "NetworkConfigurations": networks}
+	if len(networks) > 0 || oncExtra {
+		onc, _ := body["openNetworkConfiguration"].(map[string]any)
+		if onc == nil {
+			onc = map[string]any{}
+			body["openNetworkConfiguration"] = onc
+		}
+		if _, ok := onc["Type"]; !ok {
+			onc["Type"] = "UnencryptedConfiguration"
+		}
+		if len(networks) > 0 {
+			onc["NetworkConfigurations"] = networks
+		}
 	}
 	if len(appOrder) > 0 {
 		list := make([]any, 0, len(appOrder))
@@ -329,18 +457,66 @@ func compile(desired []app.DesiredPolicy) compiled {
 		}
 		body["applications"] = list
 	}
-	// Custom policy JSON goes on last, lowest priority first so that the
-	// highest-priority policy has the final word.
-	for i := len(customs) - 1; i >= 0; i-- {
-		var extra map[string]any
-		if err := json.Unmarshal(customs[i].raw, &extra); err != nil {
-			p := &out.Parts[customs[i].part]
-			p.Notes = append(p.Notes, "custom.android_policy is not a JSON object and was ignored")
+	return out
+}
+
+// layer puts one policy's fields into the Android policy. A field a
+// higher-priority policy already set is left alone, with a note; objects are
+// descended into so that ownership is per leaf field.
+func layer(dst, src map[string]any, prefix, policy string, owner map[string]string, part *policyPart) {
+	keys := make([]string, 0, len(src))
+	for k := range src {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v := src[k]
+		p := k
+		if prefix != "" {
+			p = prefix + "." + k
+		}
+		if w, ok := owner[p]; ok && w != policy {
+			part.Notes = append(part.Notes, fmt.Sprintf("%s is set by the higher-priority policy %q", p, w))
 			continue
 		}
-		delete(extra, "name")
-		delete(extra, "version")
-		mergeJSON(body, extra)
+		if sv, ok := v.(map[string]any); ok {
+			if _, owned := owner[p]; !owned {
+				dv, isMap := dst[k].(map[string]any)
+				if !isMap {
+					dv = map[string]any{}
+					dst[k] = dv
+				}
+				layer(dv, sv, p, policy, owner, part)
+				continue
+			}
+		} else if w := ownerBelow(owner, p, policy); w != "" {
+			part.Notes = append(part.Notes, fmt.Sprintf("%s has fields set by the higher-priority policy %q", p, w))
+			continue
+		}
+		dst[k] = v
+		owner[p] = policy
+		part.Fields = append(part.Fields, p)
+	}
+}
+
+// ownerBelow returns another policy that owns a field underneath path.
+func ownerBelow(owner map[string]string, path, policy string) string {
+	for p, w := range owner {
+		if w != policy && strings.HasPrefix(p, path+".") {
+			return w
+		}
+	}
+	return ""
+}
+
+func dedupe(list []string) []string {
+	seen := map[string]bool{}
+	out := list[:0]
+	for _, v := range list {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
 	}
 	return out
 }
@@ -350,16 +526,6 @@ func pick(allowed bool, yes, no string) string {
 		return yes
 	}
 	return no
-}
-
-func remove(list []string, v string) []string {
-	out := list[:0]
-	for _, x := range list {
-		if x != v {
-			out = append(out, x)
-		}
-	}
-	return out
 }
 
 // passwordRequirements maps a passcode policy onto Android's device password
@@ -465,9 +631,16 @@ func mergeApps(dst, src []any) []any {
 
 // linkState is the channel-private state kept with a device's link.
 type linkState struct {
-	Name string `json:"name"`           // enterprises/x/devices/y
-	Mode string `json:"mode,omitempty"` // DEVICE_OWNER or PROFILE_OWNER
-	Seen string `json:"seen,omitempty"` // fingerprint of the last device report processed
+	Name      string `json:"name"`                // enterprises/x/devices/y
+	Mode      string `json:"mode,omitempty"`      // DEVICE_OWNER or PROFILE_OWNER, as Google reported it
+	Ownership string `json:"ownership,omitempty"` // COMPANY_OWNED or PERSONALLY_OWNED, as Google reported it
+	Seen      string `json:"seen,omitempty"`      // fingerprint of the last device report processed
+
+	// Foreign marks a device Forest took in without having enrolled it with
+	// one of its own valid links (it was in an enterprise connected later, or
+	// an administrator accepted it). Such a device keeps whatever policy it
+	// has at Google until an administrator assigns it a Forest policy.
+	Foreign bool `json:"foreign,omitempty"`
 
 	PolicyHash    string            `json:"policy_hash,omitempty"`    // what was last written to Google
 	PolicyVersion int64             `json:"policy_version,omitempty"` // Google's version of it
@@ -494,11 +667,24 @@ func (c *Channel) saveState(ctx context.Context, externalID string, st *linkStat
 // applyPolicy brings the device's Android policy in line with its desired
 // Forest policies. It writes to Google only when the generated policy differs
 // from the last one written, so it is cheap to call from Notify and from every
-// sync, on every replica. g is the device as Google last returned it, or nil.
-func (c *Channel) applyPolicy(ctx context.Context, cl *client, deviceID, externalID string, g *androidmanagement.Device) error {
+// sync. g is the device as Google last returned it, or nil.
+//
+// The caller holds the channel lease, and both the desired policies and the
+// stored state are read here, inside it: two replicas can therefore never
+// write a device's policy and its recorded hash in different orders.
+func (c *Channel) applyPolicy(ctx context.Context, cl *client, l *lease, deviceID, externalID string, g *androidmanagement.Device) error {
+	st, err := c.loadState(ctx, externalID)
+	if err != nil {
+		return err
+	}
 	desired, err := c.a.DesiredPolicies(ctx, deviceID, ID)
 	if err != nil {
 		return err
+	}
+	if st.Foreign && !st.Assigned && len(desired) == 0 {
+		// Nobody has assigned this device a Forest policy yet. Replacing the
+		// policy it came with could uninstall its apps, so it is left alone.
+		return nil
 	}
 	comp := compile(desired)
 	body, err := json.Marshal(comp.Body)
@@ -513,14 +699,17 @@ func (c *Channel) applyPolicy(ctx context.Context, cl *client, deviceID, externa
 	hash := hex.EncodeToString(h.Sum(nil))
 	name := policyName(cl, deviceID)
 
-	c.work.Lock()
-	defer c.work.Unlock()
-	st, err := c.loadState(ctx, externalID)
-	if err != nil {
-		return err
+	// The device runs a newer version of its policy than the one Forest wrote:
+	// something else changed it at Google. Write Forest's again.
+	drift := g != nil && st.Assigned && g.AppliedPolicyName == name && g.AppliedPolicyVersion > st.PolicyVersion
+	if drift {
+		c.a.Log.Warn("android: a device's policy was changed at Google outside Forest; writing it again", "device", deviceID)
 	}
 	changed := false
-	if st.PolicyHash != hash {
+	if st.PolicyHash != hash || drift {
+		if err := l.holding(ctx); err != nil {
+			return err
+		}
 		// The body can hold Wi-Fi passwords: it is never logged.
 		version, err := cl.patchPolicy(ctx, name, body)
 		if err != nil {
@@ -540,7 +729,7 @@ func (c *Channel) applyPolicy(ctx context.Context, cl *client, deviceID, externa
 		st.Assigned = true
 		changed = true
 	}
-	if g != nil && c.evaluate(ctx, deviceID, name, st, g) {
+	if c.evaluate(ctx, deviceID, name, st, g) {
 		changed = true
 	}
 	if !changed {
@@ -579,47 +768,92 @@ func (p *policyPart) owns(nc *androidmanagement.NonComplianceDetail) bool {
 	return false
 }
 
-// evaluate reports each Forest policy as applied or failed once the device
-// says it runs the policy version Forest last wrote, using the device's own
-// non-compliance details for failures. It returns true if st changed.
+func nonComplianceLine(nc *androidmanagement.NonComplianceDetail) string {
+	what := nc.SettingName
+	if nc.PackageName != "" {
+		what += " (" + nc.PackageName + ")"
+	}
+	why := firstNonEmpty(nonComplianceText[nc.NonComplianceReason], strings.ToLower(nc.NonComplianceReason), "not compliant")
+	if nc.InstallationFailureReason != "" && nc.InstallationFailureReason != "INSTALLATION_FAILURE_REASON_UNSPECIFIED" {
+		why += ", " + strings.ToLower(strings.ReplaceAll(nc.InstallationFailureReason, "_", " "))
+	}
+	return what + ": " + why
+}
+
+// baseFields are the fields every generated policy carries for inventory.
+// A device that cannot honor one of them is not failing anybody's policy.
+var baseFields = map[string]bool{"statusReportingSettings": true}
+
+// evaluate reports each Forest policy as pending, applied or failed.
+//
+// A policy Forest refused to translate in full is failed at once. Otherwise
+// nothing is called applied until the device says it runs exactly the policy
+// version Forest last wrote; until then, and while the device lists something
+// of the policy as pending, the policy is reported as pending, also when it
+// had been applied before. Failures come from the device's own
+// non-compliance details. A detail Forest cannot tie to one policy goes to
+// the policy carrying custom.android_policy if there is one, and otherwise
+// fails every policy that contributed settings, because hiding it would turn
+// a real failure into a success. It returns true if st changed.
 func (c *Channel) evaluate(ctx context.Context, deviceID, name string, st *linkState, g *androidmanagement.Device) bool {
-	if len(st.Parts) == 0 || g.AppliedPolicyName != name || g.AppliedPolicyVersion < st.PolicyVersion {
-		return false // the device has not picked this version up yet: still pending
+	if len(st.Parts) == 0 {
+		return false
+	}
+	current := g != nil && g.AppliedPolicyName == name && g.AppliedPolicyVersion == st.PolicyVersion
+	hasCustom := false
+	for i := range st.Parts {
+		hasCustom = hasCustom || st.Parts[i].Custom
+	}
+	var stray []string
+	if current && !hasCustom {
+		for _, nc := range g.NonComplianceDetails {
+			if nc.NonComplianceReason != "PENDING" && !baseFields[nc.SettingName] && !ownedByAny(st.Parts, nc) {
+				stray = append(stray, nonComplianceLine(nc)+" (the device did not say which policy this belongs to)")
+			}
+		}
 	}
 	changed := false
 	for i := range st.Parts {
 		p := &st.Parts[i]
-		var failures []string
-		pending := false
-		for _, nc := range g.NonComplianceDetails {
-			mine := p.owns(nc)
-			if !mine && p.Custom {
-				// Not something Forest generated: it came from a custom policy.
-				mine = !ownedByAny(st.Parts, nc)
+		var failures, waiting []string
+		failures = append(failures, p.Errors...)
+		switch {
+		case g == nil:
+			if len(failures) == 0 {
+				continue // nothing new is known about the device
 			}
-			if !mine {
-				continue
+		case !current:
+			waiting = append(waiting, "the device has not applied this version of its policy yet")
+		default:
+			for _, nc := range g.NonComplianceDetails {
+				mine := p.owns(nc)
+				if !mine && p.Custom {
+					// Not something Forest generated: it came from a custom policy.
+					mine = !baseFields[nc.SettingName] && !ownedByAny(st.Parts, nc)
+				}
+				if !mine {
+					continue
+				}
+				if nc.NonComplianceReason == "PENDING" {
+					what := nc.SettingName
+					if nc.PackageName != "" {
+						what += " (" + nc.PackageName + ")"
+					}
+					waiting = append(waiting, what+" is still being applied") // e.g. an app that is installing
+					continue
+				}
+				failures = append(failures, nonComplianceLine(nc))
 			}
-			if nc.NonComplianceReason == "PENDING" {
-				pending = true // e.g. an app that is still installing
-				continue
+			if len(p.Fields) > 0 || len(p.Packages) > 0 {
+				failures = append(failures, stray...)
 			}
-			what := nc.SettingName
-			if nc.PackageName != "" {
-				what += " (" + nc.PackageName + ")"
-			}
-			why := firstNonEmpty(nonComplianceText[nc.NonComplianceReason], strings.ToLower(nc.NonComplianceReason), "not compliant")
-			if nc.InstallationFailureReason != "" && nc.InstallationFailureReason != "INSTALLATION_FAILURE_REASON_UNSPECIFIED" {
-				why += ", " + strings.ToLower(strings.ReplaceAll(nc.InstallationFailureReason, "_", " "))
-			}
-			failures = append(failures, what+": "+why)
-		}
-		if p.Encrypt {
-			switch {
-			case g.DeviceSettings == nil:
-				pending = true // verified from the device's report, which has not arrived
-			case !g.DeviceSettings.IsEncrypted:
-				failures = append(failures, "disk_encryption: the device reports that its storage is not encrypted")
+			if p.Encrypt {
+				switch {
+				case g.DeviceSettings == nil:
+					waiting = append(waiting, "the device has not reported its encryption state yet")
+				case !g.DeviceSettings.IsEncrypted:
+					failures = append(failures, "disk_encryption: the device reports that its storage is not encrypted")
+				}
 			}
 		}
 		status, detail := core.PolicyApplied, strings.Join(p.Notes, "; ")
@@ -627,8 +861,9 @@ func (c *Channel) evaluate(ctx context.Context, deviceID, name string, st *linkS
 		case len(failures) > 0:
 			sort.Strings(failures)
 			status, detail = core.PolicyFailed, strings.Join(failures, "; ")
-		case pending:
-			continue
+		case len(waiting) > 0:
+			sort.Strings(waiting)
+			status, detail = core.PolicyPending, strings.Join(waiting, "; ")
 		}
 		sig := fmt.Sprintf("%s|%d|%s", status, p.Version, detail)
 		if st.Reported[p.ID] == sig {

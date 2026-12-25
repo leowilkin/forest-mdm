@@ -52,7 +52,49 @@ type fakeGoogle struct {
 	deletes       []string       // "name?query" of every devices.delete
 	commands      []obj          // {device, command}
 	ops           map[string]obj // operation name -> operation
+	cascaded      []string       // devices Google deleted because their enterprise was deleted
 	seq           int
+
+	gmu   sync.Mutex
+	gates []*gate
+}
+
+// gate holds one request to the fake open until the test lets it go, the way
+// a slow Google would.
+type gate struct {
+	method, suffix string
+	arrived        chan struct{}
+	release        chan struct{}
+}
+
+// block makes the next request with this method whose path ends in suffix
+// wait. The test reads from arrived to know it is there, and closes release.
+func (f *fakeGoogle) block(method, suffix string) *gate {
+	g := &gate{method: method, suffix: suffix, arrived: make(chan struct{}), release: make(chan struct{})}
+	f.gmu.Lock()
+	f.gates = append(f.gates, g)
+	f.gmu.Unlock()
+	return g
+}
+
+func (f *fakeGoogle) wait(r *http.Request) {
+	f.gmu.Lock()
+	var hit *gate
+	for i, g := range f.gates {
+		if g.method == r.Method && strings.HasSuffix(r.URL.Path, g.suffix) {
+			hit = g
+			f.gates = append(f.gates[:i], f.gates[i+1:]...)
+			break
+		}
+	}
+	f.gmu.Unlock()
+	if hit != nil {
+		close(hit.arrived)
+		select {
+		case <-hit.release:
+		case <-r.Context().Done():
+		}
+	}
 }
 
 func newFakeGoogle(t *testing.T) *fakeGoogle {
@@ -88,6 +130,7 @@ func (f *fakeGoogle) fail(w http.ResponseWriter, code int, status, msg string) {
 }
 
 func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
+	f.wait(r)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	body := obj{}
@@ -159,7 +202,14 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 			f.fail(w, 400, "FAILED_PRECONDITION", "Only EMM-managed enterprises can be deleted.")
 			return
 		}
+		// As Google documents it: deleting an enterprise deletes every device
+		// in it, and its policies and enrollment tokens go with it.
 		f.enterprise = nil
+		for name := range f.devices {
+			f.cascaded = append(f.cascaded, name)
+		}
+		sort.Strings(f.cascaded)
+		f.devices, f.policies, f.tokens = map[string]obj{}, map[string]obj{}, map[string]obj{}
 		reply(obj{})
 	case strings.HasPrefix(inEnt, "policies/"):
 		switch r.Method {
@@ -343,6 +393,12 @@ func (f *fakeGoogle) lastCommand() obj {
 
 // finish marks an operation as done, optionally with an error.
 func (f *fakeGoogle) finish(operation string, opErr obj, errorCode string) {
+	f.finishWith(operation, opErr, errorCode, nil)
+}
+
+// finishWith also sets fields of the command the operation carries, for the
+// results only some commands have (startLostModeStatus and the like).
+func (f *fakeGoogle) finishWith(operation string, opErr obj, errorCode string, fields obj) {
 	f.with(func() {
 		o := f.ops[operation]
 		o["done"] = true
@@ -351,6 +407,9 @@ func (f *fakeGoogle) finish(operation string, opErr obj, errorCode string) {
 		}
 		if errorCode != "" {
 			o["metadata"].(obj)["errorCode"] = errorCode
+		}
+		for k, v := range fields {
+			o["metadata"].(obj)[k] = v
 		}
 	})
 }

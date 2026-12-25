@@ -13,11 +13,16 @@ import { Button, Card } from "../ui/core";
 
 type Held = NonNullable<Ok<"android.status">["held_devices"]>[number];
 
-function modeText(mode: string | undefined): string {
-  if (!mode) return "";
-  if (mode === "DEVICE_OWNER") return "Fully managed";
-  if (mode === "PROFILE_OWNER") return "Personal device with a work profile";
-  return mode;
+// A work profile says how the device is managed, not whose it is: a company-owned
+// phone can have one too, and removing that one can erase the whole phone.
+function kindText(d: Held): string {
+  if (d.mode === "DEVICE_OWNER") return "Fully managed";
+  if (d.mode === "PROFILE_OWNER") {
+    if (d.ownership === "PERSONALLY_OWNED") return "Personal device with a work profile";
+    if (d.ownership === "COMPANY_OWNED") return "Company-owned device with a work profile";
+    return "Work profile, owner not reported";
+  }
+  return d.mode ?? "";
 }
 
 export function AndroidHeld({ onChanged }: { onChanged: () => unknown }) {
@@ -25,9 +30,9 @@ export function AndroidHeld({ onChanged }: { onChanged: () => unknown }) {
   const status = useQuery({ queryKey: ["android", "status"], queryFn: api.androidStatus, refetchInterval: 30_000 });
   const [accepting, setAccepting] = useState<Held | null>(null);
   const [removing, setRemoving] = useState<Held | null>(null);
-  // Only a device positively known to be a work profile gets the lighter confirmation.
-  // Anything else, including a mode Forest does not recognize, is treated as an erase.
-  const erases = removing?.mode !== "PROFILE_OWNER";
+  // The server decides: only a device positively known to be a personally owned work
+  // profile gets the lighter confirmation. Everything else is treated as an erase.
+  const erases = removing ? removing.needs_erase !== false : true;
   const held = arr(status.data?.held_devices);
   if (held.length === 0) return null;
 
@@ -50,7 +55,7 @@ export function AndroidHeld({ onChanged }: { onChanged: () => unknown }) {
             <div>
               <p className="held__name">{label(d)}</p>
               <p className="muted">
-                {[modeText(d.mode), d.serial ? `serial ${d.serial}` : "", d.enrolled_at ? `enrolled at Google ${relativeTime(d.enrolled_at)}` : ""].filter(Boolean).join(", ")}
+                {[kindText(d), d.serial ? `serial ${d.serial}` : "", d.enrolled_at ? `enrolled at Google ${relativeTime(d.enrolled_at)}` : ""].filter(Boolean).join(", ")}
               </p>
               {d.reason ? <p className="muted">{d.reason}</p> : null}
             </div>
@@ -89,7 +94,7 @@ export function AndroidHeld({ onChanged }: { onChanged: () => unknown }) {
         typeLabel={removing ? `Type ${label(removing)} to confirm` : undefined}
         onConfirm={async () => {
           if (!removing) return;
-          await api.androidRemoveHeld(removing.id);
+          await api.androidRemoveHeld(removing.id, erases);
           await done(`Removed ${label(removing)}`);
         }}
       >
@@ -97,10 +102,15 @@ export function AndroidHeld({ onChanged }: { onChanged: () => unknown }) {
           <p>
             <strong>{label(removing)}</strong> is fully managed, so removing it from the enterprise factory-resets it: everything on it is erased. This cannot be undone.
           </p>
+        ) : removing && erases && removing.mode === "PROFILE_OWNER" && removing.ownership === "COMPANY_OWNED" ? (
+          <p>
+            <strong>{label(removing)}</strong> is company-owned with a work profile. Removing a company-owned device from the enterprise can factory-reset the whole device, not only the work profile. Treat this as erasing the device. This
+            cannot be undone.
+          </p>
         ) : removing && erases ? (
           <p>
-            Google has not told Forest how <strong>{label(removing)}</strong> is managed. If it is fully managed, removing it from the enterprise factory-resets it and everything on it is erased. Treat this as erasing the device. This cannot be
-            undone.
+            Google has not told Forest how <strong>{label(removing)}</strong> is managed or who owns it. If it is company-owned, removing it from the enterprise factory-resets it and everything on it is erased. Treat this as erasing the
+            device. This cannot be undone.
           </p>
         ) : (
           <p>

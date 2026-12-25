@@ -41,7 +41,7 @@ type Status struct {
 	Devices              int             `json:"devices" jsonschema:"devices currently managed through this channel"`
 	LastSyncAt           core.Time       `json:"last_sync_at" jsonschema:"when the device list was last read from Google"`
 	LastSyncProblem      string          `json:"last_sync_problem,omitempty"`
-	HeldDevices          []HeldDevice    `json:"held_devices" jsonschema:"devices in the enterprise that Forest did not enroll because their enrollment link no longer works; settle each with android.devices.accept or android.devices.remove"`
+	HeldDevices          []HeldDevice    `json:"held_devices" jsonschema:"devices in the enterprise that Forest neither enrolled nor removed, because its records cannot prove whether their enrollment link was valid when they enrolled; settle each with android.devices.accept or android.devices.remove"`
 }
 
 // healthMemo remembers the last live check for a short while so that polling
@@ -175,17 +175,20 @@ func (c *Channel) Operations(r *op.Registry) {
 		Summary:     "Remove the Google Cloud service account key",
 		Description: "Deletes the stored key from Forest. Only possible while no Android Enterprise is connected, because without the key Forest could no longer manage its devices. The key keeps working at Google until you delete it there (Google Cloud console, IAM & Admin, Service accounts, Keys)."},
 		func(ctx context.Context, _ op.Empty) (op.Empty, error) {
-			if c.a.Setting(ctx, setEnterprise) != "" {
-				return op.Empty{}, op.Conflict("an Android Enterprise is still connected; disconnect it first")
-			}
-			for _, k := range []string{setKey, setProject, setAccount} {
-				if err := c.a.Store.DeleteSetting(ctx, k); err != nil {
-					return op.Empty{}, err
+			err := c.exclusive(ctx, waitInteractive, func(ctx context.Context, _ *lease) error {
+				if c.a.Setting(ctx, setEnterprise) != "" {
+					return op.Conflict("an Android Enterprise is still connected; disconnect it first")
 				}
-			}
-			_ = c.a.Store.KVDelete(ctx, bucketState, "signup")
-			c.forgetCheck()
-			return op.Empty{}, nil
+				for _, k := range []string{setKey, setProject, setAccount} {
+					if err := c.a.Store.DeleteSetting(ctx, k); err != nil {
+						return err
+					}
+				}
+				_ = c.a.Store.KVDelete(ctx, bucketState, "signup")
+				c.forgetCheck()
+				return nil
+			})
+			return op.Empty{}, busyError(err)
 		})
 
 	type signupIn struct {
@@ -222,8 +225,15 @@ func (c *Channel) Operations(r *op.Registry) {
 			}
 			p := signup{Name: su.Name, StateHash: app.HashSecret(state), DisplayName: firstNonEmpty(strings.TrimSpace(in.DisplayName), c.a.OrgName(ctx)), CreatedAt: core.Now()}
 			raw, _ := json.Marshal(p)
-			if err := c.a.Store.KVSet(ctx, bucketState, "signup", raw); err != nil {
-				return signupOut{}, err
+			// Replacing the pending signup waits for a completion in flight.
+			err = c.exclusive(ctx, waitInteractive, func(ctx context.Context, _ *lease) error {
+				if ent := c.a.Setting(ctx, setEnterprise); ent != "" {
+					return op.Conflict("an Android Enterprise is already connected (%s). Disconnect it first to connect another", ent)
+				}
+				return c.a.Store.KVSet(ctx, bucketState, "signup", raw)
+			})
+			if err != nil {
+				return signupOut{}, busyError(err)
 			}
 			return signupOut{URL: su.Url, Note: "Open the link and finish Google's signup. The Android setup guide shows the enterprise as connected once Google has sent you back."}, nil
 		})
@@ -238,7 +248,7 @@ func (c *Channel) Operations(r *op.Registry) {
 			if strings.TrimSpace(in.EnterpriseToken) == "" {
 				return Status{}, op.Invalid("enterprise_token", "paste the enterpriseToken value from the address Google redirected to")
 			}
-			if err := c.completeSignup(ctx, strings.TrimSpace(in.EnterpriseToken)); err != nil {
+			if _, err := c.completeSignup(ctx, "", strings.TrimSpace(in.EnterpriseToken)); err != nil {
 				return Status{}, err
 			}
 			return c.status(ctx), nil
@@ -249,103 +259,129 @@ func (c *Channel) Operations(r *op.Registry) {
 	}
 	op.Register(r, op.Meta{ID: "android.enterprise.adopt", Method: "POST", Path: "/android/enterprise/adopt", Tag: "android", Role: op.Admin,
 		Summary:     "Connect an Android Enterprise that already exists in the project",
-		Description: "For moving or restoring a Forest server: if the Google Cloud project already has an Android Enterprise (android.status lists them as available_enterprises), connect to it instead of signing up again. Its devices appear in Forest at the next sync and receive Forest's policies; they are not re-enrolled or erased."},
+		Description: "For moving or restoring a Forest server: if the Google Cloud project already has an Android Enterprise (android.status lists them as available_enterprises), connect to it instead of signing up again. Its devices appear in Forest at the next sync; they are not re-enrolled or erased. Connecting changes nothing on them: each device keeps the policy it has at Google, with its apps and restrictions, until you assign it a Forest policy. From then on Forest's generated policy REPLACES the old one for that device, and with Android's default app rules APPS THAT ARE NOT LISTED IN A FOREST POLICY ARE UNINSTALLED from a managed device (set restrictions.app_store to true in a policy to keep the whole Play Store available). Until a device has a Forest policy, its inventory is only as complete as its old policy's status reporting allows."},
 		func(ctx context.Context, in adoptIn) (Status, error) {
-			cl, err := c.client(ctx)
-			if err != nil {
-				return Status{}, err
-			}
-			if cl.enterprise != "" {
-				return Status{}, op.Conflict("an Android Enterprise is already connected (%s)", cl.enterprise)
-			}
 			name := strings.TrimSpace(in.Name)
 			if !strings.HasPrefix(name, "enterprises/") || strings.Count(name, "/") != 1 {
 				return Status{}, op.Invalid("name", "must look like enterprises/LC0123abcd")
 			}
-			e, err := cl.svc.Enterprises.Get(name).Context(ctx).Do()
+			err := c.exclusive(ctx, waitInteractive, func(ctx context.Context, _ *lease) error {
+				cl, err := c.client(ctx)
+				if err != nil {
+					return err
+				}
+				if cl.enterprise != "" {
+					return op.Conflict("an Android Enterprise is already connected (%s)", cl.enterprise)
+				}
+				e, err := cl.svc.Enterprises.Get(name).Context(ctx).Do()
+				if err != nil {
+					return explain(err, cl.project)
+				}
+				// Devices already in the enterprise were enrolled by an earlier
+				// server; this moment separates them from later enrollments.
+				if err := c.a.SetSetting(ctx, setAdoptBefore, time.Now().UTC().Format(time.RFC3339), false); err != nil {
+					return err
+				}
+				return c.bind(ctx, cl, e)
+			})
 			if err != nil {
-				return Status{}, explain(err, cl.project)
-			}
-			// Devices already in the enterprise were enrolled by an earlier
-			// server; this moment separates them from later enrollments.
-			if err := c.a.SetSetting(ctx, setAdoptBefore, time.Now().UTC().Format(time.RFC3339), false); err != nil {
-				return Status{}, err
-			}
-			if err := c.bind(ctx, cl, e); err != nil {
-				return Status{}, err
+				return Status{}, busyError(err)
 			}
 			return c.status(ctx), nil
 		})
 
 	type unbindIn struct {
-		RemoveDevices bool `json:"remove_devices,omitempty" query:"remove_devices" jsonschema:"also remove every device from the enterprise first. This factory-resets fully managed devices and deletes the work profile on personal devices"`
+		RemoveDevices    bool `json:"remove_devices,omitempty" query:"remove_devices" jsonschema:"also remove every device from the enterprise at Google first. This ERASES company-owned devices and deletes the work profile on personally owned devices"`
+		DeleteEnterprise bool `json:"delete_enterprise,omitempty" query:"delete_enterprise" jsonschema:"also delete the enterprise itself at Google. Google then deletes every device in it as well, which ERASES company-owned devices and deletes work profiles, whatever remove_devices says"`
 	}
 	type unbindOut struct {
-		DevicesRemoved  int    `json:"devices_removed" jsonschema:"devices Google was told to erase or remove the work profile from"`
-		DeletedAtGoogle bool   `json:"deleted_at_google" jsonschema:"whether Google deleted the enterprise itself"`
+		DevicesRemoved  int    `json:"devices_removed" jsonschema:"devices Google was told to erase or remove the work profile from, one by one (remove_devices)"`
+		DeletedAtGoogle bool   `json:"deleted_at_google" jsonschema:"whether Google deleted the enterprise itself; always false unless delete_enterprise was set"`
 		Message         string `json:"message"`
 	}
 	op.Register(r, op.Meta{ID: "android.enterprise.unbind", Method: "DELETE", Path: "/android/enterprise", Tag: "android", Role: op.Admin, Destructive: true,
 		Summary:     "Disconnect the Android Enterprise",
-		Description: "Stops managing Android devices from this server: every Android device is marked unenrolled in Forest, enrollment codes are deleted at Google and the connection is forgotten. This cannot be undone from Forest. By default the devices themselves are left as they are: they stay tied to the enterprise at Google and keep the last policy they received. Pass remove_devices=true to remove them first, which FACTORY-RESETS every fully managed device and deletes the work profile on every personal device. Forest also asks Google to delete the enterprise, but Google only allows that for some enterprise types; when it refuses, the response says so and the Google account stays bound until you delete the organization yourself at https://play.google.com/work (Admin Settings, Delete Organization). Until then that Google account cannot be used to sign up again, but the enterprise can be reconnected with android.enterprise.adopt."},
+		Description: "Stops managing Android devices from this server. By default this only changes Forest: every Android device is marked unenrolled in Forest, the enrollment codes Forest made are deleted at Google, and the connection is forgotten. NOTHING IS REMOVED FROM ANY DEVICE AND THE ENTERPRISE IS NOT DELETED: the devices stay in the enterprise at Google and keep the last policy they received, and the enterprise can be connected again, here or on another Forest server, with android.enterprise.adopt. Two options go further, and neither can be undone. remove_devices=true first removes every device in the enterprise at Google, which FACTORY-RESETS EVERY COMPANY-OWNED DEVICE AND DELETES THE WORK PROFILE ON EVERY PERSONALLY OWNED DEVICE. delete_enterprise=true asks Google to PERMANENTLY DELETE THE ENTERPRISE AND, WITH IT, EVERY DEVICE IN IT, which Google documents as erasing or unenrolling all of them, even without remove_devices; Google only allows this for some enterprise types, and when it refuses, the response says so, the devices are untouched, and the organization has to be deleted by its owner at https://play.google.com/work (Admin Settings, Delete Organization)."},
 		func(ctx context.Context, in unbindIn) (unbindOut, error) {
-			cl, err := c.bound(ctx)
-			if err != nil {
-				return unbindOut{}, err
-			}
 			out := unbindOut{}
-			if in.RemoveDevices {
-				devs, err := listDevices(ctx, cl)
+			err := c.exclusive(ctx, waitInteractive, func(ctx context.Context, l *lease) error {
+				cl, err := c.bound(ctx)
 				if err != nil {
-					return out, explain(err, cl.project)
+					return err
+				}
+				if in.RemoveDevices {
+					devs, err := listDevices(ctx, cl)
+					if err != nil {
+						return explain(err, cl.project)
+					}
+					for _, d := range devs {
+						if err := l.holding(ctx); err != nil {
+							return err
+						}
+						if _, err := cl.svc.Enterprises.Devices.Delete(d.Name).Context(ctx).Do(); err != nil && !isNotFound(err) {
+							return explain(err, cl.project)
+						}
+						out.DevicesRemoved++
+					}
+				}
+				c.deleteAllTokens(ctx, cl)
+				refused := ""
+				if in.DeleteEnterprise {
+					if err := l.holding(ctx); err != nil {
+						return err
+					}
+					if _, err := cl.svc.Enterprises.Delete(cl.enterprise).Context(ctx).Do(); err == nil || isNotFound(err) {
+						out.DeletedAtGoogle = true
+					} else {
+						refused = explain(err, cl.project).Message
+					}
+				}
+				devs, _, err := c.a.Store.Devices(ctx, store.DeviceFilter{Channel: ID})
+				if err != nil {
+					return err
 				}
 				for _, d := range devs {
-					if _, err := cl.svc.Enterprises.Devices.Delete(d.Name).Context(ctx).Do(); err != nil && !isNotFound(err) {
-						return out, explain(err, cl.project)
-					}
-					out.DevicesRemoved++
-				}
-			}
-			c.deleteAllTokens(ctx, cl)
-			if _, err := cl.svc.Enterprises.Delete(cl.enterprise).Context(ctx).Do(); err == nil || isNotFound(err) {
-				out.DeletedAtGoogle = true
-			}
-			devs, _, err := c.a.Store.Devices(ctx, store.DeviceFilter{Channel: ID})
-			if err != nil {
-				return out, err
-			}
-			for _, d := range devs {
-				for _, l := range d.Channels {
-					if l.Channel == ID {
-						if err := c.a.Unenrolled(ctx, ID, l.ExternalID); err != nil {
-							c.a.Log.Warn("android: unenroll on disconnect", "device", d.ID, "err", err)
+					for _, dl := range d.Channels {
+						if dl.Channel == ID {
+							if err := c.a.Unenrolled(ctx, ID, dl.ExternalID); err != nil {
+								c.a.Log.Warn("android: unenroll on disconnect", "device", d.ID, "err", err)
+							}
 						}
 					}
 				}
-			}
-			for _, b := range []string{bucketOps, bucketTokens, bucketKnown} {
-				keys, _ := c.a.Store.KVKeys(ctx, b, "")
-				for _, k := range keys {
-					_ = c.a.Store.KVDelete(ctx, b, k)
+				for _, b := range []string{bucketOps, bucketTokens, bucketKnown, bucketHeld, bucketDead} {
+					keys, _ := c.a.Store.KVKeys(ctx, b, "")
+					for _, k := range keys {
+						_ = c.a.Store.KVDelete(ctx, b, k)
+					}
 				}
-			}
-			_ = c.a.Store.KVDelete(ctx, bucketState, "last_sync")
-			_ = c.a.Store.KVDelete(ctx, bucketState, "held")
-			_ = c.a.Store.DeleteSetting(ctx, setAdoptBefore)
-			_ = c.a.Store.DeleteSetting(ctx, setEnterprise)
-			_ = c.a.Store.DeleteSetting(ctx, setEnterpriseName)
-			c.forgetCheck()
-			if out.DeletedAtGoogle {
-				out.Message = "Disconnected. Google deleted the enterprise."
-			} else {
-				out.Message = "Disconnected from Forest. Google did not delete the enterprise itself (it only allows that for some enterprise types). To free the Google account, sign in at https://play.google.com/work, open Admin Settings and choose Delete Organization."
-			}
-			return out, nil
+				for _, k := range []string{"last_sync", "links_checked", "signup"} {
+					_ = c.a.Store.KVDelete(ctx, bucketState, k)
+				}
+				_ = c.a.Store.DeleteSetting(ctx, setAdoptBefore)
+				_ = c.a.Store.DeleteSetting(ctx, setEnterprise)
+				_ = c.a.Store.DeleteSetting(ctx, setEnterpriseName)
+				c.forgetCheck()
+				c.a.Audit(ctx, "android.enterprise.unbind", "android", cl.enterprise, map[string]any{
+					"remove_devices": in.RemoveDevices, "delete_enterprise": in.DeleteEnterprise, "deleted_at_google": out.DeletedAtGoogle})
+				switch {
+				case out.DeletedAtGoogle:
+					out.Message = "Disconnected. Google deleted the enterprise and every device in it."
+				case in.DeleteEnterprise:
+					out.Message = "Disconnected from Forest, but Google did not delete the enterprise (" + refused + "). Its devices were not touched by that. To delete the organization, its owner signs in at https://play.google.com/work, opens Admin Settings and chooses Delete Organization. It can be connected again with android.enterprise.adopt."
+				case in.RemoveDevices:
+					out.Message = "Disconnected. The devices were removed; the enterprise itself still exists at Google and can be connected again with android.enterprise.adopt."
+				default:
+					out.Message = "Disconnected from Forest. Nothing was removed from any device: they stay in the enterprise at Google with the last policy they received. The enterprise can be connected again with android.enterprise.adopt."
+				}
+				return nil
+			})
+			return out, busyError(err)
 		})
 
 	op.Register(r, op.Meta{ID: "android.sync", Method: "POST", Path: "/android/sync", Tag: "android", Role: op.Operator, NoAudit: true,
 		Summary:     "Read Android devices from Google now",
-		Description: "Forest reads the enterprise's device list from Google about once a minute: new devices are enrolled, inventory and policy results are updated, and devices that are gone are marked unenrolled. This runs that sync immediately and returns what changed, for example right after scanning an enrollment QR code."},
+		Description: "Forest reads the enterprise's device list from Google about once a minute: new devices are enrolled, inventory and policy results are updated, queued commands are issued, and devices that are gone are marked unenrolled. A new device whose enrollment link Forest can prove was already invalid when it enrolled is removed from the enterprise again (rejected in the result); one Forest cannot judge is held and listed by android.status. This runs that sync immediately and returns what changed, for example right after scanning an enrollment QR code."},
 		func(ctx context.Context, _ op.Empty) (*SyncResult, error) {
 			res, err := c.SyncNow(ctx)
 			if err != nil {
@@ -354,56 +390,86 @@ func (c *Channel) Operations(r *op.Registry) {
 			return res, nil
 		})
 
-	type heldIn struct {
+	type acceptIn struct {
 		Device string `json:"device" path:"device" jsonschema:"Google's id for the held device, from held_devices in android.status"`
 	}
-	findHeld := func(ctx context.Context, id string) (*HeldDevice, error) {
-		for _, h := range c.held(ctx) {
-			if h.ID == id {
-				return &h, nil
-			}
-		}
-		return nil, op.Errorf(404, "not_found", "no held Android device has that id; android.status lists them")
+	notHeld := func() error {
+		return op.Errorf(404, "not_found", "no held Android device has that id; android.status lists them")
 	}
 	op.Register(r, op.Meta{ID: "android.devices.accept", Method: "POST", Path: "/android/held/{device}/accept", Tag: "android", Role: op.Admin,
 		Summary:     "Accept a held Android device",
-		Description: "A device that is in the enterprise at Google, enrolled with a Forest enrollment link that no longer works, and that Forest has no record of, is held: it gets no Forest record and no Forest policy. This happens after restoring Forest from a backup older than the enrollment, and it would also happen if someone enrolled with a leaked link after it was revoked. Accept the device only if you recognize it; it then appears in Forest without counting against any enrollment link."},
-		func(ctx context.Context, in heldIn) (*SyncResult, error) {
-			if _, err := findHeld(ctx, in.Device); err != nil {
-				return nil, err
-			}
-			if err := c.a.Store.KVSet(ctx, bucketKnown, in.Device, []byte(knownAccepted)); err != nil {
-				return nil, err
-			}
-			res, err := c.SyncNow(ctx)
+		Description: "A device is held when it is in the enterprise at Google with a Forest enrollment link that no longer works or that this server does not know, and Forest's records neither show that it was enrolled properly nor prove that it was not. This happens after restoring Forest from a backup older than the enrollment, when a link was revoked around the time a device enrolled, and it would also happen if someone enrolled with a leaked link. A held device has no Forest record and Forest sends it nothing. Accept it only if you recognize it: it then appears in Forest without counting against any enrollment link, and keeps the policy it has at Google until you assign it a Forest policy."},
+		func(ctx context.Context, in acceptIn) (*SyncResult, error) {
+			var res *SyncResult
+			err := c.exclusive(ctx, waitInteractive, func(ctx context.Context, l *lease) error {
+				h, err := c.heldOne(ctx, in.Device)
+				if errors.Is(err, store.ErrNotFound) {
+					return notHeld()
+				} else if err != nil {
+					return err
+				}
+				raw, _ := json.Marshal(knownDevice{How: knownAccepted, At: h.EnrolledAt})
+				if err := c.a.Store.KVSet(ctx, bucketKnown, in.Device, raw); err != nil {
+					return err
+				}
+				res, err = c.syncLocked(ctx, l)
+				return err
+			})
 			if err != nil {
-				return nil, explain(err, c.a.Setting(ctx, setProject))
+				return nil, explain(busyError(err), c.a.Setting(ctx, setProject))
 			}
 			return res, nil
 		})
+
+	type removeIn struct {
+		Device string `json:"device" path:"device" jsonschema:"Google's id for the held device, from held_devices in android.status"`
+		Erase  bool   `json:"erase,omitempty" query:"erase" jsonschema:"confirm that the device may be erased. Required unless Google reports a personally owned device with a work profile (needs_erase is false in held_devices)"`
+	}
 	op.Register(r, op.Meta{ID: "android.devices.remove", Method: "DELETE", Path: "/android/held/{device}", Tag: "android", Role: op.Admin, Destructive: true,
 		Summary:     "Remove a held Android device from the enterprise",
-		Description: "Removes a held device (see android.devices.accept) from the enterprise at Google. This FACTORY-RESETS a fully managed device and deletes the work profile on a personal device. Only held devices can be removed this way; for a device that is in Forest, send it the wipe or unenroll command."},
-		func(ctx context.Context, in heldIn) (op.Empty, error) {
-			if _, err := findHeld(ctx, in.Device); err != nil {
-				return op.Empty{}, err
-			}
-			cl, err := c.bound(ctx)
-			if err != nil {
-				return op.Empty{}, err
-			}
-			if _, err := cl.svc.Enterprises.Devices.Delete(cl.deviceName(in.Device)).WipeReasonMessage("This device is not approved by " + c.a.OrgName(ctx) + ".").Context(ctx).Do(); err != nil && !isNotFound(err) {
-				return op.Empty{}, explain(err, cl.project)
-			}
-			left := []HeldDevice{}
-			for _, h := range c.held(ctx) {
-				if h.ID != in.Device {
-					left = append(left, h)
+		Description: "Removes a held device (see android.devices.accept) from the enterprise at Google. On a personally owned device with a work profile this deletes the work profile and nothing else. On every other device, a fully managed one, a company-owned one with a work profile, or one whose kind Google does not report, THIS CAN FACTORY-RESET THE WHOLE DEVICE, and the call is refused unless erase=true is passed; held_devices in android.status says which case applies (needs_erase). Only held devices can be removed this way; for a device that is in Forest, send it the wipe or unenroll command."},
+		func(ctx context.Context, in removeIn) (op.Empty, error) {
+			err := c.exclusive(ctx, waitInteractive, func(ctx context.Context, l *lease) error {
+				cl, err := c.bound(ctx)
+				if err != nil {
+					return err
 				}
-			}
-			raw, _ := json.Marshal(left)
-			_ = c.a.Store.KVSet(ctx, bucketState, "held", raw)
-			return op.Empty{}, nil
+				// Everything is read again here, under the lease: the list an
+				// administrator looked at may be minutes old.
+				if _, err := c.heldOne(ctx, in.Device); errors.Is(err, store.ErrNotFound) {
+					return notHeld()
+				} else if err != nil {
+					return err
+				}
+				if _, err := c.a.Store.ChannelLink(ctx, ID, in.Device); err == nil {
+					return op.Conflict("this device is enrolled in Forest now; send it the wipe or unenroll command instead")
+				} else if !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
+				if k, err := c.known(ctx, in.Device); err != nil {
+					return err
+				} else if k != nil {
+					return op.Conflict("this device has been accepted in the meantime; it appears in Forest at the next sync")
+				}
+				g, err := cl.svc.Enterprises.Devices.Get(cl.deviceName(in.Device)).Context(ctx).Do()
+				if isNotFound(err) {
+					return c.a.Store.KVDelete(ctx, bucketHeld, in.Device) // already gone from Google
+				} else if err != nil {
+					return explain(err, cl.project)
+				}
+				if needsErase(g.ManagementMode, g.Ownership) && !in.Erase {
+					return op.Errorf(409, "erase_required", "%s", eraseRequired(g.ManagementMode, g.Ownership, "call this again with erase=true"))
+				}
+				if err := l.holding(ctx); err != nil {
+					return err
+				}
+				if _, err := cl.svc.Enterprises.Devices.Delete(g.Name).WipeReasonMessage("This device is not approved by " + c.a.OrgName(ctx) + ".").Context(ctx).Do(); err != nil && !isNotFound(err) {
+					return explain(err, cl.project)
+				}
+				c.a.Audit(ctx, "android.device.remove_held", "android", in.Device, map[string]any{"mode": g.ManagementMode, "ownership": g.Ownership, "erase": in.Erase})
+				return c.a.Store.KVDelete(ctx, bucketHeld, in.Device)
+			})
+			return op.Empty{}, busyError(err)
 		})
 }
 
@@ -430,33 +496,64 @@ func (c *Channel) pendingSignup(ctx context.Context) (*signup, error) {
 	return &p, nil
 }
 
+var (
+	errSignupGone  = errors.New("no signup in progress")
+	errSignupState = errors.New("the state does not belong to the signup in progress")
+)
+
 // completeSignup turns the token Google handed the administrator's browser
 // into an enterprise owned by the project, and connects it.
-func (c *Channel) completeSignup(ctx context.Context, enterpriseToken string) error {
-	cl, err := c.client(ctx)
-	if err != nil {
-		return err
+//
+// It runs under the lease, and the pending signup is read, checked against
+// the caller's state and used all inside it: a second completion (a browser
+// retrying the callback, another replica, the manual operation) waits for
+// the first, then finds the enterprise connected and creates nothing, and a
+// new signup started meanwhile cannot swap the record under a completion.
+// state is the value from the callback URL; the manual operation, which an
+// administrator is signed in for, passes "". It returns true if this call
+// connected the enterprise, false if it was connected already.
+func (c *Channel) completeSignup(ctx context.Context, state, enterpriseToken string) (bool, error) {
+	connected := false
+	err := c.exclusive(ctx, waitInteractive, func(ctx context.Context, _ *lease) error {
+		cl, err := c.client(ctx)
+		if err != nil {
+			return err
+		}
+		p, err := c.pendingSignup(ctx)
+		if errors.Is(err, store.ErrNotFound) {
+			if cl.enterprise != "" {
+				return nil // someone finished this signup already
+			}
+			return errSignupGone
+		} else if err != nil {
+			return err
+		}
+		if state != "" && subtle.ConstantTimeCompare([]byte(app.HashSecret(state)), []byte(p.StateHash)) != 1 {
+			return errSignupState
+		}
+		if cl.enterprise != "" {
+			return op.Conflict("an Android Enterprise is already connected (%s)", cl.enterprise)
+		}
+		e, err := cl.svc.Enterprises.Create(&androidmanagement.Enterprise{EnterpriseDisplayName: p.DisplayName}).
+			ProjectId(cl.project).SignupUrlName(p.Name).EnterpriseToken(enterpriseToken).Context(ctx).Do()
+		if err != nil {
+			return explain(err, cl.project)
+		}
+		if e.EnterpriseDisplayName == "" {
+			e.EnterpriseDisplayName = p.DisplayName
+		}
+		connected = true
+		return c.bind(ctx, cl, e)
+	})
+	if errors.Is(err, errSignupGone) {
+		return false, op.Conflict("there is no signup in progress. Start again from the Android setup guide")
 	}
-	if cl.enterprise != "" {
-		return op.Conflict("an Android Enterprise is already connected (%s)", cl.enterprise)
-	}
-	p, err := c.pendingSignup(ctx)
-	if err != nil {
-		return op.Conflict("there is no signup in progress. Start again from the Android setup guide")
-	}
-	e, err := cl.svc.Enterprises.Create(&androidmanagement.Enterprise{EnterpriseDisplayName: p.DisplayName}).
-		ProjectId(cl.project).SignupUrlName(p.Name).EnterpriseToken(enterpriseToken).Context(ctx).Do()
-	if err != nil {
-		return explain(err, cl.project)
-	}
-	if e.EnterpriseDisplayName == "" {
-		e.EnterpriseDisplayName = p.DisplayName
-	}
-	return c.bind(ctx, cl, e)
+	return connected, busyError(err)
 }
 
 // bind records the enterprise as connected and gives it the policy new
-// devices start with.
+// devices start with. That policy has a name of its own, so writing it
+// changes nothing for devices that are already in the enterprise.
 func (c *Channel) bind(ctx context.Context, cl *client, e *androidmanagement.Enterprise) error {
 	if err := c.a.SetSetting(ctx, setEnterprise, e.Name, false); err != nil {
 		return err
@@ -486,37 +583,41 @@ func (c *Channel) handleSignupCallback(w http.ResponseWriter, r *http.Request) {
 			`<title>` + html.EscapeString(title) + `</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:15vh auto;padding:0 1.25rem;color:#1c2b22}a{color:#1f7a4d}</style></head>` +
 			`<body><h1>` + html.EscapeString(title) + `</h1><p>` + html.EscapeString(body) + `</p><p><a href="/">Back to Forest</a></p></body></html>`))
 	}
-	p, err := c.pendingSignup(ctx)
-	if err != nil {
-		if ent := c.a.Setting(ctx, setEnterprise); ent != "" {
-			page(200, "Android Enterprise is connected", "This link was already used. Nothing else needs to be done here.")
-			return
-		}
-		page(400, "This signup link is not valid any more", "Start again from the Android setup guide in Forest: it creates a fresh link.")
-		return
+	stale := func() {
+		page(400, "This signup link is not valid any more", "It belongs to an older attempt. Start again from the Android setup guide in Forest: it creates a fresh link.")
 	}
 	state := r.URL.Query().Get("state")
-	if state == "" || subtle.ConstantTimeCompare([]byte(app.HashSecret(state)), []byte(p.StateHash)) != 1 {
-		page(400, "This signup link is not valid any more", "It belongs to an older attempt. Start again from the Android setup guide in Forest.")
+	if state == "" {
+		stale()
 		return
 	}
 	token := r.URL.Query().Get("enterpriseToken")
 	if token == "" {
+		// Only say so to a browser that holds the state of the signup in progress.
+		if p, err := c.pendingSignup(ctx); err != nil || subtle.ConstantTimeCompare([]byte(app.HashSecret(state)), []byte(p.StateHash)) != 1 {
+			stale()
+			return
+		}
 		page(400, "Google did not finish the signup", "No enterprise was created. Start again from the Android setup guide in Forest and complete every step on Google's page.")
 		return
 	}
-	if err := c.completeSignup(ctx, token); err != nil {
-		var oe *op.Error
-		msg := "Forest could not create the enterprise. The server log has details."
-		if errors.As(err, &oe) {
-			msg = oe.Message
-		} else {
-			c.a.Log.Error("android signup callback", "err", err)
-		}
-		page(400, "The enterprise could not be connected", msg)
-		return
+	connected, err := c.completeSignup(ctx, state, token)
+	var oe *op.Error
+	switch {
+	case err == nil && connected:
+		page(200, "Android Enterprise is connected", "Forest can now enroll Android devices. Return to the Android setup guide for the first enrollment.")
+	case err == nil:
+		page(200, "Android Enterprise is connected", "This link was already used. Nothing else needs to be done here.")
+	case errors.Is(err, errSignupState):
+		stale()
+	case errors.As(err, &oe) && oe.Status == 409 && c.a.Setting(ctx, setEnterprise) != "" && oe.Code == "conflict":
+		page(200, "Android Enterprise is connected", "This link was already used. Nothing else needs to be done here.")
+	case errors.As(err, &oe):
+		page(400, "The enterprise could not be connected", oe.Message)
+	default:
+		c.a.Log.Error("android signup callback", "err", err)
+		page(400, "The enterprise could not be connected", "Forest could not create the enterprise. The server log has details.")
 	}
-	page(200, "Android Enterprise is connected", "Forest can now enroll Android devices. Return to the Android setup guide for the first enrollment.")
 }
 
 // ---- guide ----
@@ -608,6 +709,7 @@ func (c *Channel) Guide(ctx context.Context) (*app.Guide, error) {
 			}
 			enterprise = append(enterprise,
 				app.Note("info", "This Google Cloud project already has an Android Enterprise, for example from an earlier Forest server. You can connect to it instead of signing up again; its devices appear here without being re-enrolled."),
+				app.Note("warning", "Connecting changes nothing on the devices that are already in the enterprise: each keeps the policy it has at Google. That changes when you assign such a device a Forest policy. Forest's policy then replaces the old one, and **apps that no Forest policy lists are uninstalled from the device** unless a policy sets `restrictions.app_store` to true. Look at a device's installed apps in Forest before assigning it a policy."),
 				app.FormBlock(app.Form{Operation: "android.enterprise.adopt", Method: "POST", Path: "/api/v1/android/enterprise/adopt", Submit: "Connect this enterprise", Fields: []app.Field{
 					{Name: "name", Label: "Existing enterprise", Type: "select", Required: true, Options: opts, Default: opts[0].Value},
 				}}))
@@ -632,7 +734,7 @@ func (c *Channel) Guide(ctx context.Context) (*app.Guide, error) {
 			for _, h := range st.HeldDevices {
 				names = append(names, strings.TrimSpace(h.Name+" "+h.Serial)+" (`"+h.ID+"`)")
 			}
-			enroll = append(enroll, app.Note("warning", fmt.Sprintf("%d device(s) are in the enterprise at Google but were not enrolled, because their enrollment link no longer works and Forest has no record of them: %s. If you recognize a device, accept it with `android.devices.accept`; otherwise remove it with `android.devices.remove`, which erases a fully managed device.", n, strings.Join(names, ", "))))
+			enroll = append(enroll, app.Note("warning", fmt.Sprintf("%d device(s) are in the enterprise at Google but are held: their enrollment link no longer works or is not known to this server, and Forest's records neither show that they enrolled properly nor prove that they did not: %s. Forest sends a held device nothing. If you recognize a device, accept it with `android.devices.accept`; otherwise remove it with `android.devices.remove`. Removing deletes the work profile on a personally owned device; any other device can be erased completely, and the removal then asks for `erase=true`.", n, strings.Join(names, ", "))))
 		}
 	}
 

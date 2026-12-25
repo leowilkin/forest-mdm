@@ -16,7 +16,7 @@ export interface paths {
         post?: never;
         /**
          * Disconnect the Android Enterprise
-         * @description Stops managing Android devices from this server: every Android device is marked unenrolled in Forest, enrollment codes are deleted at Google and the connection is forgotten. This cannot be undone from Forest. By default the devices themselves are left as they are: they stay tied to the enterprise at Google and keep the last policy they received. Pass remove_devices=true to remove them first, which FACTORY-RESETS every fully managed device and deletes the work profile on every personal device. Forest also asks Google to delete the enterprise, but Google only allows that for some enterprise types; when it refuses, the response says so and the Google account stays bound until you delete the organization yourself at https://play.google.com/work (Admin Settings, Delete Organization). Until then that Google account cannot be used to sign up again, but the enterprise can be reconnected with android.enterprise.adopt.
+         * @description Stops managing Android devices from this server. By default this only changes Forest: every Android device is marked unenrolled in Forest, the enrollment codes Forest made are deleted at Google, and the connection is forgotten. NOTHING IS REMOVED FROM ANY DEVICE AND THE ENTERPRISE IS NOT DELETED: the devices stay in the enterprise at Google and keep the last policy they received, and the enterprise can be connected again, here or on another Forest server, with android.enterprise.adopt. Two options go further, and neither can be undone. remove_devices=true first removes every device in the enterprise at Google, which FACTORY-RESETS EVERY COMPANY-OWNED DEVICE AND DELETES THE WORK PROFILE ON EVERY PERSONALLY OWNED DEVICE. delete_enterprise=true asks Google to PERMANENTLY DELETE THE ENTERPRISE AND, WITH IT, EVERY DEVICE IN IT, which Google documents as erasing or unenrolling all of them, even without remove_devices; Google only allows this for some enterprise types, and when it refuses, the response says so, the devices are untouched, and the organization has to be deleted by its owner at https://play.google.com/work (Admin Settings, Delete Organization).
          */
         delete: operations["android.enterprise.unbind"];
         options?: never;
@@ -35,7 +35,7 @@ export interface paths {
         put?: never;
         /**
          * Connect an Android Enterprise that already exists in the project
-         * @description For moving or restoring a Forest server: if the Google Cloud project already has an Android Enterprise (android.status lists them as available_enterprises), connect to it instead of signing up again. Its devices appear in Forest at the next sync and receive Forest's policies; they are not re-enrolled or erased.
+         * @description For moving or restoring a Forest server: if the Google Cloud project already has an Android Enterprise (android.status lists them as available_enterprises), connect to it instead of signing up again. Its devices appear in Forest at the next sync; they are not re-enrolled or erased. Connecting changes nothing on them: each device keeps the policy it has at Google, with its apps and restrictions, until you assign it a Forest policy. From then on Forest's generated policy REPLACES the old one for that device, and with Android's default app rules APPS THAT ARE NOT LISTED IN A FOREST POLICY ARE UNINSTALLED from a managed device (set restrictions.app_store to true in a policy to keep the whole Play Store available). Until a device has a Forest policy, its inventory is only as complete as its old policy's status reporting allows.
          */
         post: operations["android.enterprise.adopt"];
         delete?: never;
@@ -96,7 +96,7 @@ export interface paths {
         post?: never;
         /**
          * Remove a held Android device from the enterprise
-         * @description Removes a held device (see android.devices.accept) from the enterprise at Google. This FACTORY-RESETS a fully managed device and deletes the work profile on a personal device. Only held devices can be removed this way; for a device that is in Forest, send it the wipe or unenroll command.
+         * @description Removes a held device (see android.devices.accept) from the enterprise at Google. On a personally owned device with a work profile this deletes the work profile and nothing else. On every other device, a fully managed one, a company-owned one with a work profile, or one whose kind Google does not report, THIS CAN FACTORY-RESET THE WHOLE DEVICE, and the call is refused unless erase=true is passed; held_devices in android.status says which case applies (needs_erase). Only held devices can be removed this way; for a device that is in Forest, send it the wipe or unenroll command.
          */
         delete: operations["android.devices.remove"];
         options?: never;
@@ -115,7 +115,7 @@ export interface paths {
         put?: never;
         /**
          * Accept a held Android device
-         * @description A device that is in the enterprise at Google, enrolled with a Forest enrollment link that no longer works, and that Forest has no record of, is held: it gets no Forest record and no Forest policy. This happens after restoring Forest from a backup older than the enrollment, and it would also happen if someone enrolled with a leaked link after it was revoked. Accept the device only if you recognize it; it then appears in Forest without counting against any enrollment link.
+         * @description A device is held when it is in the enterprise at Google with a Forest enrollment link that no longer works or that this server does not know, and Forest's records neither show that it was enrolled properly nor prove that it was not. This happens after restoring Forest from a backup older than the enrollment, when a link was revoked around the time a device enrolled, and it would also happen if someone enrolled with a leaked link. A held device has no Forest record and Forest sends it nothing. Accept it only if you recognize it: it then appears in Forest without counting against any enrollment link, and keeps the policy it has at Google until you assign it a Forest policy.
          */
         post: operations["android.devices.accept"];
         delete?: never;
@@ -179,7 +179,7 @@ export interface paths {
         put?: never;
         /**
          * Read Android devices from Google now
-         * @description Forest reads the enterprise's device list from Google about once a minute: new devices are enrolled, inventory and policy results are updated, and devices that are gone are marked unenrolled. This runs that sync immediately and returns what changed, for example right after scanning an enrollment QR code.
+         * @description Forest reads the enterprise's device list from Google about once a minute: new devices are enrolled, inventory and policy results are updated, queued commands are issued, and devices that are gone are marked unenrolled. A new device whose enrollment link Forest can prove was already invalid when it enrolled is removed from the enterprise again (rejected in the result); one Forest cannot judge is held and listed by android.status. This runs that sync immediately and returns what changed, for example right after scanning an enrollment QR code.
          */
         post: operations["android.sync"];
         delete?: never;
@@ -468,7 +468,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Cancel a command that has not reached the device yet */
+        /**
+         * Cancel a command that has no outcome yet
+         * @description A queued command is withdrawn and never reaches the device. A command the device has already taken (status sent) is marked canceled too: Forest stops waiting for it and will not send it again, but the device may already have carried it out, and the command says so. A command that succeeded, failed or expired cannot be canceled.
+         */
         post: operations["commands.cancel"];
         delete?: never;
         options?: never;
@@ -1108,6 +1111,7 @@ export interface operations {
         parameters: {
             query?: {
                 remove_devices?: boolean;
+                delete_enterprise?: boolean;
             };
             header?: never;
             path?: never;
@@ -1122,9 +1126,9 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        /** @description devices Google was told to erase or remove the work profile from */
+                        /** @description devices Google was told to erase or remove the work profile from, one by one (remove_devices) */
                         devices_removed: number;
-                        /** @description whether Google deleted the enterprise itself */
+                        /** @description whether Google deleted the enterprise itself; always false unless delete_enterprise was set */
                         deleted_at_google: boolean;
                         message: string;
                     };
@@ -1203,16 +1207,20 @@ export interface operations {
                          */
                         last_sync_at: null | string;
                         last_sync_problem?: string;
-                        /** @description devices in the enterprise that Forest did not enroll because their enrollment link no longer works; settle each with android.devices.accept or android.devices.remove */
+                        /** @description devices in the enterprise that Forest neither enrolled nor removed, because its records cannot prove whether their enrollment link was valid when they enrolled; settle each with android.devices.accept or android.devices.remove */
                         held_devices: null | {
                             /** @description Google's id for the device; pass it to android.devices.accept or android.devices.remove */
                             id: string;
                             name: string;
                             serial?: string;
-                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile) */
+                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile), as Google reports it */
                             mode?: string;
+                            /** @description COMPANY_OWNED or PERSONALLY_OWNED, as Google reports it */
+                            ownership?: string;
                             enrolled_at?: string;
                             reason: string;
+                            /** @description true unless Google reports a personally owned device with a work profile. android.devices.remove then needs erase=true, because removing the device can erase all of it */
+                            needs_erase: boolean;
                         }[];
                     };
                 };
@@ -1290,16 +1298,20 @@ export interface operations {
                          */
                         last_sync_at: null | string;
                         last_sync_problem?: string;
-                        /** @description devices in the enterprise that Forest did not enroll because their enrollment link no longer works; settle each with android.devices.accept or android.devices.remove */
+                        /** @description devices in the enterprise that Forest neither enrolled nor removed, because its records cannot prove whether their enrollment link was valid when they enrolled; settle each with android.devices.accept or android.devices.remove */
                         held_devices: null | {
                             /** @description Google's id for the device; pass it to android.devices.accept or android.devices.remove */
                             id: string;
                             name: string;
                             serial?: string;
-                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile) */
+                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile), as Google reports it */
                             mode?: string;
+                            /** @description COMPANY_OWNED or PERSONALLY_OWNED, as Google reports it */
+                            ownership?: string;
                             enrolled_at?: string;
                             reason: string;
+                            /** @description true unless Google reports a personally owned device with a work profile. android.devices.remove then needs erase=true, because removing the device can erase all of it */
+                            needs_erase: boolean;
                         }[];
                     };
                 };
@@ -1379,7 +1391,9 @@ export interface operations {
     };
     "android.devices.remove": {
         parameters: {
-            query?: never;
+            query?: {
+                erase?: boolean;
+            };
             header?: never;
             path: {
                 device: string;
@@ -1442,9 +1456,9 @@ export interface operations {
                         updated: number;
                         /** @description devices that are gone from Google and were marked unenrolled */
                         removed: number;
-                        /** @description devices removed again because their enrollment link was revoked, expired or used up */
+                        /** @description devices removed from the enterprise again because Forest's records prove their enrollment link was already invalid when they enrolled */
                         rejected: number;
-                        /** @description devices in the enterprise that Forest did not enroll because their enrollment link no longer works and Forest has no record of them; android.status lists them and android.devices.accept or android.devices.remove settles each one */
+                        /** @description devices in the enterprise that Forest did not enroll and did not remove, because it cannot prove either way whether their enrollment link was valid; android.status lists them and android.devices.accept or android.devices.remove settles each one */
                         held: number;
                     };
                 };
@@ -1522,16 +1536,20 @@ export interface operations {
                          */
                         last_sync_at: null | string;
                         last_sync_problem?: string;
-                        /** @description devices in the enterprise that Forest did not enroll because their enrollment link no longer works; settle each with android.devices.accept or android.devices.remove */
+                        /** @description devices in the enterprise that Forest neither enrolled nor removed, because its records cannot prove whether their enrollment link was valid when they enrolled; settle each with android.devices.accept or android.devices.remove */
                         held_devices: null | {
                             /** @description Google's id for the device; pass it to android.devices.accept or android.devices.remove */
                             id: string;
                             name: string;
                             serial?: string;
-                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile) */
+                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile), as Google reports it */
                             mode?: string;
+                            /** @description COMPANY_OWNED or PERSONALLY_OWNED, as Google reports it */
+                            ownership?: string;
                             enrolled_at?: string;
                             reason: string;
+                            /** @description true unless Google reports a personally owned device with a work profile. android.devices.remove then needs erase=true, because removing the device can erase all of it */
+                            needs_erase: boolean;
                         }[];
                     };
                 };
@@ -1639,16 +1657,20 @@ export interface operations {
                          */
                         last_sync_at: null | string;
                         last_sync_problem?: string;
-                        /** @description devices in the enterprise that Forest did not enroll because their enrollment link no longer works; settle each with android.devices.accept or android.devices.remove */
+                        /** @description devices in the enterprise that Forest neither enrolled nor removed, because its records cannot prove whether their enrollment link was valid when they enrolled; settle each with android.devices.accept or android.devices.remove */
                         held_devices: null | {
                             /** @description Google's id for the device; pass it to android.devices.accept or android.devices.remove */
                             id: string;
                             name: string;
                             serial?: string;
-                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile) */
+                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile), as Google reports it */
                             mode?: string;
+                            /** @description COMPANY_OWNED or PERSONALLY_OWNED, as Google reports it */
+                            ownership?: string;
                             enrolled_at?: string;
                             reason: string;
+                            /** @description true unless Google reports a personally owned device with a work profile. android.devices.remove then needs erase=true, because removing the device can erase all of it */
+                            needs_erase: boolean;
                         }[];
                     };
                 };
@@ -1698,9 +1720,9 @@ export interface operations {
                         updated: number;
                         /** @description devices that are gone from Google and were marked unenrolled */
                         removed: number;
-                        /** @description devices removed again because their enrollment link was revoked, expired or used up */
+                        /** @description devices removed from the enterprise again because Forest's records prove their enrollment link was already invalid when they enrolled */
                         rejected: number;
-                        /** @description devices in the enterprise that Forest did not enroll because their enrollment link no longer works and Forest has no record of them; android.status lists them and android.devices.accept or android.devices.remove settles each one */
+                        /** @description devices in the enterprise that Forest did not enroll and did not remove, because it cannot prove either way whether their enrollment link was valid; android.status lists them and android.devices.accept or android.devices.remove settles each one */
                         held: number;
                     };
                 };

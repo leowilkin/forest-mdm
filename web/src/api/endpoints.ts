@@ -90,7 +90,8 @@ export const api = {
   // The Android channel's own operations, used by the held-devices panel on its setup page.
   androidStatus: () => get<Ok<"android.status">>("/android/status"),
   androidAcceptHeld: (device: string) => send<Ok<"android.devices.accept">>("POST", `/android/held/${id(device)}/accept`),
-  androidRemoveHeld: (device: string) => send<void>("DELETE", `/android/held/${id(device)}`),
+  /** erase must be true for any device that is not positively a personal work profile; the server refuses otherwise. */
+  androidRemoveHeld: (device: string, erase: boolean) => send<void>("DELETE", `/android/held/${id(device)}${erase ? "?erase=true" : ""}`),
 
   audit: (q: Query<"audit.list"> = {}) => page<Item<"audit.list">>("/audit", q),
 };
