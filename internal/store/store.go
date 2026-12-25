@@ -184,13 +184,13 @@ type Q interface {
 }
 
 func (s *Store) Exec(ctx context.Context, q string, args ...any) (int64, error) {
-	return exec(ctx, s.db, s.rebind(q), args)
+	return exec(ctx, s.connection(ctx), s.rebind(q), args)
 }
 func (s *Store) Query(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
-	return s.db.QueryContext(ctx, s.rebind(q), args...)
+	return s.connection(ctx).QueryContext(ctx, s.rebind(q), args...)
 }
 func (s *Store) QueryRow(ctx context.Context, q string, args ...any) *sql.Row {
-	return s.db.QueryRowContext(ctx, s.rebind(q), args...)
+	return s.connection(ctx).QueryRowContext(ctx, s.rebind(q), args...)
 }
 
 // Tx is a transaction with the same query surface as Store.
@@ -218,14 +218,44 @@ func exec(ctx context.Context, q querier, query string, args []any) (int64, erro
 	return n, nil
 }
 
+type transactionKey struct{ store *Store }
+
+func (s *Store) connection(ctx context.Context) querier {
+	if tx, ok := ctx.Value(transactionKey{s}).(*Tx); ok {
+		return tx.tx
+	}
+	return s.db
+}
+
+// WithKVLock runs a read-modify-write sequence exclusively across replicas.
+// The transient row's unique key serializes writers until commit. All Store
+// calls using the supplied context join the transaction, including nested Tx
+// calls. Do not retain the context, start goroutines or do network I/O in fn.
+func (s *Store) WithKVLock(ctx context.Context, bucket, key string, fn func(context.Context) error) error {
+	return s.Tx(ctx, func(tx *Tx) error {
+		ctx = context.WithValue(ctx, transactionKey{s}, tx)
+		lockBucket := "lock." + bucket
+		if err := s.KVSet(ctx, lockBucket, key, nil); err != nil {
+			return err
+		}
+		if err := fn(ctx); err != nil {
+			return err
+		}
+		return s.KVDelete(ctx, lockBucket, key)
+	})
+}
+
 // Tx runs fn in a transaction, committing if it returns nil.
 func (s *Store) Tx(ctx context.Context, fn func(tx *Tx) error) error {
+	if current, ok := ctx.Value(transactionKey{s}).(*Tx); ok {
+		return fn(current)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
 	if err := fn(&Tx{s: s, tx: tx}); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()
