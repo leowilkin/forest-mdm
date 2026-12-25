@@ -5,6 +5,7 @@ import (
 	"compress/bzip2"
 	"compress/zlib"
 	"crypto"
+	"crypto/md5"
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -55,7 +56,11 @@ type xarArchive struct {
 	toc      xarTOC
 	tocBytes []byte // compressed table of contents, as signed
 	cksumAlg uint32
+	signed   bool // the table of contents is signed, so every file read must carry a checksum
 }
+
+// maxComponents caps how many component packages Forest reads in one archive.
+const maxComponents = 64
 
 type xarTOC struct {
 	Checksum *struct {
@@ -167,10 +172,14 @@ func (x *xarArchive) read(f *xarFile, limit int64) ([]byte, error) {
 		return nil, errors.New("missing file")
 	}
 	d := f.Data
-	if d.Offset < 0 || d.Length < 0 || x.heap+d.Offset+d.Length > x.size || d.Size > limit {
+	// Stored bytes may exceed the content slightly when compression does not help.
+	if d.Offset < 0 || d.Length < 0 || x.heap+d.Offset+d.Length > x.size || d.Size > limit || d.Length > limit+limit/8+4096 {
 		return nil, errors.New("file out of range or too large")
 	}
 	src := io.NewSectionReader(x.r, x.heap+d.Offset, d.Length)
+	if x.signed && d.Archived.Style == "" {
+		return nil, errors.New("a file in the signed package has no checksum, so Forest cannot tell whether it was changed after signing")
+	}
 	if err := checkArchived(src, d); err != nil {
 		return nil, err
 	}
@@ -205,7 +214,7 @@ func checkArchived(src *io.SectionReader, d *xarData) error {
 	case "sha256":
 		h = sha256.New()
 	case "md5":
-		return nil // too weak to mean anything; the signature covers the table of contents
+		h = md5.New()
 	default:
 		return fmt.Errorf("checksum %s, which Forest cannot check", d.Archived.Style)
 	}
@@ -452,6 +461,7 @@ func readPkg(r io.ReaderAt, size int64) (*pkgInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	x.signed = signed != nil
 
 	var infos []pkgPackageInfo
 	var dist *pkgDistribution
@@ -466,6 +476,9 @@ func readPkg(r io.ReaderAt, size int64) (*pkgInfo, error) {
 		}
 		for _, f := range x.toc.Files {
 			if f.Type == "directory" && strings.HasSuffix(f.Name, ".pkg") {
+				if len(infos) == maxComponents {
+					return nil, fmt.Errorf("this package holds more than %d component packages, more than Forest reads", maxComponents)
+				}
 				pi, err := x.packageInfo(f.Name + "/PackageInfo")
 				if errors.Is(err, errNoPackageInfo) {
 					continue

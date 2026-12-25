@@ -89,6 +89,17 @@ func TestReadPkg(t *testing.T) {
 		}
 	})
 
+	t.Run("signed package with files that carry no checksum", func(t *testing.T) {
+		_, err := readSpec(t, testpkg.Spec{Components: []testpkg.Component{notes}, Signer: signer, NoChecksums: true})
+		if err == nil || !strings.Contains(err.Error(), "has no checksum") {
+			t.Fatalf("err = %v", err)
+		}
+		// Unsigned, there is nothing to protect: the package still reads.
+		if _, err := readSpec(t, testpkg.Spec{Components: []testpkg.Component{notes}, NoChecksums: true}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("tampered after signing", func(t *testing.T) {
 		_, err := readSpec(t, testpkg.Spec{Components: []testpkg.Component{notes}, Signer: signer, TamperedTOC: true})
 		if err == nil || !strings.Contains(err.Error(), "changed after signing") {

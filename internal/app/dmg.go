@@ -383,7 +383,7 @@ func dmgApp(vol macVolume, app dmgEntry) (*dmgInfo, error) {
 }
 
 func dmgAppInfo(name string, ra io.ReaderAt, n int64) (*dmgInfo, error) {
-	if n > 4<<20 {
+	if n < 0 || n > 4<<20 {
 		return nil, fmt.Errorf("%s's Info.plist is too large", name)
 	}
 	raw := make([]byte, n)
@@ -477,7 +477,7 @@ func decmpfs(attr []byte, rsrc func() ([]byte, error)) ([]byte, error) {
 	}
 	le := binary.LittleEndian
 	typ, size := le.Uint32(attr[4:]), le.Uint64(attr[8:])
-	if size > 64<<20 {
+	if size < 0 || size > 64<<20 {
 		return nil, unreadable("a compressed file in the disk image is too large for Forest to read")
 	}
 	inflate := func(b []byte) ([]byte, error) {
@@ -578,6 +578,9 @@ func openHFS(r io.ReaderAt, budget *int) (*hfsVol, error) {
 func (v *hfsVol) fork(f []byte) (*extentReader, error) {
 	be := binary.BigEndian
 	size := int64(be.Uint64(f[0:]))
+	if size < 0 {
+		return nil, errors.New("damaged HFS+ file record")
+	}
 	total := int64(be.Uint32(f[12:]))
 	e := &extentReader{r: v.r, size: size}
 	var logical, blocks int64
@@ -1052,6 +1055,9 @@ func (v *apfsVol) omapLookup(tree int64, oid uint64) (int64, error) {
 		if flags&apfsNodeLeaf != 0 {
 			best, bestXID := int64(-1), uint64(0)
 			for _, e := range kvs {
+				if len(e.k) < 16 || len(e.v) < 16 {
+					return 0, errors.New("damaged APFS object map")
+				}
 				o, x := le.Uint64(e.k), le.Uint64(e.k[8:])
 				if o == oid && x <= v.xid && (best < 0 || x >= bestXID) {
 					best, bestXID = int64(le.Uint64(e.v[8:])), x
@@ -1064,6 +1070,9 @@ func (v *apfsVol) omapLookup(tree int64, oid uint64) (int64, error) {
 		}
 		next := int64(-1)
 		for _, e := range kvs {
+			if len(e.k) < 16 || len(e.v) < 8 {
+				return 0, errors.New("damaged APFS object map")
+			}
 			o, x := le.Uint64(e.k), le.Uint64(e.k[8:])
 			if o < oid || (o == oid && x <= v.xid) {
 				next = int64(le.Uint64(e.v))
@@ -1177,6 +1186,9 @@ func (v *apfsVol) extents(streamID uint64, size int64) (*extentReader, error) {
 			phys = -2 // encrypted extent; refused below
 		}
 		x := extent{logical: int64(le.Uint64(k[8:])), length: int64(le.Uint64(val) & 0x00ffffffffffffff), physical: -1}
+		if x.logical < 0 {
+			return
+		}
 		if phys > 0 {
 			x.physical = phys * v.blockSize
 		} else if phys == -2 {

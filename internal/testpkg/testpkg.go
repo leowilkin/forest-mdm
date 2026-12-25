@@ -112,6 +112,7 @@ type Spec struct {
 	Signer       *Signer
 	TamperedTOC  bool // change the table of contents after signing
 	TamperedFile bool // change the files' contents after their checksums were recorded
+	NoChecksums  bool // leave out the files' checksums, as old xar tools did
 	PayloadBytes int  // size of each component's fake Payload
 }
 
@@ -174,8 +175,12 @@ func Build(s Spec) []byte {
 			if s.TamperedFile {
 				sum[0] ^= 0xff
 			}
-			fmt.Fprintf(&toc, `<file id="%d"><name>%s</name><type>file</type><data><length>%d</length><offset>%d</offset><size>%d</size><encoding style="application/x-gzip"/><archived-checksum style="sha1">%x</archived-checksum></data></file>`,
-				id, f.name, z.Len(), heap.Len(), len(f.data), sum)
+			cksum := fmt.Sprintf(`<archived-checksum style="sha1">%x</archived-checksum>`, sum)
+			if s.NoChecksums {
+				cksum = ""
+			}
+			fmt.Fprintf(&toc, `<file id="%d"><name>%s</name><type>file</type><data><length>%d</length><offset>%d</offset><size>%d</size><encoding style="application/x-gzip"/>%s</data></file>`,
+				id, f.name, z.Len(), heap.Len(), len(f.data), cksum)
 			heap.Write(z.Bytes())
 		}
 	}

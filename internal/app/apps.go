@@ -128,7 +128,14 @@ type upload struct {
 	raiseBuild                              string // how to make the next upload a new version
 }
 
-func readUpload(kind string, r io.ReaderAt, size int64, details AppDetails) (*upload, error) {
+func readUpload(kind string, r io.ReaderAt, size int64, details AppDetails) (u *upload, err error) {
+	// The parsers read untrusted files; a bug in one must fail the upload,
+	// not the server.
+	defer func() {
+		if p := recover(); p != nil {
+			u, err = nil, fmt.Errorf("Forest could not read this file; it may be damaged. Build it again and upload the new file")
+		}
+	}()
 	switch kind {
 	case core.AppKindPKG:
 		info, err := readPkg(r, size)
@@ -465,14 +472,32 @@ func publicIP(ip net.IP) bool {
 		ip.IsMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast() {
 		return false
 	}
-	// Carrier-grade NAT and IPv4-mapped forms of the ranges above.
-	if v4 := ip.To4(); v4 != nil {
-		if v4[0] == 100 && v4[1]&0xc0 == 64 {
+	v4 := ip.To4()
+	if v4 == nil {
+		// Only global unicast IPv6. 6to4 (2002::/16) and Teredo (2001::/32)
+		// carry an IPv4 address that could be private; NAT64 (64:ff9b::/96)
+		// and the rest fall outside 2000::/3.
+		v6 := ip.To16()
+		if v6 == nil || v6[0]&0xe0 != 0x20 {
 			return false
 		}
-		if v4[0] == 0 || v4[0] >= 240 {
+		if v6[0] == 0x20 && v6[1] == 0x02 {
 			return false
 		}
+		if v6[0] == 0x20 && v6[1] == 0x01 && ((v6[2] == 0 && v6[3] == 0) || (v6[2] == 0x0d && v6[3] == 0xb8)) { // Teredo, 2001:db8::/32
+			return false
+		}
+		return true
+	}
+	switch {
+	case v4[0] == 100 && v4[1]&0xc0 == 64: // carrier-grade NAT
+		return false
+	case v4[0] == 192 && v4[1] == 0 && v4[2] == 0: // IETF protocol assignments
+		return false
+	case v4[0] == 198 && v4[1]&0xfe == 18: // benchmarking
+		return false
+	case v4[0] == 0 || v4[0] >= 240:
+		return false
 	}
 	return true
 }
