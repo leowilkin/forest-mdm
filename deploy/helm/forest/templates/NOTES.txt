@@ -1,0 +1,10 @@
+Before creating the first administrator, get the code from a private terminal.
+  kubectl -n {{ .Release.Namespace }} logs deployment/{{ .Release.Name }} | grep 'Forest setup code'
+{{ if .Values.publicURL }}
+Open {{ .Values.publicURL }} once HTTPS is configured.
+{{ else }}
+  kubectl -n {{ .Release.Namespace }} port-forward service/{{ .Release.Name }} 8080:8080
+Open http://localhost:8080 or use the configured HTTPS proxy for secure cookies.
+{{ end }}
+Back up the database and the matching instance key together.
+{{ if eq .Values.database.mode "sqlite" }}Keep exactly one replica. The data claim survives uninstall.{{ end }}

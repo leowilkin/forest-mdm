@@ -1,0 +1,62 @@
+image:
+  repository: forest
+  tag: local
+  pullPolicy: IfNotPresent
+replicaCount: 1
+publicURL: ""
+trustProxy: false
+
+database:
+  mode: sqlite
+  url: ""
+# Prefer a pre-created Secret. Keys are FOREST_SECRET_KEY, FOREST_SETUP_CODE
+# (optional) and, in postgres mode, FOREST_DATABASE_URL.
+existingSecret: ""
+secretKey: ""
+setupCode: ""
+persistence:
+  existingClaim: ""
+  size: 5Gi
+  storageClass: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  tlsSecret: ""
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-body-size: "32m"
+httpRoute:
+  enabled: false
+  host: ""
+  parentRefs: []
+
+networkPolicy:
+  enabled: true
+  # Replace with your proxy's namespace and pod selectors before trusting it.
+  httpFrom:
+    - podSelector: {}
+  metricsFrom:
+    - podSelector: {}
+metrics:
+  enabled: false
+  serviceMonitor:
+    enabled: false
+    labels: {}
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPU: 70
+pdb:
+  enabled: false
+  minAvailable: 1

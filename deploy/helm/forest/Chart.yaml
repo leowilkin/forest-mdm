@@ -1,0 +1,7 @@
+apiVersion: v2
+name: forest
+description: Self-hosted device management for mixed fleets
+type: application
+version: 0.1.0
+appVersion: "local"
+kubeVersion: ">=1.26.0-0"

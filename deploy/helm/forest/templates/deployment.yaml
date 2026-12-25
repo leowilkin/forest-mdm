@@ -1,0 +1,116 @@
+{{- $sqlite := eq .Values.database.mode "sqlite" }}
+{{- if and $sqlite (or (ne (int .Values.replicaCount) 1) .Values.autoscaling.enabled .Values.pdb.enabled .Values.database.url) }}
+{{- fail "sqlite requires one replica, no database.url, no autoscaling and no PDB" }}
+{{- end }}
+{{- if and .Values.autoscaling.enabled (gt .Values.autoscaling.minReplicas .Values.autoscaling.maxReplicas) }}
+{{- fail "autoscaling.minReplicas cannot exceed maxReplicas" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "forest.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  strategy:
+    type: {{ ternary "Recreate" "RollingUpdate" $sqlite }}
+  selector:
+    matchLabels:
+      {{- include "forest.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "forest.labels" . | nindent 8 }}
+      {{- if not .Values.existingSecret }}
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: forest
+          image: {{ include "forest.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- include "forest.security" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          env:
+            - name: FOREST_LOG_FORMAT
+              value: json
+            {{- with .Values.publicURL }}
+            - name: FOREST_PUBLIC_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.trustProxy }}
+            - name: FOREST_TRUST_PROXY
+              value: "1"
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - name: FOREST_METRICS_ADDR
+              value: ":9090"
+            {{- end }}
+            {{- $secret := default .Release.Name .Values.existingSecret }}
+            {{- if or .Values.existingSecret .Values.secretKey }}
+            - name: FOREST_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: FOREST_SECRET_KEY
+            {{- end }}
+            {{- if or .Values.existingSecret .Values.setupCode }}
+            - name: FOREST_SETUP_CODE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: FOREST_SETUP_CODE
+                  optional: true
+            {{- end }}
+            {{- if not $sqlite }}
+            - name: FOREST_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: FOREST_DATABASE_URL
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: 9090
+            {{- end }}
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            failureThreshold: 60
+            periodSeconds: 5
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          {{- if $sqlite }}
+          persistentVolumeClaim:
+            claimName: {{ default .Release.Name .Values.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
