@@ -522,6 +522,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/auth/security": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Manage second factors and verify a browser session */
+        post: operations["auth.security"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/capabilities": {
         parameters: {
             query?: never;
@@ -672,7 +689,10 @@ export interface paths {
         delete: operations["devices.delete"];
         options?: never;
         head?: never;
-        /** Rename a device or change its owner label and notes */
+        /**
+         * Rename a device, assign it to a person or a team, or change its notes
+         * @description A device can have a person (person_id), a team of its own (team_id, for shared devices nobody owns), or both. It belongs to its own team and to its person's teams, which dynamic groups can match on. Assigning either clears the older free-text owner label.
+         */
         patch: operations["devices.update"];
         trace?: never;
     };
@@ -925,6 +945,95 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/people": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List people
+         * @description People are who devices are assigned to. They do not sign in to Forest; console accounts are separate. Sorted by name.
+         */
+        get: operations["people.list"];
+        put?: never;
+        /** Add a person devices can be assigned to */
+        post: operations["people.create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/people/assign-label": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Assign every device with an owner label to a person or a team
+         * @description Give exactly one of person_id and team_id. Only devices with neither a person nor a team are changed. Their label is cleared.
+         */
+        post: operations["people.assign_label"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/people/unmatched-labels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Owner labels not yet linked to a person
+         * @description Before people existed, a device's owner was a free-text label. Labels that were plain email addresses were assigned to people automatically. These are the rest, on devices with neither a person nor a team, with how many devices carry each. Assign each to a person or a team with people_assign_label.
+         */
+        get: operations["people.unmatched_labels"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/people/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a person
+         * @description devices_list with person_id lists their devices.
+         */
+        get: operations["people.get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a person
+         * @description Their devices stay in Forest, assigned to nobody, and leave groups that matched them through the person. Refused while a group rule names the person.
+         */
+        delete: operations["people.delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a person or the teams they are on
+         * @description Their devices are checked against dynamic groups again, so a team change can change which policies the devices get.
+         */
+        patch: operations["people.update"];
+        trace?: never;
+    };
     "/policies": {
         parameters: {
             query?: never;
@@ -1171,6 +1280,92 @@ export interface paths {
         get: operations["software.list"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/teams": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List teams
+         * @description A team is a set of people. A device belongs to the teams of the person it is assigned to, and a shared device nobody owns can be put on a team directly (devices_update with team_id). To give a team's devices a policy, make a dynamic group whose rule has team_ids and assign the policy to that group.
+         */
+        get: operations["teams.list"];
+        put?: never;
+        /** Create a team */
+        post: operations["teams.create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/teams/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a team
+         * @description people_list and devices_list with team_id list its people and devices.
+         */
+        get: operations["teams.get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a team
+         * @description Its people and their devices stay; devices that were on the team directly are on no team afterwards. Refused while a group rule uses the team: change the rule first.
+         */
+        delete: operations["teams.delete"];
+        options?: never;
+        head?: never;
+        /** Rename a team or change its description */
+        patch: operations["teams.update"];
+        trace?: never;
+    };
+    "/teams/{id}/people": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Put people on a team
+         * @description Their devices join dynamic groups that match the team.
+         */
+        post: operations["teams.add_people"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/teams/{id}/people/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Take people off a team
+         * @description Their devices leave dynamic groups that matched them only through the team.
+         */
+        post: operations["teams.remove_people"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2024,6 +2219,7 @@ export interface operations {
                 content: {
                     "application/json": {
                         items: null | (null | {
+                            scopes?: null | string[];
                             id: string;
                             name: string;
                             /** @description viewer, operator or admin */
@@ -2074,6 +2270,8 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    /** @description Exact operation IDs allowed for writes. Empty means read only. */
+                    scopes?: null | string[];
                     name: string;
                     /** @description viewer (read only), operator (act on devices) or admin (everything) */
                     role: string;
@@ -2090,6 +2288,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        scopes?: null | string[];
                         id: string;
                         name: string;
                         /** @description viewer, operator or admin */
@@ -3483,6 +3682,69 @@ export interface operations {
             };
         };
     };
+    "auth.security": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    action: string;
+                    code?: string;
+                    grant?: string;
+                    credential?: string;
+                    session?: string;
+                    minutes?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        required: boolean;
+                        totp: boolean;
+                        passkeys: number;
+                        codes?: null | string[];
+                        uri?: string;
+                        options?: string;
+                        minutes: number;
+                        sessions?: null | {
+                            id: string;
+                            created: number;
+                            current: boolean;
+                        }[];
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
     "policies.capabilities": {
         parameters: {
             query?: never;
@@ -3874,6 +4136,8 @@ export interface operations {
                 limit?: number;
                 offset?: number;
                 search?: string;
+                person_id?: string;
+                team_id?: string;
                 platform?: string;
                 status?: string;
                 group_id?: string;
@@ -3905,7 +4169,24 @@ export interface operations {
                             os_version?: string;
                             /** @description pending, enrolled or unenrolled */
                             status: string;
-                            /** @description free-form owner label, e.g. an email */
+                            /** @description the person this device is assigned to; see people_list */
+                            person_id?: string;
+                            /** @description read-only: name and email of the assigned person */
+                            person?: null | {
+                                id: string;
+                                name: string;
+                                email?: string;
+                            };
+                            /** @description a team the device belongs to directly, for shared devices nobody owns */
+                            team_id?: string;
+                            /** @description read-only: name of the team in team_id */
+                            team?: null | {
+                                id: string;
+                                name: string;
+                            };
+                            /** @description read-only: every team the device belongs to: team_id plus the teams of the assigned person */
+                            team_ids: null | string[];
+                            /** @description older free-text owner label. Assign a person with person_id instead; doing so clears this label. people_unmatched_labels lists the labels still in use */
                             assigned_user?: string;
                             notes?: string;
                             facts: {
@@ -4079,7 +4360,24 @@ export interface operations {
                         os_version?: string;
                         /** @description pending, enrolled or unenrolled */
                         status: string;
-                        /** @description free-form owner label, e.g. an email */
+                        /** @description the person this device is assigned to; see people_list */
+                        person_id?: string;
+                        /** @description read-only: name and email of the assigned person */
+                        person?: null | {
+                            id: string;
+                            name: string;
+                            email?: string;
+                        };
+                        /** @description a team the device belongs to directly, for shared devices nobody owns */
+                        team_id?: string;
+                        /** @description read-only: name of the team in team_id */
+                        team?: null | {
+                            id: string;
+                            name: string;
+                        };
+                        /** @description read-only: every team the device belongs to: team_id plus the teams of the assigned person */
+                        team_ids: null | string[];
+                        /** @description older free-text owner label. Assign a person with person_id instead; doing so clears this label. people_unmatched_labels lists the labels still in use */
                         assigned_user?: string;
                         notes?: string;
                         facts: {
@@ -4223,6 +4521,11 @@ export interface operations {
             content: {
                 "application/json": {
                     name?: null | string;
+                    /** @description assign the device to this person; an empty string assigns it to nobody */
+                    person_id?: null | string;
+                    /** @description put the device on this team directly, for shared devices nobody owns; an empty string takes it off */
+                    team_id?: null | string;
+                    /** @description older free-text owner label; prefer person_id */
                     assigned_user?: null | string;
                     notes?: null | string;
                 };
@@ -4246,7 +4549,24 @@ export interface operations {
                         os_version?: string;
                         /** @description pending, enrolled or unenrolled */
                         status: string;
-                        /** @description free-form owner label, e.g. an email */
+                        /** @description the person this device is assigned to; see people_list */
+                        person_id?: string;
+                        /** @description read-only: name and email of the assigned person */
+                        person?: null | {
+                            id: string;
+                            name: string;
+                            email?: string;
+                        };
+                        /** @description a team the device belongs to directly, for shared devices nobody owns */
+                        team_id?: string;
+                        /** @description read-only: name of the team in team_id */
+                        team?: null | {
+                            id: string;
+                            name: string;
+                        };
+                        /** @description read-only: every team the device belongs to: team_id plus the teams of the assigned person */
+                        team_ids: null | string[];
+                        /** @description older free-text owner label. Assign a person with person_id instead; doing so clears this label. people_unmatched_labels lists the labels still in use */
                         assigned_user?: string;
                         notes?: string;
                         facts: {
@@ -4564,7 +4884,24 @@ export interface operations {
                         os_version?: string;
                         /** @description pending, enrolled or unenrolled */
                         status: string;
-                        /** @description free-form owner label, e.g. an email */
+                        /** @description the person this device is assigned to; see people_list */
+                        person_id?: string;
+                        /** @description read-only: name and email of the assigned person */
+                        person?: null | {
+                            id: string;
+                            name: string;
+                            email?: string;
+                        };
+                        /** @description a team the device belongs to directly, for shared devices nobody owns */
+                        team_id?: string;
+                        /** @description read-only: name of the team in team_id */
+                        team?: null | {
+                            id: string;
+                            name: string;
+                        };
+                        /** @description read-only: every team the device belongs to: team_id plus the teams of the assigned person */
+                        team_ids: null | string[];
+                        /** @description older free-text owner label. Assign a person with person_id instead; doing so clears this label. people_unmatched_labels lists the labels still in use */
                         assigned_user?: string;
                         notes?: string;
                         facts: {
@@ -5062,7 +5399,12 @@ export interface operations {
                                 /** @description dotted version, inclusive */
                                 os_version_max?: string;
                                 supervised?: null | boolean;
+                                /** @description text in the assigned person's name or email, or in the older owner label */
                                 assigned_user_contains?: string;
+                                /** @description match devices assigned to any of these people */
+                                person_ids?: null | string[];
+                                /** @description match devices that belong to any of these teams, directly or through their person */
+                                team_ids?: null | string[];
                             };
                             /** @description true for the All devices group, which cannot be deleted */
                             builtin: boolean;
@@ -5119,7 +5461,12 @@ export interface operations {
                         /** @description dotted version, inclusive */
                         os_version_max?: string;
                         supervised?: null | boolean;
+                        /** @description text in the assigned person's name or email, or in the older owner label */
                         assigned_user_contains?: string;
+                        /** @description match devices assigned to any of these people */
+                        person_ids?: null | string[];
+                        /** @description match devices that belong to any of these teams, directly or through their person */
+                        team_ids?: null | string[];
                     };
                 };
             };
@@ -5146,7 +5493,12 @@ export interface operations {
                             /** @description dotted version, inclusive */
                             os_version_max?: string;
                             supervised?: null | boolean;
+                            /** @description text in the assigned person's name or email, or in the older owner label */
                             assigned_user_contains?: string;
+                            /** @description match devices assigned to any of these people */
+                            person_ids?: null | string[];
+                            /** @description match devices that belong to any of these teams, directly or through their person */
+                            team_ids?: null | string[];
                         };
                         /** @description true for the All devices group, which cannot be deleted */
                         builtin: boolean;
@@ -5209,7 +5561,12 @@ export interface operations {
                             /** @description dotted version, inclusive */
                             os_version_max?: string;
                             supervised?: null | boolean;
+                            /** @description text in the assigned person's name or email, or in the older owner label */
                             assigned_user_contains?: string;
+                            /** @description match devices assigned to any of these people */
+                            person_ids?: null | string[];
+                            /** @description match devices that belong to any of these teams, directly or through their person */
+                            team_ids?: null | string[];
                         };
                         /** @description true for the All devices group, which cannot be deleted */
                         builtin: boolean;
@@ -5303,7 +5660,12 @@ export interface operations {
                         /** @description dotted version, inclusive */
                         os_version_max?: string;
                         supervised?: null | boolean;
+                        /** @description text in the assigned person's name or email, or in the older owner label */
                         assigned_user_contains?: string;
+                        /** @description match devices assigned to any of these people */
+                        person_ids?: null | string[];
+                        /** @description match devices that belong to any of these teams, directly or through their person */
+                        team_ids?: null | string[];
                     };
                 };
             };
@@ -5330,7 +5692,12 @@ export interface operations {
                             /** @description dotted version, inclusive */
                             os_version_max?: string;
                             supervised?: null | boolean;
+                            /** @description text in the assigned person's name or email, or in the older owner label */
                             assigned_user_contains?: string;
+                            /** @description match devices assigned to any of these people */
+                            person_ids?: null | string[];
+                            /** @description match devices that belong to any of these teams, directly or through their person */
+                            team_ids?: null | string[];
                         };
                         /** @description true for the All devices group, which cannot be deleted */
                         builtin: boolean;
@@ -5399,7 +5766,12 @@ export interface operations {
                             /** @description dotted version, inclusive */
                             os_version_max?: string;
                             supervised?: null | boolean;
+                            /** @description text in the assigned person's name or email, or in the older owner label */
                             assigned_user_contains?: string;
+                            /** @description match devices assigned to any of these people */
+                            person_ids?: null | string[];
+                            /** @description match devices that belong to any of these teams, directly or through their person */
+                            team_ids?: null | string[];
                         };
                         /** @description true for the All devices group, which cannot be deleted */
                         builtin: boolean;
@@ -5468,13 +5840,404 @@ export interface operations {
                             /** @description dotted version, inclusive */
                             os_version_max?: string;
                             supervised?: null | boolean;
+                            /** @description text in the assigned person's name or email, or in the older owner label */
                             assigned_user_contains?: string;
+                            /** @description match devices assigned to any of these people */
+                            person_ids?: null | string[];
+                            /** @description match devices that belong to any of these teams, directly or through their person */
+                            team_ids?: null | string[];
                         };
                         /** @description true for the All devices group, which cannot be deleted */
                         builtin: boolean;
                         device_count: number;
                         /** Format: date-time */
                         created_at: null | string;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "people.list": {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+                search?: string;
+                team_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: null | (null | {
+                            id: string;
+                            name: string;
+                            /** @description unique when set; stored in lowercase */
+                            email?: string;
+                            /** @description the person's id in another directory, unique when set */
+                            external_id?: string;
+                            /** @description teams this person is on */
+                            team_ids: null | string[];
+                            device_count: number;
+                            /** Format: date-time */
+                            created_at: null | string;
+                            /** Format: date-time */
+                            updated_at: null | string;
+                        })[];
+                        /** @description number of matching items before limit and offset */
+                        total: number;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "people.create": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name: string;
+                    /** @description a plain address; unique among people */
+                    email?: string;
+                    /** @description the person's id in another directory, unique among people */
+                    external_id?: string;
+                    /** @description teams to put the person on */
+                    team_ids?: null | string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null | {
+                        id: string;
+                        name: string;
+                        /** @description unique when set; stored in lowercase */
+                        email?: string;
+                        /** @description the person's id in another directory, unique when set */
+                        external_id?: string;
+                        /** @description teams this person is on */
+                        team_ids: null | string[];
+                        device_count: number;
+                        /** Format: date-time */
+                        created_at: null | string;
+                        /** Format: date-time */
+                        updated_at: null | string;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "people.assign_label": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description exactly as people_unmatched_labels lists it */
+                    label: string;
+                    /** @description give the devices to this person */
+                    person_id?: string;
+                    /** @description or put them on this team directly, for shared devices nobody owns */
+                    team_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description how many devices were assigned */
+                        devices: number;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "people.unmatched_labels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: null | {
+                            label: string;
+                            device_count: number;
+                        }[];
+                        /** @description number of matching items before limit and offset */
+                        total: number;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "people.get": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null | {
+                        id: string;
+                        name: string;
+                        /** @description unique when set; stored in lowercase */
+                        email?: string;
+                        /** @description the person's id in another directory, unique when set */
+                        external_id?: string;
+                        /** @description teams this person is on */
+                        team_ids: null | string[];
+                        device_count: number;
+                        /** Format: date-time */
+                        created_at: null | string;
+                        /** Format: date-time */
+                        updated_at: null | string;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "people.delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Done */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "people.update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name?: null | string;
+                    /** @description an empty string removes the email */
+                    email?: null | string;
+                    external_id?: null | string;
+                    /** @description replaces the person's teams; [] takes them off every team */
+                    team_ids?: null | string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null | {
+                        id: string;
+                        name: string;
+                        /** @description unique when set; stored in lowercase */
+                        email?: string;
+                        /** @description the person's id in another directory, unique when set */
+                        external_id?: string;
+                        /** @description teams this person is on */
+                        team_ids: null | string[];
+                        device_count: number;
+                        /** Format: date-time */
+                        created_at: null | string;
+                        /** Format: date-time */
+                        updated_at: null | string;
                     };
                 };
             };
@@ -7446,6 +8209,371 @@ export interface operations {
                         }[];
                         /** @description number of matching items before limit and offset */
                         total: number;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "teams.list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: null | (null | {
+                            id: string;
+                            name: string;
+                            description?: string;
+                            person_count: number;
+                            /** @description devices assigned to the team directly or to its people */
+                            device_count: number;
+                            /** Format: date-time */
+                            created_at: null | string;
+                        })[];
+                        /** @description number of matching items before limit and offset */
+                        total: number;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "teams.create": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name: string;
+                    description?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null | {
+                        id: string;
+                        name: string;
+                        description?: string;
+                        person_count: number;
+                        /** @description devices assigned to the team directly or to its people */
+                        device_count: number;
+                        /** Format: date-time */
+                        created_at: null | string;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "teams.get": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null | {
+                        id: string;
+                        name: string;
+                        description?: string;
+                        person_count: number;
+                        /** @description devices assigned to the team directly or to its people */
+                        device_count: number;
+                        /** Format: date-time */
+                        created_at: null | string;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "teams.delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Done */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "teams.update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name?: null | string;
+                    description?: null | string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null | {
+                        id: string;
+                        name: string;
+                        description?: string;
+                        person_count: number;
+                        /** @description devices assigned to the team directly or to its people */
+                        device_count: number;
+                        /** Format: date-time */
+                        created_at: null | string;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "teams.add_people": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    person_ids: null | string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null | {
+                        id: string;
+                        name: string;
+                        description?: string;
+                        person_count: number;
+                        /** @description devices assigned to the team directly or to its people */
+                        device_count: number;
+                        /** Format: date-time */
+                        created_at: null | string;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "teams.remove_people": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    person_ids: null | string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null | {
+                        id: string;
+                        name: string;
+                        description?: string;
+                        person_count: number;
+                        /** @description devices assigned to the team directly or to its people */
+                        device_count: number;
+                        /** Format: date-time */
+                        created_at: null | string;
                     };
                 };
             };

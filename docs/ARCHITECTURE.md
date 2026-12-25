@@ -58,6 +58,21 @@ administrator creates an enrollment link for that device
 (`enrollment_tokens.create` with `device_id`). It works once, expires, and
 whatever enrolls with it becomes another channel of that device.
 
+A device is assigned to at most one **person** (`devices.update` with
+`person_id`). People are who devices belong to, not console users: they never
+sign in. A **team** is a set of people, and a device belongs to the teams of
+its person. A shared device nobody owns (a lab tablet) can also be put on one
+team directly (`team_id`); its `team_ids` are that team plus its person's.
+Teams do not carry policies themselves: a dynamic group whose rule
+has `team_ids` (or `person_ids`) collects the devices, and policies are
+assigned to that group as usual, so a person joining or leaving a team moves
+their devices in or out of the policy. Before people existed the owner was a
+free-text `assigned_user` label. On the first start with people, labels that
+are plain email addresses became people; the rest stay on their devices until
+an administrator gives them to a person or a team
+(`people.unmatched_labels`, `people.assign_label`). Forest does not guess who a label like "front desk"
+means.
+
 Everything an admin does is expressed once, platform-neutrally, and each
 channel translates:
 
@@ -203,6 +218,13 @@ should share data. Register store cleanup after calling the helper so the
 connections close before the schema is dropped.
 
 ## Security model
+
+- The registry checks roles and the server authorization hook before calling
+  handlers on either transport. See [account security](api.md#sign-in-and-create-a-token).
+  A password creates a restricted session until required factors are verified.
+  Encrypted factor data is per user. Challenges and approvals are per session.
+  A per-user database lock serializes one-time code and approval consumption.
+- Tokens need explicit operation scopes for writes in addition to role checks.
 
 - People sign in with email and password (argon2id) and get an HttpOnly session
   cookie; state-changing cookie requests must carry `X-Forest-Request`.

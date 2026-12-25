@@ -55,6 +55,7 @@ func (h *harness) replica(tune ...func(*android.Options)) *harness {
 	ch := android.NewWith(o)
 	a.AddChannel(ch)
 	s := api.New(a)
+	s.Registry.Authorize = nil // Simulate completed step-up in protocol fixtures.
 	if err := ch.Start(context.Background(), a); err != nil {
 		h.t.Fatal(err)
 	}
@@ -97,6 +98,7 @@ func newHarness(t *testing.T, tune ...func(*android.Options)) *harness {
 	ch := android.NewWith(o)
 	a.AddChannel(ch)
 	s := api.New(a)
+	s.Registry.Authorize = nil // Simulate completed step-up in protocol fixtures.
 	if err := ch.Start(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}

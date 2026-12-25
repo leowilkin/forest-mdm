@@ -18,7 +18,7 @@ import { useToast } from "../ui/Toast";
 import { Button, Card, EmptyState, ErrorNote, LinkButton, Loading, PageHeader, Pagination, cx } from "../ui/core";
 import { SelectField } from "../ui/form";
 import { ADMIN_COMMANDS, CommandDialog, SINGLE_ONLY } from "./commands";
-import { ComplianceBadge, DeviceName, Presence, useGroups } from "./shared";
+import { ComplianceBadge, DeviceName, Presence, ownerOf, useGroups } from "./shared";
 
 const LIMIT = 25;
 
@@ -329,7 +329,7 @@ export function DevicesPage() {
                     </td>
                     <td className="col-sm">{platformLabel(d.platform)}</td>
                     <td className="col-lg">{d.os_version || <span className="muted">Unknown</span>}</td>
-                    <td className="col-md">{d.assigned_user || <span className="muted">Nobody</span>}</td>
+                    <td className="col-md">{ownerOf(d) || <span className="muted">Nobody</span>}</td>
                     <td className="col-md">{d.status === "enrolled" ? <ComplianceBadge compliant={d.compliant} /> : null}</td>
                     <td>
                       <Presence device={d} />

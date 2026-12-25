@@ -13,17 +13,21 @@ import (
 func nowMillis() int64 { return time.Now().UnixMilli() }
 
 const deviceCols = `id, platform, name, serial, hardware_uuid, model, manufacturer, os_version, status,
-	assigned_user, notes, facts, compliant, enrolled_at, last_seen_at, created_at, updated_at`
+	assigned_user, notes, facts, compliant, enrolled_at, last_seen_at, created_at, updated_at, person_id, team_id`
 
 func scanDevice(sc scanner) (*core.Device, error) {
 	var d core.Device
 	var facts string
 	var compliant sql.NullBool
+	var person, team sql.NullString
 	err := sc.Scan(&d.ID, &d.Platform, &d.Name, &d.Serial, &d.HardwareUUID, &d.Model, &d.Manufacturer, &d.OSVersion,
-		&d.Status, &d.AssignedUser, &d.Notes, &facts, &compliant, &d.EnrolledAt, &d.LastSeenAt, &d.CreatedAt, &d.UpdatedAt)
+		&d.Status, &d.AssignedUser, &d.Notes, &facts, &compliant, &d.EnrolledAt, &d.LastSeenAt, &d.CreatedAt, &d.UpdatedAt, &person, &team)
 	if err != nil {
 		return nil, err
 	}
+	d.PersonID = person.String
+	d.TeamID = team.String
+	d.TeamIDs = []string{}
 	_ = json.Unmarshal([]byte(facts), &d.Facts)
 	if compliant.Valid {
 		d.Compliant = &compliant.Bool
@@ -34,9 +38,9 @@ func scanDevice(sc scanner) (*core.Device, error) {
 
 func (s *Store) InsertDevice(ctx context.Context, q Q, d *core.Device) error {
 	facts, _ := json.Marshal(d.Facts)
-	_, err := q.Exec(ctx, `INSERT INTO devices (`+deviceCols+`) VALUES (`+placeholders(17)+`)`,
+	_, err := q.Exec(ctx, `INSERT INTO devices (`+deviceCols+`) VALUES (`+placeholders(19)+`)`,
 		d.ID, d.Platform, d.Name, d.Serial, d.HardwareUUID, d.Model, d.Manufacturer, d.OSVersion, d.Status,
-		d.AssignedUser, d.Notes, string(facts), d.Compliant, d.EnrolledAt, d.LastSeenAt, d.CreatedAt, d.UpdatedAt)
+		d.AssignedUser, d.Notes, string(facts), d.Compliant, d.EnrolledAt, d.LastSeenAt, d.CreatedAt, d.UpdatedAt, nullIfEmpty(d.PersonID), nullIfEmpty(d.TeamID))
 	return err
 }
 
@@ -46,10 +50,18 @@ func (s *Store) SaveDevice(ctx context.Context, q Q, d *core.Device) error {
 	d.UpdatedAt = core.Now()
 	_, err := q.Exec(ctx, `UPDATE devices SET platform = ?, name = ?, serial = ?, hardware_uuid = ?, model = ?,
 		manufacturer = ?, os_version = ?, status = ?, assigned_user = ?, notes = ?, facts = ?, compliant = ?,
-		enrolled_at = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`,
+		enrolled_at = ?, last_seen_at = ?, updated_at = ?, person_id = ?, team_id = ? WHERE id = ?`,
 		d.Platform, d.Name, d.Serial, d.HardwareUUID, d.Model, d.Manufacturer, d.OSVersion, d.Status, d.AssignedUser,
-		d.Notes, string(facts), d.Compliant, d.EnrolledAt, d.LastSeenAt, d.UpdatedAt, d.ID)
+		d.Notes, string(facts), d.Compliant, d.EnrolledAt, d.LastSeenAt, d.UpdatedAt, nullIfEmpty(d.PersonID), nullIfEmpty(d.TeamID), d.ID)
 	return err
+}
+
+// nullIfEmpty stores an empty optional reference as NULL, which a foreign key accepts.
+func nullIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 // Device loads one device with its channels.
@@ -58,14 +70,18 @@ func (s *Store) Device(ctx context.Context, id string) (*core.Device, error) {
 	if err != nil {
 		return nil, notFound(err)
 	}
-	d.Channels, err = s.DeviceChannels(ctx, id)
-	return d, err
+	if d.Channels, err = s.DeviceChannels(ctx, id); err != nil {
+		return nil, err
+	}
+	return d, s.attachPeople(ctx, []*core.Device{d})
 }
 
 // DeviceFilter narrows a device listing. Zero fields do not filter.
 type DeviceFilter struct {
-	Search    string // matches name, serial, model, assigned user
+	Search    string // matches name, serial, model, the person's name and email, and the old owner label
 	Platform  core.Platform
+	PersonID  string // a person's id, or PersonNone for devices assigned to nobody
+	TeamID    string
 	Status    string
 	GroupID   string
 	Compliant *bool
@@ -86,7 +102,7 @@ var deviceSorts = map[string]string{
 	"os_version": "d.os_version",
 	"model":      "LOWER(d.model)",
 	"status":     "d.status",
-	"user":       "LOWER(d.assigned_user)",
+	"user":       "LOWER(COALESCE((SELECT p.name FROM people p WHERE p.id = d.person_id), d.assigned_user))",
 	"last_seen":  "COALESCE(d.last_seen_at, 0)",
 	"enrolled":   "COALESCE(d.enrolled_at, 0)",
 	"created":    "d.created_at",
@@ -112,8 +128,21 @@ func (f DeviceFilter) where() (string, []any) {
 	var args []any
 	if f.Search != "" {
 		p := like(f.Search)
-		conds = append(conds, `(LOWER(d.name) LIKE ? ESCAPE '\' OR LOWER(d.serial) LIKE ? ESCAPE '\' OR LOWER(d.model) LIKE ? ESCAPE '\' OR LOWER(d.assigned_user) LIKE ? ESCAPE '\')`)
-		args = append(args, p, p, p, p)
+		conds = append(conds, `(LOWER(d.name) LIKE ? ESCAPE '\' OR LOWER(d.serial) LIKE ? ESCAPE '\' OR LOWER(d.model) LIKE ? ESCAPE '\' OR LOWER(d.assigned_user) LIKE ? ESCAPE '\'
+			OR d.person_id IN (SELECT id FROM people WHERE LOWER(name) LIKE ? ESCAPE '\' OR email LIKE ? ESCAPE '\'))`)
+		args = append(args, p, p, p, p, p, p)
+	}
+	switch f.PersonID {
+	case "":
+	case PersonNone:
+		conds = append(conds, `d.person_id IS NULL`)
+	default:
+		conds = append(conds, `d.person_id = ?`)
+		args = append(args, f.PersonID)
+	}
+	if f.TeamID != "" {
+		conds = append(conds, `(d.team_id = ? OR d.person_id IN (SELECT person_id FROM team_members WHERE team_id = ?))`)
+		args = append(args, f.TeamID, f.TeamID)
 	}
 	if f.Platform != "" {
 		conds = append(conds, `d.platform = ?`)
@@ -159,6 +188,9 @@ func (s *Store) Devices(ctx context.Context, f DeviceFilter) ([]*core.Device, in
 		return nil, 0, err
 	}
 	if err := s.attachChannels(ctx, devs); err != nil {
+		return nil, 0, err
+	}
+	if err := s.attachPeople(ctx, devs); err != nil {
 		return nil, 0, err
 	}
 	return devs, total, nil

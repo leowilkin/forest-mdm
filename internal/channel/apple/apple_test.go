@@ -67,7 +67,9 @@ func boot(t *testing.T) *harness {
 	h := &harness{t: t, a: a, c: New().(*channel)}
 	h.c.sender = &h.push
 	a.AddChannel(h.c)
-	h.server = api.New(a)
+	srv := api.New(a)
+	srv.Registry.Authorize = nil // Simulate completed step-up in protocol fixtures.
+	h.server = srv
 	check(t, h.c.Start(t.Context(), a))
 	h.api("POST", "/setup/admin", dict{"setup_code": "test-code", "email": "admin@example.test", "name": "Admin", "password": "correct horse battery"}, nil)
 	var state status
@@ -466,7 +468,9 @@ func TestMacAndReplica(t *testing.T) {
 	replica := New().(*channel)
 	replica.sender = &h.push
 	other.AddChannel(replica)
-	h.server = api.New(other)
+	srv := api.New(other)
+	srv.Registry.Authorize = nil // Simulate completed step-up in protocol fixtures.
+	h.server = srv
 	check(t, replica.Start(t.Context(), other))
 	retried := d.next(wire{}, nil, "DeviceLock")
 	if msg.CommandUUID != retried.CommandUUID || pin != retried.Command["PIN"] {

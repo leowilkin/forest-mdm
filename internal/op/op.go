@@ -51,11 +51,12 @@ func ValidRole(s string) bool {
 
 // Actor is whoever is calling an operation.
 type Actor struct {
-	Type string // user, token, device or system
-	ID   string
-	Name string
-	Role Role
-	IP   string
+	SessionHash string `json:"-"`
+	Type        string // user, token, device or system
+	ID          string
+	Name        string
+	Role        Role
+	IP          string
 }
 
 // System is the actor used for work the server does on its own.
@@ -200,8 +201,9 @@ type Operation struct {
 
 // Registry is the set of all operations.
 type Registry struct {
-	ops  map[string]*Operation
-	list []*Operation
+	Authorize func(context.Context, Meta, any) error
+	ops       map[string]*Operation
+	list      []*Operation
 }
 
 func NewRegistry() *Registry { return &Registry{ops: map[string]*Operation{}} }
@@ -309,6 +311,11 @@ func Register[In, Out any](r *Registry, m Meta, h func(ctx context.Context, in I
 				return nil, Unauthorized()
 			}
 			return nil, Forbidden("this needs the %s role", m.Role)
+		}
+		if r.Authorize != nil {
+			if err := r.Authorize(ctx, m, in); err != nil {
+				return nil, err
+			}
 		}
 		return h(ctx, in)
 	}

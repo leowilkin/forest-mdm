@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -25,11 +26,27 @@ const (
 	APITokenPrefix = "fst_"
 )
 
+// argonSlot lets one argon2id computation run at a time. Each one allocates
+// its whole memory cost (64 MiB) at once, so two together, or one started
+// before the garbage collector has returned the last, can push a container
+// with a small memory limit over it and get the process killed mid-request.
+var argonSlot = make(chan struct{}, 1)
+
+func argonKey(password, salt []byte, t, m uint32, p uint8, n uint32) []byte {
+	argonSlot <- struct{}{}
+	defer func() {
+		// Hand the block back now rather than when the heap next doubles.
+		runtime.GC()
+		<-argonSlot
+	}()
+	return argon2.IDKey(password, salt, t, m, p, n)
+}
+
 // HashPassword returns an argon2id hash in the standard encoded form.
 func HashPassword(password string) string {
 	salt := make([]byte, 16)
 	_, _ = rand.Read(salt)
-	key := argon2.IDKey([]byte(password), salt, 2, 64*1024, 2, 32)
+	key := argonKey([]byte(password), salt, 2, 64*1024, 2, 32)
 	return fmt.Sprintf("$argon2id$v=19$m=65536,t=2,p=2$%s$%s",
 		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key))
 }
@@ -49,7 +66,7 @@ func CheckPassword(encoded, password string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	got := argon2.IDKey([]byte(password), salt, t, m, p, uint32(len(want)))
+	got := argonKey([]byte(password), salt, t, m, p, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
@@ -186,7 +203,7 @@ func (a *App) Login(ctx context.Context, email, password string) (*core.User, st
 	}
 	u.LastLoginAt = core.Now()
 	actx := op.WithActor(ctx, &op.Actor{Type: "user", ID: u.ID, Name: u.Email, IP: ip})
-	a.Audit(actx, "auth.login", "user", u.ID, nil)
+	a.Audit(actx, "auth.password_verified", "user", u.ID, nil)
 	return u, token, nil
 }
 
@@ -230,7 +247,7 @@ func (a *App) ActorForSession(ctx context.Context, token string) *op.Actor {
 	if err != nil || u.Disabled {
 		return nil
 	}
-	return &op.Actor{Type: "user", ID: u.ID, Name: u.Email, Role: op.Role(u.Role)}
+	return &op.Actor{Type: "user", SessionHash: HashSecret(token), ID: u.ID, Name: u.Email, Role: op.Role(u.Role)}
 }
 
 // ActorForAPIToken resolves a bearer token to an actor.
@@ -246,7 +263,7 @@ func (a *App) ActorForAPIToken(ctx context.Context, token string) *op.Actor {
 }
 
 // CreateAPIToken makes an API token and returns it with its one-time secret.
-func (a *App) CreateAPIToken(ctx context.Context, name, role string, expires core.Time) (*core.APIToken, string, error) {
+func (a *App) CreateAPIToken(ctx context.Context, name, role string, expires core.Time, scopes []string) (*core.APIToken, string, error) {
 	if strings.TrimSpace(name) == "" {
 		return nil, "", op.Invalid("name", "give the token a name")
 	}
@@ -254,7 +271,7 @@ func (a *App) CreateAPIToken(ctx context.Context, name, role string, expires cor
 		return nil, "", op.Invalid("role", "must be viewer, operator or admin")
 	}
 	secret := APITokenPrefix + NewSecret(24)
-	t := &core.APIToken{ID: NewID(), Name: strings.TrimSpace(name), Role: role, Prefix: secret[:10],
+	t := &core.APIToken{Scopes: scopes, ID: NewID(), Name: strings.TrimSpace(name), Role: role, Prefix: secret[:10],
 		CreatedBy: op.ActorFrom(ctx).Name, CreatedAt: core.Now(), ExpiresAt: expires}
 	if err := a.Store.InsertAPIToken(ctx, t, HashSecret(secret)); err != nil {
 		return nil, "", err

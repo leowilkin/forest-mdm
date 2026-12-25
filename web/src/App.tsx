@@ -4,6 +4,7 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { useMe, useSetupStatus } from "./session";
 import { ErrorNote, Loading } from "./ui/core";
 import { Logo } from "./ui/Icon";
+import { SecurityGate } from "./Security";
 import { Shell } from "./Shell";
 import { SignIn, Welcome } from "./screens/Auth";
 import { EnrollPage } from "./screens/EnrollPage";
@@ -12,6 +13,7 @@ import { SetupGuidePage, SetupHome } from "./screens/Setup";
 import { DevicesPage } from "./screens/Devices";
 import { DevicePage } from "./screens/Device";
 import { GroupPage, GroupsPage } from "./screens/Groups";
+import { PeoplePage, PersonPage, TeamPage, TeamsPage } from "./screens/People";
 import { PoliciesPage } from "./screens/Policies";
 import { PolicyPage } from "./screens/PolicyEditor";
 import { EnrollmentPage } from "./screens/Enrollment";
@@ -59,7 +61,7 @@ function RequireAuth({ children }: { children: ReactNode }) {
     const next = loc.pathname + loc.search;
     return <Navigate to={next && next !== "/" ? `/signin?next=${encodeURIComponent(next)}` : "/signin"} replace />;
   }
-  return <>{children}</>;
+  return <SecurityGate key={me.data.id}>{children}</SecurityGate>;
 }
 
 export function App() {
@@ -80,6 +82,10 @@ export function App() {
         <Route path="setup/:guideId" element={<SetupGuidePage />} />
         <Route path="devices" element={<DevicesPage />} />
         <Route path="devices/:id" element={<DevicePage />} />
+        <Route path="people" element={<PeoplePage />} />
+        <Route path="people/teams" element={<TeamsPage />} />
+        <Route path="people/teams/:id" element={<TeamPage />} />
+        <Route path="people/:id" element={<PersonPage />} />
         <Route path="groups" element={<GroupsPage />} />
         <Route path="groups/:id" element={<GroupPage />} />
         <Route path="policies" element={<PoliciesPage />} />

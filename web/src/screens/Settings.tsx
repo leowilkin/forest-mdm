@@ -2,8 +2,9 @@
 // connect an AI assistant, your own account, and what is running.
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { SecurityPanel } from "../Security";
 import { fieldsOf } from "../api/client";
 import { api } from "../api/endpoints";
 import type { ApiToken, NewApiToken, User } from "../api/types";
@@ -149,13 +150,13 @@ function UserDialog({ open, onClose, user }: { open: boolean; onClose: () => voi
     <Dialog
       open={open}
       onClose={onClose}
-      title={user ? `Edit ${user.name || user.email}` : "Add a person"}
+      title={user ? `Edit ${user.name || user.email}` : "Add a console account"}
       onSubmit={(e) => void submit(e)}
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
           <Button type="submit" variant="primary" busy={busy}>
-            {user ? "Save" : "Add person"}
+            {user ? "Save" : "Add account"}
           </Button>
         </>
       }
@@ -184,7 +185,7 @@ function UserDialog({ open, onClose, user }: { open: boolean; onClose: () => voi
   );
 }
 
-function People() {
+function ConsoleAccess() {
   const role = useRole();
   const isAdmin = roleAllows(role, "admin");
   const me = useMe();
@@ -201,7 +202,7 @@ function People() {
       </Note>
     );
   }
-  if (users.isPending) return <Loading label="Loading people" />;
+  if (users.isPending) return <Loading label="Loading console accounts" />;
   if (users.isError) return <ErrorNote error={users.error} retry={() => void users.refetch()} />;
 
   const setDisabled = async (u: User, disabled: boolean) => {
@@ -216,12 +217,15 @@ function People() {
 
   return (
     <>
+      <p className="muted">
+        Accounts that sign in to this console. Someone who only uses a managed device does not need one: add them under <Link to="/people">People</Link> and assign their devices there.
+      </p>
       <Card
-        title="People"
+        title="Console accounts"
         flush
         actions={
           <Button size="sm" variant="primary" icon="plus" onClick={() => setEditing("new")}>
-            Add a person
+            Add an account
           </Button>
         }
       >
@@ -283,7 +287,7 @@ function People() {
         open={deleting !== null}
         onClose={() => setDeleting(null)}
         title={`Remove ${deleting?.name || deleting?.email || ""}?`}
-        confirmLabel="Remove person"
+        confirmLabel="Remove account"
         danger
         onConfirm={async () => {
           if (!deleting) return;
@@ -307,6 +311,7 @@ function TokenDialog({ open, onClose }: { open: boolean; onClose: () => void }) 
   const [days, setDays] = useState("90");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  const [scopes, setScopes] = useState("");
   const [made, setMade] = useState<NewApiToken | null>(null);
 
   useEffect(() => {
@@ -315,6 +320,7 @@ function TokenDialog({ open, onClose }: { open: boolean; onClose: () => void }) 
       setRole("viewer");
       setDays("90");
       setError(null);
+      setScopes("");
       setMade(null);
     }
   }, [open]);
@@ -326,7 +332,7 @@ function TokenDialog({ open, onClose }: { open: boolean; onClose: () => void }) 
     setError(null);
     try {
       const n = Number.parseInt(days, 10);
-      setMade(await api.createApiToken({ name: name.trim(), role, expires_in_days: n > 0 ? n : undefined }));
+      setMade(await api.createApiToken({ scopes: scopes.split(/[ ,]+/).filter(Boolean), name: name.trim(), role, expires_in_days: n > 0 ? n : undefined }));
       await qc.invalidateQueries({ queryKey: ["api-tokens"] });
     } catch (err) {
       setError(err);
@@ -363,6 +369,7 @@ function TokenDialog({ open, onClose }: { open: boolean; onClose: () => void }) 
     >
       <TextField label="Name" value={name} onChange={(e) => setName(e.target.value)} error={fe.name} required autoFocus placeholder="Inventory export" help="What will use this token." />
       <SelectField label="Role" value={role} onChange={(e) => setRole(e.target.value)} options={ROLES} error={fe.role} help="Give it the least it needs. A viewer token can read but not change anything." />
+      <TextField label="Write scopes" optional value={scopes} onChange={e=>setScopes(e.target.value)} help="Comma-separated operation IDs, e.g. devices.command, policies.create. Leave blank for read-only access." />
       <TextField label="Stops working after (days)" optional type="number" inputMode="numeric" min={0} value={days} onChange={(e) => setDays(e.target.value)} error={fe.expires_in_days} help="Empty means it never expires." />
       {error && Object.keys(fe).length === 0 ? <ErrorNote error={error} /> : null}
     </Dialog>
@@ -439,7 +446,7 @@ function Tokens() {
                       <td>
                         <span className="table__main">{t.name}</span>
                         <div className="table__sub">
-                          Starts with <code>{t.prefix}</code>
+                          Starts with <code>{t.prefix}</code> · {t.scopes?.join(", ") || "Read only"}
                           {t.created_by ? `, created by ${t.created_by}` : ""}
                         </div>
                       </td>
@@ -565,6 +572,7 @@ function Account() {
       setAgain("");
       setDone(true);
       toast.ok("Password changed");
+      window.location.reload();
     } catch (err) {
       setError(err);
     } finally {
@@ -583,6 +591,7 @@ function Account() {
           ]}
         />
       </Card>
+      <SecurityPanel />
       <Card title="Change your password">
         <form className="stack narrow" onSubmit={(e) => void submit(e)} noValidate>
           <TextField label="Current password" type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} error={fe.current} required />
@@ -657,7 +666,7 @@ function About() {
 
 const TABS = [
   { id: "general", label: "General" },
-  { id: "people", label: "People" },
+  { id: "access", label: "Console access" },
   { id: "tokens", label: "API tokens" },
   { id: "assistant", label: "AI assistant" },
   { id: "account", label: "Your account" },
@@ -668,6 +677,8 @@ export function SettingsPage() {
   const { tab = "general" } = useParams();
   const navigate = useNavigate();
   useTitle("Settings");
+  // Console accounts used to live under /settings/people; that name now means device owners.
+  if (tab === "people") return <Navigate to="/settings/access" replace />;
   if (!TABS.some((t) => t.id === tab)) return <NotFound />;
   return (
     <>
@@ -675,7 +686,7 @@ export function SettingsPage() {
       <Tabs label="Settings sections" idBase="settings" value={tab} onChange={(t) => void navigate(`/settings/${t}`, { replace: true })} tabs={TABS} />
       <TabPanel id={tab} idBase="settings">
         {tab === "general" ? <General /> : null}
-        {tab === "people" ? <People /> : null}
+        {tab === "access" ? <ConsoleAccess /> : null}
         {tab === "tokens" ? <Tokens /> : null}
         {tab === "assistant" ? <Assistant /> : null}
         {tab === "account" ? <Account /> : null}

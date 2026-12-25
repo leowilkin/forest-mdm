@@ -47,6 +47,22 @@ export const api = {
 
   software: (q: Query<"software.list"> = {}) => page<T.SoftwareTitle>("/software", q),
 
+  people: (q: Query<"people.list"> = {}) => page<T.Person>("/people", q),
+  person: (personId: string) => get<T.Person>(`/people/${id(personId)}`),
+  createPerson: (b: Body<"people.create">) => send<T.Person>("POST", "/people", b),
+  updatePerson: (personId: string, b: Omit<Body<"people.update">, "id">) => send<T.Person>("PATCH", `/people/${id(personId)}`, b),
+  deletePerson: (personId: string) => send<void>("DELETE", `/people/${id(personId)}`),
+  unmatchedLabels: () => page<T.OwnerLabel>("/people/unmatched-labels"),
+  assignLabel: (label: string, to: { person_id: string } | { team_id: string }) => send<Ok<"people.assign_label">>("POST", "/people/assign-label", { label, ...to }),
+
+  teams: () => page<T.Team>("/teams"),
+  team: (teamId: string) => get<T.Team>(`/teams/${id(teamId)}`),
+  createTeam: (b: Body<"teams.create">) => send<T.Team>("POST", "/teams", b),
+  updateTeam: (teamId: string, b: Omit<Body<"teams.update">, "id">) => send<T.Team>("PATCH", `/teams/${id(teamId)}`, b),
+  deleteTeam: (teamId: string) => send<void>("DELETE", `/teams/${id(teamId)}`),
+  addTeamPeople: (teamId: string, personIds: string[]) => send<T.Team>("POST", `/teams/${id(teamId)}/people`, { person_ids: personIds }),
+  removeTeamPeople: (teamId: string, personIds: string[]) => send<T.Team>("POST", `/teams/${id(teamId)}/people/remove`, { person_ids: personIds }),
+
   groups: () => page<T.Group>("/groups"),
   group: (groupId: string) => get<T.Group>(`/groups/${id(groupId)}`),
   createGroup: (b: Body<"groups.create">) => send<T.Group>("POST", "/groups", b),

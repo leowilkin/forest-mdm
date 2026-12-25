@@ -25,6 +25,7 @@ func registerCore(s *Server) {
 	registerPassword(s)
 	registerDevices(a, r)
 	registerGroups(a, r)
+	registerPeople(a, r)
 	registerPolicies(a, r)
 	registerEnrollment(a, r)
 	registerScripts(a, r)
@@ -114,6 +115,7 @@ func registerSetupAndAuth(s *Server) {
 		func(ctx context.Context, in loginIn) (*core.User, error) {
 			u, token, err := a.Login(ctx, in.Email, in.Password)
 			if err != nil {
+				a.Audit(ctx, "auth.password_failed", "user", "", nil)
 				return nil, err
 			}
 			if h := op.HTTPFrom(ctx); h != nil {
@@ -324,7 +326,9 @@ func registerDevices(a *app.App, r *op.Registry) {
 
 	type listIn struct {
 		op.Paging
-		Search    string `json:"search,omitempty" query:"search" jsonschema:"matches name, serial, model and assigned user"`
+		Search    string `json:"search,omitempty" query:"search" jsonschema:"matches name, serial, model, the assigned person's name and email, and the older owner label"`
+		PersonID  string `json:"person_id,omitempty" query:"person_id" jsonschema:"devices assigned to this person; none for devices assigned to nobody"`
+		TeamID    string `json:"team_id,omitempty" query:"team_id" jsonschema:"devices on this team, directly or through their person"`
 		Platform  string `json:"platform,omitempty" query:"platform" jsonschema:"macos, ios, ipados, tvos, android, windows or linux"`
 		Status    string `json:"status,omitempty" query:"status" jsonschema:"pending, enrolled or unenrolled"`
 		GroupID   string `json:"group_id,omitempty" query:"group_id"`
@@ -340,7 +344,7 @@ func registerDevices(a *app.App, r *op.Registry) {
 				return op.Page[deviceOut]{}, op.Invalid("sort", "must be one of %s, optionally prefixed with -", strings.Join(store.DeviceSortKeys, ", "))
 			}
 			devs, total, err := a.Store.Devices(ctx, store.DeviceFilter{Search: in.Search, Platform: core.Platform(in.Platform),
-				Status: in.Status, GroupID: in.GroupID, Channel: in.Channel, Compliant: in.Compliant, Sort: in.Sort, Limit: limit, Offset: offset})
+				Status: in.Status, GroupID: in.GroupID, PersonID: in.PersonID, TeamID: in.TeamID, Channel: in.Channel, Compliant: in.Compliant, Sort: in.Sort, Limit: limit, Offset: offset})
 			if err != nil {
 				return op.Page[deviceOut]{}, err
 			}
@@ -385,11 +389,14 @@ func registerDevices(a *app.App, r *op.Registry) {
 	type updateIn struct {
 		ID           string  `json:"id" path:"id"`
 		Name         *string `json:"name,omitempty"`
-		AssignedUser *string `json:"assigned_user,omitempty"`
+		PersonID     *string `json:"person_id,omitempty" jsonschema:"assign the device to this person; an empty string assigns it to nobody"`
+		TeamID       *string `json:"team_id,omitempty" jsonschema:"put the device on this team directly, for shared devices nobody owns; an empty string takes it off"`
+		AssignedUser *string `json:"assigned_user,omitempty" jsonschema:"older free-text owner label; prefer person_id"`
 		Notes        *string `json:"notes,omitempty"`
 	}
 	op.Register(r, op.Meta{ID: "devices.update", Method: "PATCH", Path: "/devices/{id}", Tag: "devices", Role: op.Operator,
-		Summary: "Rename a device or change its owner label and notes"},
+		Summary:     "Rename a device, assign it to a person or a team, or change its notes",
+		Description: "A device can have a person (person_id), a team of its own (team_id, for shared devices nobody owns), or both. It belongs to its own team and to its person's teams, which dynamic groups can match on. Assigning either clears the older free-text owner label."},
 		func(ctx context.Context, in updateIn) (deviceOut, error) {
 			d, err := a.Store.Device(ctx, in.ID)
 			if err != nil {
@@ -404,6 +411,16 @@ func registerDevices(a *app.App, r *op.Registry) {
 			if in.AssignedUser != nil {
 				d.AssignedUser = strings.TrimSpace(*in.AssignedUser)
 			}
+			if in.PersonID != nil {
+				if err := a.AssignDevice(ctx, d, strings.TrimSpace(*in.PersonID)); err != nil {
+					return deviceOut{}, err
+				}
+			}
+			if in.TeamID != nil {
+				if err := a.AssignDeviceTeam(ctx, d, strings.TrimSpace(*in.TeamID)); err != nil {
+					return deviceOut{}, err
+				}
+			}
 			if in.Notes != nil {
 				d.Notes = *in.Notes
 			}
@@ -411,6 +428,9 @@ func registerDevices(a *app.App, r *op.Registry) {
 				return deviceOut{}, err
 			}
 			if err := a.DeviceChanged(ctx, d.ID); err != nil {
+				return deviceOut{}, err
+			}
+			if d, err = a.Store.Device(ctx, d.ID); err != nil { // with the person and teams attached
 				return deviceOut{}, err
 			}
 			return wrap(d), nil
@@ -597,6 +617,9 @@ func registerGroups(a *app.App, r *op.Registry) {
 			if err := check(ctx, in.Name, ""); err != nil {
 				return nil, err
 			}
+			if err := a.CheckRule(ctx, in.Rule); err != nil {
+				return nil, err
+			}
 			g := &core.Group{ID: app.NewID(), Name: strings.TrimSpace(in.Name), Description: in.Description, Dynamic: in.Rule != nil, Rule: in.Rule, CreatedAt: core.Now()}
 			if err := a.Store.InsertGroup(ctx, g); err != nil {
 				return nil, err
@@ -635,6 +658,9 @@ func registerGroups(a *app.App, r *op.Registry) {
 			if in.Rule != nil {
 				if !g.Dynamic {
 					return nil, op.Conflict("a static group cannot be turned into a dynamic one; create a new group")
+				}
+				if err := a.CheckRule(ctx, in.Rule); err != nil {
+					return nil, err
 				}
 				g.Rule = in.Rule
 			}
@@ -1259,9 +1285,10 @@ func registerAdmin(a *app.App, r *op.Registry) {
 		})
 
 	type apiTokenIn struct {
-		Name          string `json:"name"`
-		Role          string `json:"role" jsonschema:"viewer (read only), operator (act on devices) or admin (everything)"`
-		ExpiresInDays int    `json:"expires_in_days,omitempty" jsonschema:"0 means never"`
+		Scopes        []string `json:"scopes,omitempty" jsonschema:"Exact operation IDs allowed for writes. Empty means read only."`
+		Name          string   `json:"name"`
+		Role          string   `json:"role" jsonschema:"viewer (read only), operator (act on devices) or admin (everything)"`
+		ExpiresInDays int      `json:"expires_in_days,omitempty" jsonschema:"0 means never"`
 	}
 	type apiTokenOut struct {
 		*core.APIToken
@@ -1274,7 +1301,13 @@ func registerAdmin(a *app.App, r *op.Registry) {
 			if in.ExpiresInDays > 0 {
 				exp = core.Now().After(time.Duration(in.ExpiresInDays) * 24 * time.Hour)
 			}
-			t, secret, err := a.CreateAPIToken(ctx, in.Name, in.Role, exp)
+			for _, scope := range in.Scopes {
+				o := r.Get(scope)
+				if o == nil || o.Method == "GET" || o.NoMCP || scope == "api_tokens.create" || !op.Role(in.Role).Allows(o.Role) {
+					return apiTokenOut{}, op.Invalid("scopes", "choose writable operation IDs allowed for this role")
+				}
+			}
+			t, secret, err := a.CreateAPIToken(ctx, in.Name, in.Role, exp, in.Scopes)
 			return apiTokenOut{APIToken: t, Token: secret}, err
 		})
 
