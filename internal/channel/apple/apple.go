@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/micromdm/nanomdm/cryptoutil"
 	"github.com/micromdm/nanomdm/mdm"
 	"github.com/micromdm/nanomdm/service"
 	"github.com/micromdm/plist"
+	"github.com/smallstep/pkcs7"
 
 	"forestmdm/internal/app"
 	"forestmdm/internal/core"
@@ -49,18 +50,34 @@ func (c *channel) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /mdm/apple/connect", c.signed(false))
 }
 
-// NanoMDM dispatches the wire protocol. Forest is the command queue and
-// source of enrollment truth, so no parallel NanoMDM storage is needed.
+// Split NanoMDM's VerifyMdmSignature at the detached content step so we
+// can reject missing, malformed and untrusted identities before reading.
+func signature(header string) (*pkcs7.PKCS7, *x509.Certificate) {
+	der, err := base64.StdEncoding.DecodeString(header)
+	if err != nil || len(der) == 0 {
+		return nil, nil
+	}
+	sig, err := pkcs7.Parse(der)
+	if err != nil {
+		return nil, nil
+	}
+	return sig, sig.GetOnlySigner()
+}
+
 func (c *channel) signed(checkin bool) http.HandlerFunc {
+	limit := int64(1 << 20)
+	if !checkin {
+		// InstalledApplicationList can include thousands of apps.
+		limit = 16 << 20
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
-		if err != nil {
-			http.Error(w, "Invalid request.", 400)
+		sig, cert := signature(r.Header.Get("Mdm-Signature"))
+		if cert == nil || cert.IsCA {
+			http.Error(w, "Sign the request with the device identity.", 403)
 			return
 		}
-		cert, err := cryptoutil.VerifyMdmSignature(r.Header.Get("Mdm-Signature"), body)
-		if err != nil || cert.IsCA {
-			http.Error(w, "Sign the request with the device identity.", 403)
+		if r.ContentLength > limit {
+			http.Error(w, "Request too large.", http.StatusRequestEntityTooLarge)
 			return
 		}
 		ctx := r.Context()
@@ -73,6 +90,21 @@ func (c *channel) signed(checkin bool) http.HandlerFunc {
 		roots.AddCert(ca)
 		if _, err = cert.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 			http.Error(w, "Use a current Forest device identity.", 403)
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				http.Error(w, "Request too large.", http.StatusRequestEntityTooLarge)
+			} else {
+				http.Error(w, "Invalid request.", 400)
+			}
+			return
+		}
+		sig.Content = body
+		if sig.Verify() != nil {
+			http.Error(w, "Sign the request with the device identity.", 403)
 			return
 		}
 		var envelope struct{ UDID, UserID, UserShortName, EnrollmentUserID, MessageType string }
@@ -244,6 +276,14 @@ func (c *channel) Authenticate(r *mdm.Request, m *mdm.Authenticate) error {
 		if err = plist.Unmarshal(m.Raw, &auth); err != nil {
 			return denied
 		}
+		// Limit simultaneous installations for this UDID across links.
+		// Already enrolled identities take the path above without a quota.
+		if err := c.reserveSlot(ctx, deviceIndex(m.UDID), id, 8); err != nil {
+			if errors.Is(err, pendingFull) {
+				return service.NewHTTPStatusError(http.StatusTooManyRequests, err)
+			}
+			return err
+		}
 		p.Auth = &auth
 		return c.save(ctx, pendingBucket, id, p)
 	})
@@ -299,7 +339,7 @@ func (c *channel) TokenUpdate(r *mdm.Request, m *mdm.TokenUpdate) error {
 	if err != nil {
 		return err
 	}
-	return c.a.Store.KVDelete(ctx, pendingBucket, id)
+	return c.release(ctx, tok.ID, i.UDID, id)
 }
 
 func (c *channel) CheckOut(r *mdm.Request, m *mdm.CheckOut) error {
@@ -313,7 +353,7 @@ func (c *channel) CheckOut(r *mdm.Request, m *mdm.CheckOut) error {
 		if j.Type == core.CmdUnenroll {
 			err = c.a.FinishCommand(ctx, j.CommandID, core.CmdSucceeded, nil, "")
 		} else {
-			err = c.a.FinishCommand(ctx, j.CommandID, core.CmdFailed, nil, "Management ended before the device replied.")
+			err = c.a.FinishCommand(ctx, j.CommandID, core.CmdFailed, j.partialResult(), "Management ended before the device replied.")
 		}
 		if err != nil {
 			return err

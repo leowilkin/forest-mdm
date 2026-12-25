@@ -10,6 +10,8 @@ import (
 	"forestmdm/internal/op"
 )
 
+const installDeadline = "Finish installing within 30 minutes of downloading the profile. After that, installation fails and you may see a SCEP certificate error. Download a fresh copy and try again."
+
 func done(ok bool) string {
 	if ok {
 		return app.StepDone
@@ -59,7 +61,9 @@ func (c *channel) Guide(ctx context.Context) (*app.Guide, error) {
 		{ID: "certificate", Title: "Get and install a push certificate", State: done(s.Valid), Blocks: request},
 		{ID: "verify", Title: "Check the push certificate", State: done(s.Valid), Blocks: checks},
 		{ID: "enroll", Title: "Enroll a first device", State: done(count > 0), Blocks: []app.Block{
-			app.Text("Under Enrollment, create a limited-use enrollment link. Open it in Safari on the device and choose Apple management. Download and install the profile. Check Devices for inventory. Before reinstalling, remove management while the device is online and wait for check-out. If it cannot check out, an administrator must verify the device and remove the old record first. A fresh profile cannot take over a linked device. Keep the link private because it authorizes a new device identity."),
+			app.Text("Under Enrollment, create a limited-use enrollment link. Keep the link private because it authorizes a new device identity. Open it in Safari on the device and choose Apple management."),
+			app.Note("warning", installDeadline),
+			app.Text("Check Devices for inventory. Before reinstalling, remove management while the device is online and wait for check-out. If the device cannot check out, for example after an erase, an administrator must verify the device and remove the old record first. A fresh profile cannot take over a linked device."),
 			app.Status("Apple devices enrolled", count > 0, fmt.Sprint(count)), app.Wait("Waiting for an Apple device")}},
 	}}
 	return g.Finish(), nil
@@ -70,7 +74,7 @@ func (c *channel) Enrollment(ctx context.Context, t *core.EnrollmentToken) ([]ap
 		return nil, nil
 	}
 	link := app.Download("Download enrollment profile", c.a.PublicURL(ctx)+"/mdm/apple/enroll/forest.mobileconfig?token="+url.QueryEscape(t.Secret), "forest.mobileconfig")
-	warning := app.Note("warning", "Install only from your organization’s trusted Forest address. The profile is unsigned. Management allows inventory, configuration, remote lock and erase. Download a fresh copy for each device.")
+	warning := app.Note("warning", "Install only from your organization’s trusted Forest address. The profile is unsigned. Management allows inventory, configuration, remote lock and erase. Download a fresh copy for each device. "+installDeadline)
 	return []app.EnrollmentMethod{
 		{ID: "apple-macos", Channel: ID, Platforms: []core.Platform{core.MacOS}, Title: "Apple management for Mac", Blocks: []app.Block{warning, link,
 			app.Text("Open forest.mobileconfig in Downloads. Go to System Settings → General → Device Management. Under Downloaded, double-click the Forest profile. Review the permissions, click Continue and then Install or Enroll. Enter an administrator password if asked. Check that the profile appears under Device Management.")}},

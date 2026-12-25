@@ -122,7 +122,7 @@ func (c *channel) background(ctx context.Context) {
 }
 
 func (c *channel) sweep(ctx context.Context, now time.Time) error {
-	if _, err := c.a.Store.Exec(ctx, "DELETE FROM kv WHERE bucket = ? AND key < ?", pendingBucket, fmt.Sprintf("%d.", now.Unix())); err != nil {
+	if _, err := c.a.Store.Exec(ctx, "DELETE FROM kv WHERE (bucket = ? OR bucket LIKE ?) AND key < ?", pendingBucket, pendingBucket+".%", fmt.Sprintf("%d.", now.Unix()+1)); err != nil {
 		return err
 	}
 	devices, _, err := c.a.Store.Devices(ctx, store.DeviceFilter{Channel: ID})

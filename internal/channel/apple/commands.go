@@ -15,6 +15,7 @@ import (
 
 	"forestmdm/internal/app"
 	"forestmdm/internal/core"
+	"forestmdm/internal/store"
 )
 
 // Persist one exact wire command before delivery. A retry on another replica
@@ -26,6 +27,14 @@ type job struct {
 	Remove                     bool
 	Query                      string
 	Wire                       []byte
+}
+
+func (j *job) partialResult() json.RawMessage {
+	if j.PIN == "" {
+		return nil
+	}
+	raw, _ := json.Marshal(dict{"pin": j.PIN})
+	return raw
 }
 
 func (j *job) encode(cmd dict) error {
@@ -146,6 +155,18 @@ func (c *channel) next(ctx context.Context, d *core.Device, s *deviceState) (*jo
 			}
 			j, err := adminJob(cmd, d, s)
 			if err == nil {
+				// The Mac may lock or erase before its reply reaches us. Save
+				// the recovery PIN while the claim still holds the command row,
+				// in the same transaction as the sealed job. Keep it open.
+				if j.PIN != "" {
+					ok, err := c.a.Store.SetSentCommandResult(ctx, cmd.ID, j.partialResult())
+					if err == nil && !ok {
+						err = errors.New("the command was withdrawn while it was being prepared")
+					}
+					if err != nil {
+						return nil, err
+					}
+				}
 				return j, nil
 			}
 			if err = c.a.FinishCommand(ctx, cmd.ID, core.CmdFailed, nil, err.Error()); err != nil {
@@ -185,12 +206,13 @@ func (c *channel) result(ctx context.Context, d *core.Device, s *deviceState, m 
 			s.Current = j
 			return j.encode(inventoryCommand(j.Query))
 		}
+		s.Inventory = nil
 	}
 	if j.PolicyID != "" {
 		return c.policyResult(ctx, d, s, j, failure)
 	}
 	if failure != "" {
-		return c.a.FinishCommand(ctx, j.CommandID, core.CmdFailed, nil, failure)
+		return c.a.FinishCommand(ctx, j.CommandID, core.CmdFailed, j.partialResult(), failure)
 	}
 	result := dict{"status": m.Status}
 	if j.PIN != "" {
@@ -219,13 +241,11 @@ func (c *channel) CommandAndReportResults(r *mdm.Request, m *mdm.CommandResults)
 	c.a.Seen(ctx, link.DeviceID, ID)
 	// A connection can drop after commit but before the next command
 	// reaches the client. A repeated result must not advance the queue twice.
-	if m.Status != "Idle" && m.CommandUUID != "" && m.CommandUUID == s.LastResult {
-		if s.Current == nil {
-			return nil, nil
-		}
-		return mdm.DecodeCommand(s.Current.Wire)
+	duplicate := m.Status != "Idle" && m.CommandUUID != "" && m.CommandUUID == s.LastResult
+	if duplicate && s.Current == nil {
+		return nil, nil
 	}
-	if m.Status != "Idle" {
+	if m.Status != "Idle" && !duplicate {
 		if s.Current == nil || m.CommandUUID != s.Current.UUID {
 			return nil, denied
 		}
@@ -250,15 +270,34 @@ func (c *channel) CommandAndReportResults(r *mdm.Request, m *mdm.CommandResults)
 			return nil, c.depart(ctx, link)
 		}
 	}
-	if s.Current == nil {
-		d, err := c.a.Store.Device(ctx, link.DeviceID)
-		if err != nil {
+	// Check at delivery, after processing any late reply. This covers Idle,
+	// a replayed result, a new claim and the next part of a refresh.
+	for {
+		if s.Current == nil {
+			d, err := c.a.Store.Device(ctx, link.DeviceID)
+			if err != nil {
+				return nil, err
+			}
+			s.Current, err = c.next(ctx, d, s)
+			if err != nil {
+				return nil, err
+			}
+		}
+		j := s.Current
+		if j == nil || j.CommandID == "" {
+			break
+		}
+		cmd, err := c.a.Store.Command(ctx, j.CommandID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, err
 		}
-		s.Current, err = c.next(ctx, d, s)
-		if err != nil {
-			return nil, err
+		if err == nil && cmd.Status == core.CmdSent && (cmd.ExpiresAt.IsZero() || time.Now().Before(cmd.ExpiresAt.Time)) {
+			break
 		}
+		if j.Query != "" {
+			s.Inventory = nil
+		}
+		s.Current = nil
 	}
 	if err = c.persist(ctx, m.UDID, s); err != nil {
 		return nil, err

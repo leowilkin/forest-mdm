@@ -282,6 +282,9 @@ func TestManagement(t *testing.T) {
 	d.auth(200)
 	d.uses(0)
 	d.update(200)
+	// The pending SCEP row is gone. The bound identity may authenticate
+	// again without consuming another enrollment or restarting inventory.
+	d.auth(200)
 	d.update(200)
 	d.uses(1)
 	if len(h.push.calls) != 2 || h.push.calls[0].PushMagic != "push-test" {

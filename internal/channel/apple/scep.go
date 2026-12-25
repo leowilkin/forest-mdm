@@ -29,6 +29,8 @@ import (
 const pendingBucket = "apple.pending"
 const enrollmentID = "org.forestmdm.enrollment"
 
+var pendingFull = errors.New("too many pending Apple enrollments")
+
 // smallstep/scep uses package-wide PKCS#7 defaults when constructing a
 // CertRep. Configure them once before any clients run so they match GetCACaps.
 func init() {
@@ -86,6 +88,49 @@ func pendingKey(challenge string) string {
 	expires, _, _ := strings.Cut(challenge, ".")
 	return expires + "." + app.HashSecret(challenge)[:40]
 }
+
+// The encrypted challenge and both quota indexes share one expiry-prefixed
+// key. Only the token is known at download. Authenticate supplies the UDID.
+func tokenIndex(tokenID string) string { return pendingBucket + ".token." + tokenID }
+func deviceIndex(udid string) string   { return pendingBucket + ".device." + app.HashSecret(udid) }
+
+// The caller holds the token or device lock. Repeating Authenticate for
+// an existing pending certificate doesn't need another slot.
+func (c *channel) reserveSlot(ctx context.Context, bucket, id string, limit int) error {
+	var live int
+	firstLive := fmt.Sprintf("%d.", time.Now().Unix()+1)
+	if err := c.a.Store.QueryRow(ctx, "SELECT COUNT(*) FROM kv WHERE bucket = ? AND key >= ? AND key <> ?", bucket, firstLive, id).Scan(&live); err != nil {
+		return err
+	}
+	if live >= limit {
+		return pendingFull
+	}
+	return c.a.Store.KVSet(ctx, bucket, id, nil)
+}
+
+func (c *channel) reserve(ctx context.Context, tok *core.EnrollmentToken, id string) error {
+	// Leave room for three retries, with a ceiling for shared links.
+	limit := 64
+	if tok.MaxUses > 0 && tok.MaxUses < limit-3 {
+		limit = tok.MaxUses + 3
+	}
+	return c.a.Store.WithKVLock(ctx, pendingBucket, tok.ID, func(ctx context.Context) error {
+		if err := c.reserveSlot(ctx, tokenIndex(tok.ID), id, limit); err != nil {
+			return err
+		}
+		return c.save(ctx, pendingBucket, id, pending{TokenID: tok.ID})
+	})
+}
+
+func (c *channel) release(ctx context.Context, tokenID, udid, id string) error {
+	for _, bucket := range []string{tokenIndex(tokenID), deviceIndex(udid), pendingBucket} {
+		if err := c.a.Store.KVDelete(ctx, bucket, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *channel) pending(ctx context.Context, id string) (pending, *core.EnrollmentToken, error) {
 	var p pending
 	prefix, _, _ := strings.Cut(id, ".")
@@ -121,7 +166,10 @@ func (c *channel) profile(w http.ResponseWriter, r *http.Request) {
 	base := c.a.PublicURL(ctx) + "/mdm/apple/"
 	challenge := fmt.Sprintf("%d.%s", time.Now().Add(30*time.Minute).Unix(), app.NewSecret(24))
 	id := pendingKey(challenge)
-	if err = c.save(ctx, pendingBucket, id, pending{TokenID: tok.ID}); err != nil {
+	if err = c.reserve(ctx, tok, id); errors.Is(err, pendingFull) {
+		http.Error(w, "Too many profiles are waiting for installation. Install a recent download or try again in 30 minutes.", http.StatusTooManyRequests)
+		return
+	} else if err != nil {
 		http.Error(w, "Try downloading again.", 503)
 		return
 	}
