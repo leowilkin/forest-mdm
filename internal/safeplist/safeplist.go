@@ -57,6 +57,9 @@ func Check(data []byte) error {
 		table < 8 || table > body || (body-table)/uint64(offSize) < num {
 		return errDamaged
 	}
+	if num > maxNodes {
+		return errTooLarge
+	}
 	offsets := make([]uint64, num)
 	for i := range offsets {
 		o := uintN(data[table+uint64(i*offSize):], offSize)
@@ -74,7 +77,7 @@ func Check(data []byte) error {
 // library's XML parser recurses once per level.
 func checkXML(data []byte) error {
 	d := xml.NewDecoder(bytes.NewReader(data))
-	depth := 0
+	depth, elements := 0, 0
 	for {
 		tok, err := d.RawToken()
 		if err == io.EOF {
@@ -87,6 +90,9 @@ func checkXML(data []byte) error {
 		case xml.StartElement:
 			if depth++; depth > maxDepth+2 { // plist and the top element
 				return errors.New("property list is nested too deeply")
+			}
+			if elements++; elements > maxNodes {
+				return errors.New("property list is too large")
 			}
 		case xml.EndElement:
 			depth--

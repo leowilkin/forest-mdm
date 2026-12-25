@@ -68,6 +68,7 @@ func TestUnmarshal(t *testing.T) {
 		"truncated":      {[]byte("bplist00"), "damaged"},
 		"shared data":    {shared, "too large"},
 		"deep XML":       {deepXML, "nested too deeply"},
+		"wide XML":       {[]byte(`<plist><array>` + strings.Repeat("<true/>", maxNodes+1) + `</array></plist>`), "too large"},
 	} {
 		var v any
 		if err := Unmarshal(c.data, &v); err == nil || !strings.Contains(err.Error(), c.want) {
