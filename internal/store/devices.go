@@ -70,8 +70,41 @@ type DeviceFilter struct {
 	GroupID   string
 	Compliant *bool
 	Channel   string
-	Limit     int
-	Offset    int
+	// Sort is a column key from deviceSorts, prefixed with "-" for descending.
+	// Empty or unknown keys fall back to newest first.
+	Sort   string
+	Limit  int
+	Offset int
+}
+
+// deviceSorts maps the sort keys the API accepts to columns. Only these reach
+// SQL. Times that may be missing sort as zero, so SQLite and PostgreSQL agree
+// on where a device that was never seen goes.
+var deviceSorts = map[string]string{
+	"name":       "LOWER(d.name)",
+	"platform":   "d.platform",
+	"os_version": "d.os_version",
+	"model":      "LOWER(d.model)",
+	"status":     "d.status",
+	"user":       "LOWER(d.assigned_user)",
+	"last_seen":  "COALESCE(d.last_seen_at, 0)",
+	"enrolled":   "COALESCE(d.enrolled_at, 0)",
+	"created":    "d.created_at",
+}
+
+// DeviceSortKeys lists the accepted sort keys, for validation and documentation.
+var DeviceSortKeys = []string{"name", "platform", "os_version", "model", "status", "user", "last_seen", "enrolled", "created"}
+
+func (f DeviceFilter) orderBy() string {
+	key, dir := strings.TrimPrefix(f.Sort, "-"), "ASC"
+	if strings.HasPrefix(f.Sort, "-") {
+		dir = "DESC"
+	}
+	col, ok := deviceSorts[key]
+	if !ok {
+		return ` ORDER BY d.created_at DESC, d.id`
+	}
+	return ` ORDER BY ` + col + ` ` + dir + `, d.id`
 }
 
 func (f DeviceFilter) where() (string, []any) {
@@ -115,7 +148,7 @@ func (s *Store) Devices(ctx context.Context, f DeviceFilter) ([]*core.Device, in
 	if err := s.QueryRow(ctx, `SELECT COUNT(*) FROM devices d`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	q := `SELECT ` + prefixCols("d", deviceCols) + ` FROM devices d` + where + ` ORDER BY d.created_at DESC, d.id`
+	q := `SELECT ` + prefixCols("d", deviceCols) + ` FROM devices d` + where + f.orderBy()
 	if f.Limit > 0 {
 		q += ` LIMIT ? OFFSET ?`
 		args = append(args, f.Limit, f.Offset)

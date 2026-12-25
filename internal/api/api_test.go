@@ -831,6 +831,15 @@ func TestSetupCodeIsThrottled(t *testing.T) {
 	}
 }
 
+// A setup code copied from a log line arrives with spaces, in any case.
+func TestSetupCodeIgnoresSpacesAndCase(t *testing.T) {
+	h := newHarness(t)
+	admin := map[string]string{"setup_code": "  test code\n", "email": "admin@example.test", "password": "correct horse battery"}
+	if code := h.do("POST", "/api/v1/setup/admin", admin, "", nil); code != 200 {
+		t.Fatalf("setup code with spaces and lower case: want 200, got %d", code)
+	}
+}
+
 func TestDeviceLinkSecretsAreForAdmins(t *testing.T) {
 	h := newHarness(t)
 	h.setup()

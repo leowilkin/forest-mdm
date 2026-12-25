@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"golang.org/x/crypto/argon2"
 
@@ -96,7 +97,16 @@ func (a *App) CreateFirstAdmin(ctx context.Context, code, email, name, password 
 	if a.logins.blocked(key) {
 		return nil, op.Errorf(429, "too_many_attempts", "too many wrong setup codes; wait a few minutes")
 	}
-	norm := func(s string) string { return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(s), "-", "")) }
+	// The code is read off a log line and typed or pasted: ignore case,
+	// dashes and any spaces that came along.
+	norm := func(s string) string {
+		return strings.ToUpper(strings.Map(func(r rune) rune {
+			if r == '-' || unicode.IsSpace(r) {
+				return -1
+			}
+			return r
+		}, s))
+	}
 	if subtle.ConstantTimeCompare([]byte(norm(code)), []byte(norm(code0))) != 1 {
 		a.logins.fail(key)
 		return nil, op.Invalid("setup_code", "that is not the setup code from the server log")
