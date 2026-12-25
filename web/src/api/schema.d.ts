@@ -393,7 +393,7 @@ export interface paths {
         put?: never;
         /**
          * Create an enrollment link
-         * @description One link works for every platform: opened on a device it shows that platform's steps.
+         * @description One link works for every platform: opened on a device it shows that platform's steps. With device_id the link is for one existing device and adds a channel to it; use it only on that machine, because whatever enrolls with it will be treated as that device.
          */
         post: operations["enrollment_tokens.create"];
         delete?: never;
@@ -2483,6 +2483,8 @@ export interface operations {
                             secret: string;
                             /** @description static group new devices are added to */
                             group_id?: string;
+                            /** @description when set, the link connects one more channel to this existing device instead of creating a new one */
+                            device_id?: string;
                             /** @description 0 means unlimited */
                             max_uses: number;
                             uses: number;
@@ -2534,6 +2536,8 @@ export interface operations {
                     name: string;
                     /** @description static group that devices enrolling with this link join */
                     group_id?: string;
+                    /** @description make the link for one existing device: whatever enrolls with it becomes another channel of that device (for example the agent on a Mac that is already in Apple MDM). Such a link works once and expires after expires_in_days, one day if not given */
+                    device_id?: string;
                     /** @description 0 means unlimited */
                     max_uses?: number;
                     /** @description 0 means never */
@@ -2555,6 +2559,8 @@ export interface operations {
                         secret: string;
                         /** @description static group new devices are added to */
                         group_id?: string;
+                        /** @description when set, the link connects one more channel to this existing device instead of creating a new one */
+                        device_id?: string;
                         /** @description 0 means unlimited */
                         max_uses: number;
                         uses: number;
@@ -2653,6 +2659,8 @@ export interface operations {
                         secret: string;
                         /** @description static group new devices are added to */
                         group_id?: string;
+                        /** @description when set, the link connects one more channel to this existing device instead of creating a new one */
+                        device_id?: string;
                         /** @description 0 means unlimited */
                         max_uses: number;
                         uses: number;

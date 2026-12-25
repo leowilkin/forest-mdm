@@ -170,7 +170,8 @@ export function Welcome() {
           value={v.setup_code}
           onChange={set("setup_code")}
           error={errors.setup_code}
-          help="Proves you run this server. It stops working once the first administrator exists."
+          placeholder="ABCDE-12345-ABCDE-12345"
+          help="Proves you run this server. Paste it as printed; dashes, spaces and capitals do not matter."
           autoFocus
         />
         <details className="auth__where">

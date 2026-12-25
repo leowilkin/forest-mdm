@@ -34,6 +34,7 @@ export const api = {
   deviceSummary: () => get<T.DeviceSummary>("/devices/summary"),
   device: (deviceId: string) => get<T.Device>(`/devices/${id(deviceId)}`),
   updateDevice: (deviceId: string, b: Omit<Body<"devices.update">, "id">) => send<T.Device>("PATCH", `/devices/${id(deviceId)}`, b),
+  mergeDevice: (deviceId: string, sourceId: string) => send<T.Device>("POST", `/devices/${id(deviceId)}/merge`, { source_id: sourceId }),
   deleteDevice: (deviceId: string) => send<void>("DELETE", `/devices/${id(deviceId)}`),
   deviceSoftware: (deviceId: string) => page<T.Software>(`/devices/${id(deviceId)}/software`),
   deviceCompliance: (deviceId: string) => get<T.Compliance>(`/devices/${id(deviceId)}/compliance`),
