@@ -8,6 +8,7 @@
 // setup code from the server log), signs in, and enrolls pretend devices
 // through the real agent protocol. All names and numbers are made up. It only
 // talks to a server on this machine.
+import { createInterface } from "node:readline/promises";
 import { assertLocal, checkin, enroll, report, work } from "./fake-agent.ts";
 import type { FakeDevice, FakeSpec } from "./fake-agent.ts";
 
@@ -103,6 +104,25 @@ async function main() {
     console.log(`created the first administrator ${EMAIL}`);
   }
   await call("POST", "/auth/login", { email: EMAIL, password: PASSWORD });
+
+  const security = <T>(action: string, code?: string) => call<T>("POST", "/auth/security", { action, code });
+  const factors = await security<{ totp: boolean; passkeys: number }>("status");
+  const setup = !factors.totp && !factors.passkeys;
+  if (!process.stdin.isTTY && (setup || !process.env.FOREST_OTP)) throw new Error("Run seed interactively to verify the development account.");
+  const input = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    if (setup) {
+      await security("verify", PASSWORD);
+      const { uri } = await security<{uri: string}>("totp");
+      process.stdout.write("Enter this development secret in your authenticator: " + new URL(uri).searchParams.get("secret") + "\n");
+      const { codes } = await security<{codes:string[]}>("confirm", await input.question("Authenticator code: "));
+      process.stdout.write("Save these development recovery codes privately:\n" + codes.join("\n") + "\n");
+    } else {
+      await security("verify", process.env.FOREST_OTP || await input.question("Authenticator or recovery code: "));
+    }
+  } finally {
+    input.close();
+  }
 
   const settings = await call<{ public_url: string; public_url_locked: boolean }>("GET", "/settings");
   if (!settings.public_url && !settings.public_url_locked) {

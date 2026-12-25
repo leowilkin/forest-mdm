@@ -605,6 +605,9 @@ func (s *Store) UpdateUser(ctx context.Context, u *core.User) error {
 
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	return s.keepAnAdmin(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM kv WHERE bucket=? AND key=?`, "auth.factors", id); err != nil {
+			return err
+		}
 		_, err := tx.Exec(ctx, `DELETE FROM users WHERE id = ?`, id)
 		return err
 	})
@@ -694,11 +697,16 @@ func (s *Store) DeleteUserSessions(ctx context.Context, userID string) error {
 	return err
 }
 
-const apiTokenCols = `id, name, role, prefix, created_by, created_at, last_used_at, expires_at`
+const apiTokenCols = `id, name, role, prefix, created_by, created_at, last_used_at, expires_at, scopes`
 
 func scanAPIToken(sc scanner) (*core.APIToken, error) {
 	var t core.APIToken
-	return &t, sc.Scan(&t.ID, &t.Name, &t.Role, &t.Prefix, &t.CreatedBy, &t.CreatedAt, &t.LastUsedAt, &t.ExpiresAt)
+	var scopes string
+	err := sc.Scan(&t.ID, &t.Name, &t.Role, &t.Prefix, &t.CreatedBy, &t.CreatedAt, &t.LastUsedAt, &t.ExpiresAt, &scopes)
+	if scopes != "" {
+		t.Scopes = strings.Split(scopes, ",")
+	}
+	return &t, err
 }
 
 func (s *Store) APITokens(ctx context.Context) ([]*core.APIToken, error) {
@@ -707,8 +715,8 @@ func (s *Store) APITokens(ctx context.Context) ([]*core.APIToken, error) {
 }
 
 func (s *Store) InsertAPIToken(ctx context.Context, t *core.APIToken, tokenHash string) error {
-	_, err := s.Exec(ctx, `INSERT INTO api_tokens (id, name, role, prefix, token_hash, created_by, created_at, last_used_at, expires_at) VALUES (`+placeholders(9)+`)`,
-		t.ID, t.Name, t.Role, t.Prefix, tokenHash, t.CreatedBy, t.CreatedAt, t.LastUsedAt, t.ExpiresAt)
+	_, err := s.Exec(ctx, `INSERT INTO api_tokens (id, name, role, prefix, token_hash, created_by, created_at, last_used_at, expires_at, scopes) VALUES (`+placeholders(10)+`)`,
+		t.ID, t.Name, t.Role, t.Prefix, tokenHash, t.CreatedBy, t.CreatedAt, t.LastUsedAt, t.ExpiresAt, strings.Join(t.Scopes, ","))
 	return err
 }
 

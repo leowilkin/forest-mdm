@@ -384,6 +384,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/auth/security": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Manage second factors and verify a browser session */
+        post: operations["auth.security"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/capabilities": {
         parameters: {
             query?: never;
@@ -1943,6 +1960,7 @@ export interface operations {
                 content: {
                     "application/json": {
                         items: null | (null | {
+                            scopes?: null | string[];
                             id: string;
                             name: string;
                             /** @description viewer, operator or admin */
@@ -1993,6 +2011,8 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
+                    /** @description Exact operation IDs allowed for writes. Empty means read only. */
+                    scopes?: null | string[];
                     name: string;
                     /** @description viewer (read only), operator (act on devices) or admin (everything) */
                     role: string;
@@ -2009,6 +2029,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        scopes?: null | string[];
                         id: string;
                         name: string;
                         /** @description viewer, operator or admin */
@@ -2504,6 +2525,69 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "auth.security": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    action: string;
+                    code?: string;
+                    grant?: string;
+                    credential?: string;
+                    session?: string;
+                    minutes?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        required: boolean;
+                        totp: boolean;
+                        passkeys: number;
+                        codes?: null | string[];
+                        uri?: string;
+                        options?: string;
+                        minutes: number;
+                        sessions?: null | {
+                            id: string;
+                            created: number;
+                            current: boolean;
+                        }[];
+                    };
+                };
             };
             /** @description Error */
             default: {

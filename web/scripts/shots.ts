@@ -24,10 +24,19 @@ const VARIANTS = [
 const browser = await chromium.launch();
 let problems = 0;
 
-for (const v of VARIANTS) {
-  const ctx = await browser.newContext({ viewport: { width: v.width, height: v.height }, colorScheme: v.theme, baseURL: BASE });
-  const login = await ctx.request.post("/api/v1/auth/login", { data: { email: EMAIL, password: PASSWORD }, headers: { "X-Forest-Request": "1" } });
+if (!process.env.FOREST_OTP) throw new Error("Set FOREST_OTP to a fresh development authenticator or recovery code.");
+const session = await browser.newContext({ baseURL: BASE });
+  const login = await session.request.post("/api/v1/auth/login", { data: { email: EMAIL, password: PASSWORD }, headers: { "X-Forest-Request": "1" } });
   if (!login.ok()) throw new Error(`could not sign in to ${BASE}: ${login.status()} ${await login.text()}`);
+const verified = await session.request.post("/api/v1/auth/security", {
+  data: { action: "verify", code: process.env.FOREST_OTP }, headers: { "X-Forest-Request": "1" },
+});
+if (!verified.ok()) throw new Error("Account verification failed.");
+const storageState = await session.storageState();
+await session.close();
+
+for (const v of VARIANTS) {
+  const ctx = await browser.newContext({ storageState, viewport: { width: v.width, height: v.height }, colorScheme: v.theme, baseURL: BASE });
   const get = async (path: string) => (await (await ctx.request.get("/api/v1" + path)).json()) as { items: { id: string; name: string; secret?: string; builtin?: boolean }[] };
   const devices = await get("/devices?limit=100");
   const policies = await get("/policies");

@@ -27,7 +27,11 @@ export function setUnauthorizedHandler(fn: UnauthorizedHandler | null): void {
 
 export type QueryParams = Record<string, string | number | boolean | null | undefined>;
 
+let verifier: ((grant:string)=>Promise<boolean>) | null=null;
+export function setVerifier(fn:typeof verifier){verifier=fn}
+
 export interface RequestOptions {
+  retried?: boolean;
   query?: QueryParams;
   body?: unknown;
   signal?: AbortSignal;
@@ -100,6 +104,9 @@ export async function request<T>(method: string, path: string, opts: RequestOpti
   }
   if (!res.ok) {
     const err = await errorFromResponse(res);
+    if (err.code==="reauth" && verifier && !opts.retried && await verifier(err.fields.grant??"")) {
+      return request<T>(method,path,{...opts,retried:true});
+    }
     if (res.status === 401 && !opts.quiet401) onUnauthorized?.();
     throw err;
   }

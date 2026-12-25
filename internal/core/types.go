@@ -367,14 +367,15 @@ type User struct {
 
 // APIToken authenticates API and MCP clients.
 type APIToken struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Role       string `json:"role" jsonschema:"viewer, operator or admin"`
-	Prefix     string `json:"prefix" jsonschema:"first characters of the token, to tell tokens apart"`
-	CreatedBy  string `json:"created_by,omitempty"`
-	CreatedAt  Time   `json:"created_at"`
-	LastUsedAt Time   `json:"last_used_at"`
-	ExpiresAt  Time   `json:"expires_at"`
+	Scopes     []string `json:"scopes,omitempty"`
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Role       string   `json:"role" jsonschema:"viewer, operator or admin"`
+	Prefix     string   `json:"prefix" jsonschema:"first characters of the token, to tell tokens apart"`
+	CreatedBy  string   `json:"created_by,omitempty"`
+	CreatedAt  Time     `json:"created_at"`
+	LastUsedAt Time     `json:"last_used_at"`
+	ExpiresAt  Time     `json:"expires_at"`
 }
 
 // AuditEntry records one change made by a person, a token or the system.

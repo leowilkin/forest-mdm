@@ -41,6 +41,8 @@ type Server struct {
 // New builds the server: core operations, then each channel's operations and routes.
 func New(a *app.App) *Server {
 	s := &Server{App: a, Registry: op.NewRegistry(), mux: http.NewServeMux()}
+	s.Registry.Authorize = s.authorize
+	s.registerSecurity()
 	registerCore(s)
 	for _, c := range a.Channels() {
 		c.Operations(s.Registry)

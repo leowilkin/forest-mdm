@@ -4,6 +4,7 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { useMe, useSetupStatus } from "./session";
 import { ErrorNote, Loading } from "./ui/core";
 import { Logo } from "./ui/Icon";
+import { SecurityGate } from "./Security";
 import { Shell } from "./Shell";
 import { SignIn, Welcome } from "./screens/Auth";
 import { EnrollPage } from "./screens/EnrollPage";
@@ -59,7 +60,7 @@ function RequireAuth({ children }: { children: ReactNode }) {
     const next = loc.pathname + loc.search;
     return <Navigate to={next && next !== "/" ? `/signin?next=${encodeURIComponent(next)}` : "/signin"} replace />;
   }
-  return <>{children}</>;
+  return <SecurityGate key={me.data.id}>{children}</SecurityGate>;
 }
 
 export function App() {
