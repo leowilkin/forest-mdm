@@ -26,7 +26,7 @@ spec:
         {{- include "forest.labels" . | nindent 8 }}
       {{- if not .Values.existingSecret }}
       annotations:
-        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        checksum/secret: {{ list .Values.secretKey .Values.setupCode .Values.database.url | toJson | sha256sum }}
       {{- end }}
     spec:
       serviceAccountName: {{ .Release.Name }}
@@ -70,13 +70,13 @@ spec:
                   name: {{ $secret }}
                   key: FOREST_SECRET_KEY
             {{- end }}
-            {{- if or .Values.existingSecret .Values.setupCode }}
+            {{- if or .Values.existingSecret .Values.setupCode (not $sqlite) }}
             - name: FOREST_SETUP_CODE
               valueFrom:
                 secretKeyRef:
                   name: {{ $secret }}
                   key: FOREST_SETUP_CODE
-                  optional: true
+                  optional: {{ $sqlite }}
             {{- end }}
             {{- if not $sqlite }}
             - name: FOREST_DATABASE_URL

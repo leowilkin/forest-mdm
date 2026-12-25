@@ -77,7 +77,7 @@ spec:
         app.kubernetes.io/name: forest
         app.kubernetes.io/instance: forest
       annotations:
-        checksum/secret: 01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b
+        checksum/secret: 799c55d702efedb7750db18b36386fc3a3f4be7dddcfb649adeb41a3ed0da228
     spec:
       serviceAccountName: forest
       automountServiceAccountToken: false

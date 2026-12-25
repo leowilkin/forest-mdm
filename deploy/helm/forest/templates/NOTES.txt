@@ -1,5 +1,10 @@
 Before creating the first administrator, get the code from a private terminal.
+{{ if or (eq .Values.database.mode "postgres") .Values.setupCode }}
+  kubectl -n {{ .Release.Namespace }} get secret {{ default .Release.Name .Values.existingSecret }} -o jsonpath='{.data.FOREST_SETUP_CODE}' | base64 -d
+  echo
+{{ else }}
   kubectl -n {{ .Release.Namespace }} logs deployment/{{ .Release.Name }} | grep 'Forest setup code'
+{{ end }}
 {{ if .Values.publicURL }}
 Open {{ .Values.publicURL }} once HTTPS is configured.
 {{ else }}

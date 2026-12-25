@@ -10,7 +10,7 @@ database:
   mode: sqlite
   url: ""
 # Prefer a pre-created Secret. Keys are FOREST_SECRET_KEY, FOREST_SETUP_CODE
-# (optional) and, in postgres mode, FOREST_DATABASE_URL.
+# (optional for SQLite) and, in postgres mode, FOREST_DATABASE_URL.
 existingSecret: ""
 secretKey: ""
 setupCode: ""
