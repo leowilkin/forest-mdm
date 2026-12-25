@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"strings"
 	"time"
@@ -194,25 +195,8 @@ func registerPassword(s *Server) {
 			if actor.Type != "user" {
 				return op.Empty{}, op.BadRequest("only signed-in people have a password")
 			}
-			u, err := a.Store.User(ctx, actor.ID)
-			if err != nil {
-				return op.Empty{}, err
-			}
-			if !app.CheckPassword(u.PasswordHash, in.Current) {
-				return op.Empty{}, op.Invalid("current", "that is not your current password")
-			}
-			if len(in.New) < 10 {
-				return op.Empty{}, op.Invalid("new", "use at least 10 characters")
-			}
-			u.PasswordHash = app.HashPassword(in.New)
-			if err := a.Store.UpdateUser(ctx, u); err != nil {
-				return op.Empty{}, err
-			}
 			// Every existing session ends, including a thief's; the caller gets a new one.
-			if err := a.Store.DeleteUserSessions(ctx, u.ID); err != nil {
-				return op.Empty{}, err
-			}
-			token, err := a.NewSession(ctx, u.ID)
+			token, err := a.ChangePassword(ctx, actor.ID, in.Current, in.New)
 			if err != nil {
 				return op.Empty{}, err
 			}
@@ -1118,13 +1102,21 @@ func registerAdmin(a *app.App, r *op.Registry) {
 				if len(*in.Password) < 10 {
 					return nil, op.Invalid("password", "use at least 10 characters")
 				}
-				u.PasswordHash = app.HashPassword(*in.Password)
 			}
-			if err := a.Store.UpdateUser(ctx, u); err != nil {
+			if err := a.Store.UpdateUser(ctx, u); errors.Is(err, store.ErrLastAdmin) {
+				return nil, op.Conflict("this is the last administrator")
+			} else if err != nil {
 				return nil, err
 			}
-			if in.Password != nil || u.Disabled {
-				_ = a.Store.DeleteUserSessions(ctx, u.ID)
+			if in.Password != nil {
+				if err := a.Store.SetPassword(ctx, u.ID, app.HashPassword(*in.Password)); err != nil {
+					return nil, err
+				}
+			}
+			if u.Disabled {
+				if err := a.Store.DeleteUserSessions(ctx, u.ID); err != nil {
+					return nil, err
+				}
 			}
 			return u, nil
 		})
@@ -1143,7 +1135,12 @@ func registerAdmin(a *app.App, r *op.Registry) {
 					return op.Empty{}, op.Conflict("this is the last administrator")
 				}
 			}
-			return op.Empty{}, a.Store.DeleteUser(ctx, in.ID)
+			if err := a.Store.DeleteUser(ctx, in.ID); errors.Is(err, store.ErrLastAdmin) {
+				return op.Empty{}, op.Conflict("this is the last administrator")
+			} else if err != nil {
+				return op.Empty{}, err
+			}
+			return op.Empty{}, nil
 		})
 
 	op.Register(r, op.Meta{ID: "api_tokens.list", Method: "GET", Path: "/api-tokens", Tag: "api_tokens", Role: op.Admin,

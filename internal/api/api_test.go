@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -616,5 +617,56 @@ func TestEnrollmentDoesNotTrustClaimedIdentity(t *testing.T) {
 	code := h.do("POST", "/agent/v1/enroll", agent.EnrollRequest{Token: tok.Secret, InstallID: "install-victim", Platform: core.Linux, Hostname: "victim", PreviousSecret: victim.secret}, "", &resp)
 	if code != 200 || resp.DeviceID != victim.deviceID {
 		t.Fatalf("re-enroll with proof: %d %+v", code, resp)
+	}
+}
+
+// Sign-ins that race a password change must not leave a session behind that
+// was opened with the old password.
+func TestPasswordChangeRacesSignIn(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	const email, pass = "admin@example.test", "correct horse battery"
+	var mu sync.Mutex
+	var clients []*http.Client
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := 0; n < 8; n++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if c, code := h.login(email, pass); code == 200 {
+					mu.Lock()
+					clients = append(clients, c)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	if code := h.do("POST", "/api/v1/auth/password", map[string]string{"current": pass, "new": "a brand new passphrase"}, "cookie", nil); code != 204 {
+		t.Fatalf("change password: %d", code)
+	}
+	close(stop)
+	wg.Wait()
+	for i, c := range clients {
+		if got := cookieGet(c, h.srv.URL+"/api/v1/auth/me"); got != 401 {
+			t.Fatalf("session %d opened with the old password survived the change: %d", i, got)
+		}
+	}
+	u, err := h.app.Store.UserByEmail(context.Background(), email)
+	if err != nil || !app.CheckPassword(u.PasswordHash, "a brand new passphrase") {
+		t.Fatalf("a racing sign-in wrote the old password back: %v", err)
+	}
+	// The last administrator cannot be disabled or removed.
+	if code := h.do("PATCH", "/api/v1/users/"+u.ID, map[string]any{"disabled": true}, h.token, nil); code != 409 {
+		t.Fatalf("disabling the last administrator: want 409, got %d", code)
+	}
+	if code := h.do("DELETE", "/api/v1/users/"+u.ID, nil, h.token, nil); code != 409 {
+		t.Fatalf("removing the last administrator: want 409, got %d", code)
 	}
 }
