@@ -1944,3 +1944,8 @@ a.devname:hover span {
   height: 10px;
   accent-color: var(--brand);
 }
+
+/* A long hash in a facts list, such as an Android signing certificate. */
+.facts code.mono {
+  overflow-wrap: anywhere;
+}

@@ -321,7 +321,7 @@ export interface paths {
         put?: never;
         /**
          * Upload an app or a new version of one
-         * @description Send the file as the raw request body (filename query parameter for its name), or give source_url. Accepted today: iPhone and iPad apps (.ipa) signed for Enterprise (in-house) or Ad Hoc distribution; App Store and TestFlight builds cannot be installed by MDM and are refused. Forest reads the bundle identifier and version from the file. The first upload of an identifier creates the app; later uploads add versions, and every device whose policies list the app moves to the newest version unless a policy pins one.
+         * @description Send the file as the raw request body (filename query parameter for its name), or give source_url. Accepted: iPhone and iPad apps (.ipa) signed for Enterprise (in-house) or Ad Hoc distribution; App Store and TestFlight builds cannot be installed by MDM and are refused. Android apps (.apk), signed, installed by the Forest agent on Android devices it manages as device owner; app bundles (.aab), split and test-only APKs are refused, and a new version must be signed with the same certificate as the previous one. Forest reads the bundle identifier or package name and the version from the file. The first upload of an identifier creates the app; later uploads add versions, and every device whose policies list the app moves to the newest version unless a policy pins one.
          */
         post: operations["apps.upload"];
         delete?: never;
@@ -2257,7 +2257,7 @@ export interface operations {
                     "application/json": {
                         items: null | (null | {
                             id: string;
-                            /** @description file format: ipa */
+                            /** @description file format: ipa or apk */
                             kind: string;
                             /** @description bundle identifier (Apple) or package name (Android) */
                             identifier: string;
@@ -2271,29 +2271,31 @@ export interface operations {
                             latest?: null | {
                                 id: string;
                                 app_id: string;
-                                /** @description the version people see (CFBundleShortVersionString) */
+                                /** @description the version people see (CFBundleShortVersionString, versionName) */
                                 version: string;
-                                /** @description the build number (CFBundleVersion) */
+                                /** @description the build number (CFBundleVersion, versionCode) */
                                 build?: string;
                                 /** @description version and build as devices report them, e.g. 1.2 (34) */
                                 label: string;
-                                /** @description oldest OS version the app supports */
+                                /** @description oldest OS version the app supports; for Android the API level (minSdkVersion) */
                                 min_os?: string;
                                 file_name: string;
                                 /** @description bytes */
                                 size: number;
                                 sha256: string;
                                 signing?: null | {
-                                    /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                    /** @description iOS: enterprise (any device) or ad_hoc / development (only the devices listed in the profile). Android: release, or debug for a build signed with the Android debug key */
                                     distribution: string;
                                     team?: string;
                                     team_id?: string;
                                     profile_name?: string;
                                     /**
                                      * Format: date-time
-                                     * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                     * @description iOS: after this the app no longer opens on devices; upload a re-signed build before then
                                      */
-                                    expires_at: null | string;
+                                    expires_at?: null | string;
+                                    /** @description Android: SHA-256 of the signing certificate, in hex */
+                                    cert_sha256?: string;
                                     devices?: null | string[];
                                 };
                                 /** Format: date-time */
@@ -2302,29 +2304,31 @@ export interface operations {
                             versions?: null | {
                                 id: string;
                                 app_id: string;
-                                /** @description the version people see (CFBundleShortVersionString) */
+                                /** @description the version people see (CFBundleShortVersionString, versionName) */
                                 version: string;
-                                /** @description the build number (CFBundleVersion) */
+                                /** @description the build number (CFBundleVersion, versionCode) */
                                 build?: string;
                                 /** @description version and build as devices report them, e.g. 1.2 (34) */
                                 label: string;
-                                /** @description oldest OS version the app supports */
+                                /** @description oldest OS version the app supports; for Android the API level (minSdkVersion) */
                                 min_os?: string;
                                 file_name: string;
                                 /** @description bytes */
                                 size: number;
                                 sha256: string;
                                 signing?: null | {
-                                    /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                    /** @description iOS: enterprise (any device) or ad_hoc / development (only the devices listed in the profile). Android: release, or debug for a build signed with the Android debug key */
                                     distribution: string;
                                     team?: string;
                                     team_id?: string;
                                     profile_name?: string;
                                     /**
                                      * Format: date-time
-                                     * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                     * @description iOS: after this the app no longer opens on devices; upload a re-signed build before then
                                      */
-                                    expires_at: null | string;
+                                    expires_at?: null | string;
+                                    /** @description Android: SHA-256 of the signing certificate, in hex */
+                                    cert_sha256?: string;
                                     devices?: null | string[];
                                 };
                                 /** Format: date-time */
@@ -2383,7 +2387,7 @@ export interface operations {
                     "application/json": {
                         app: {
                             id: string;
-                            /** @description file format: ipa */
+                            /** @description file format: ipa or apk */
                             kind: string;
                             /** @description bundle identifier (Apple) or package name (Android) */
                             identifier: string;
@@ -2397,29 +2401,31 @@ export interface operations {
                             latest?: null | {
                                 id: string;
                                 app_id: string;
-                                /** @description the version people see (CFBundleShortVersionString) */
+                                /** @description the version people see (CFBundleShortVersionString, versionName) */
                                 version: string;
-                                /** @description the build number (CFBundleVersion) */
+                                /** @description the build number (CFBundleVersion, versionCode) */
                                 build?: string;
                                 /** @description version and build as devices report them, e.g. 1.2 (34) */
                                 label: string;
-                                /** @description oldest OS version the app supports */
+                                /** @description oldest OS version the app supports; for Android the API level (minSdkVersion) */
                                 min_os?: string;
                                 file_name: string;
                                 /** @description bytes */
                                 size: number;
                                 sha256: string;
                                 signing?: null | {
-                                    /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                    /** @description iOS: enterprise (any device) or ad_hoc / development (only the devices listed in the profile). Android: release, or debug for a build signed with the Android debug key */
                                     distribution: string;
                                     team?: string;
                                     team_id?: string;
                                     profile_name?: string;
                                     /**
                                      * Format: date-time
-                                     * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                     * @description iOS: after this the app no longer opens on devices; upload a re-signed build before then
                                      */
-                                    expires_at: null | string;
+                                    expires_at?: null | string;
+                                    /** @description Android: SHA-256 of the signing certificate, in hex */
+                                    cert_sha256?: string;
                                     devices?: null | string[];
                                 };
                                 /** Format: date-time */
@@ -2428,29 +2434,31 @@ export interface operations {
                             versions?: null | {
                                 id: string;
                                 app_id: string;
-                                /** @description the version people see (CFBundleShortVersionString) */
+                                /** @description the version people see (CFBundleShortVersionString, versionName) */
                                 version: string;
-                                /** @description the build number (CFBundleVersion) */
+                                /** @description the build number (CFBundleVersion, versionCode) */
                                 build?: string;
                                 /** @description version and build as devices report them, e.g. 1.2 (34) */
                                 label: string;
-                                /** @description oldest OS version the app supports */
+                                /** @description oldest OS version the app supports; for Android the API level (minSdkVersion) */
                                 min_os?: string;
                                 file_name: string;
                                 /** @description bytes */
                                 size: number;
                                 sha256: string;
                                 signing?: null | {
-                                    /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                    /** @description iOS: enterprise (any device) or ad_hoc / development (only the devices listed in the profile). Android: release, or debug for a build signed with the Android debug key */
                                     distribution: string;
                                     team?: string;
                                     team_id?: string;
                                     profile_name?: string;
                                     /**
                                      * Format: date-time
-                                     * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                     * @description iOS: after this the app no longer opens on devices; upload a re-signed build before then
                                      */
-                                    expires_at: null | string;
+                                    expires_at?: null | string;
+                                    /** @description Android: SHA-256 of the signing certificate, in hex */
+                                    cert_sha256?: string;
                                     devices?: null | string[];
                                 };
                                 /** Format: date-time */
@@ -2460,29 +2468,31 @@ export interface operations {
                         version: {
                             id: string;
                             app_id: string;
-                            /** @description the version people see (CFBundleShortVersionString) */
+                            /** @description the version people see (CFBundleShortVersionString, versionName) */
                             version: string;
-                            /** @description the build number (CFBundleVersion) */
+                            /** @description the build number (CFBundleVersion, versionCode) */
                             build?: string;
                             /** @description version and build as devices report them, e.g. 1.2 (34) */
                             label: string;
-                            /** @description oldest OS version the app supports */
+                            /** @description oldest OS version the app supports; for Android the API level (minSdkVersion) */
                             min_os?: string;
                             file_name: string;
                             /** @description bytes */
                             size: number;
                             sha256: string;
                             signing?: null | {
-                                /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                /** @description iOS: enterprise (any device) or ad_hoc / development (only the devices listed in the profile). Android: release, or debug for a build signed with the Android debug key */
                                 distribution: string;
                                 team?: string;
                                 team_id?: string;
                                 profile_name?: string;
                                 /**
                                  * Format: date-time
-                                 * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                 * @description iOS: after this the app no longer opens on devices; upload a re-signed build before then
                                  */
-                                expires_at: null | string;
+                                expires_at?: null | string;
+                                /** @description Android: SHA-256 of the signing certificate, in hex */
+                                cert_sha256?: string;
                                 devices?: null | string[];
                             };
                             /** Format: date-time */
@@ -2531,7 +2541,7 @@ export interface operations {
                 content: {
                     "application/json": null | {
                         id: string;
-                        /** @description file format: ipa */
+                        /** @description file format: ipa or apk */
                         kind: string;
                         /** @description bundle identifier (Apple) or package name (Android) */
                         identifier: string;
@@ -2545,29 +2555,31 @@ export interface operations {
                         latest?: null | {
                             id: string;
                             app_id: string;
-                            /** @description the version people see (CFBundleShortVersionString) */
+                            /** @description the version people see (CFBundleShortVersionString, versionName) */
                             version: string;
-                            /** @description the build number (CFBundleVersion) */
+                            /** @description the build number (CFBundleVersion, versionCode) */
                             build?: string;
                             /** @description version and build as devices report them, e.g. 1.2 (34) */
                             label: string;
-                            /** @description oldest OS version the app supports */
+                            /** @description oldest OS version the app supports; for Android the API level (minSdkVersion) */
                             min_os?: string;
                             file_name: string;
                             /** @description bytes */
                             size: number;
                             sha256: string;
                             signing?: null | {
-                                /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                /** @description iOS: enterprise (any device) or ad_hoc / development (only the devices listed in the profile). Android: release, or debug for a build signed with the Android debug key */
                                 distribution: string;
                                 team?: string;
                                 team_id?: string;
                                 profile_name?: string;
                                 /**
                                  * Format: date-time
-                                 * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                 * @description iOS: after this the app no longer opens on devices; upload a re-signed build before then
                                  */
-                                expires_at: null | string;
+                                expires_at?: null | string;
+                                /** @description Android: SHA-256 of the signing certificate, in hex */
+                                cert_sha256?: string;
                                 devices?: null | string[];
                             };
                             /** Format: date-time */
@@ -2576,29 +2588,31 @@ export interface operations {
                         versions?: null | {
                             id: string;
                             app_id: string;
-                            /** @description the version people see (CFBundleShortVersionString) */
+                            /** @description the version people see (CFBundleShortVersionString, versionName) */
                             version: string;
-                            /** @description the build number (CFBundleVersion) */
+                            /** @description the build number (CFBundleVersion, versionCode) */
                             build?: string;
                             /** @description version and build as devices report them, e.g. 1.2 (34) */
                             label: string;
-                            /** @description oldest OS version the app supports */
+                            /** @description oldest OS version the app supports; for Android the API level (minSdkVersion) */
                             min_os?: string;
                             file_name: string;
                             /** @description bytes */
                             size: number;
                             sha256: string;
                             signing?: null | {
-                                /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                /** @description iOS: enterprise (any device) or ad_hoc / development (only the devices listed in the profile). Android: release, or debug for a build signed with the Android debug key */
                                 distribution: string;
                                 team?: string;
                                 team_id?: string;
                                 profile_name?: string;
                                 /**
                                  * Format: date-time
-                                 * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                 * @description iOS: after this the app no longer opens on devices; upload a re-signed build before then
                                  */
-                                expires_at: null | string;
+                                expires_at?: null | string;
+                                /** @description Android: SHA-256 of the signing certificate, in hex */
+                                cert_sha256?: string;
                                 devices?: null | string[];
                             };
                             /** Format: date-time */
@@ -2749,7 +2763,7 @@ export interface operations {
                 content: {
                     "application/json": null | {
                         id: string;
-                        /** @description file format: ipa */
+                        /** @description file format: ipa or apk */
                         kind: string;
                         /** @description bundle identifier (Apple) or package name (Android) */
                         identifier: string;
@@ -2763,29 +2777,31 @@ export interface operations {
                         latest?: null | {
                             id: string;
                             app_id: string;
-                            /** @description the version people see (CFBundleShortVersionString) */
+                            /** @description the version people see (CFBundleShortVersionString, versionName) */
                             version: string;
-                            /** @description the build number (CFBundleVersion) */
+                            /** @description the build number (CFBundleVersion, versionCode) */
                             build?: string;
                             /** @description version and build as devices report them, e.g. 1.2 (34) */
                             label: string;
-                            /** @description oldest OS version the app supports */
+                            /** @description oldest OS version the app supports; for Android the API level (minSdkVersion) */
                             min_os?: string;
                             file_name: string;
                             /** @description bytes */
                             size: number;
                             sha256: string;
                             signing?: null | {
-                                /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                /** @description iOS: enterprise (any device) or ad_hoc / development (only the devices listed in the profile). Android: release, or debug for a build signed with the Android debug key */
                                 distribution: string;
                                 team?: string;
                                 team_id?: string;
                                 profile_name?: string;
                                 /**
                                  * Format: date-time
-                                 * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                 * @description iOS: after this the app no longer opens on devices; upload a re-signed build before then
                                  */
-                                expires_at: null | string;
+                                expires_at?: null | string;
+                                /** @description Android: SHA-256 of the signing certificate, in hex */
+                                cert_sha256?: string;
                                 devices?: null | string[];
                             };
                             /** Format: date-time */
@@ -2794,29 +2810,31 @@ export interface operations {
                         versions?: null | {
                             id: string;
                             app_id: string;
-                            /** @description the version people see (CFBundleShortVersionString) */
+                            /** @description the version people see (CFBundleShortVersionString, versionName) */
                             version: string;
-                            /** @description the build number (CFBundleVersion) */
+                            /** @description the build number (CFBundleVersion, versionCode) */
                             build?: string;
                             /** @description version and build as devices report them, e.g. 1.2 (34) */
                             label: string;
-                            /** @description oldest OS version the app supports */
+                            /** @description oldest OS version the app supports; for Android the API level (minSdkVersion) */
                             min_os?: string;
                             file_name: string;
                             /** @description bytes */
                             size: number;
                             sha256: string;
                             signing?: null | {
-                                /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                /** @description iOS: enterprise (any device) or ad_hoc / development (only the devices listed in the profile). Android: release, or debug for a build signed with the Android debug key */
                                 distribution: string;
                                 team?: string;
                                 team_id?: string;
                                 profile_name?: string;
                                 /**
                                  * Format: date-time
-                                 * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                 * @description iOS: after this the app no longer opens on devices; upload a re-signed build before then
                                  */
-                                expires_at: null | string;
+                                expires_at?: null | string;
+                                /** @description Android: SHA-256 of the signing certificate, in hex */
+                                cert_sha256?: string;
                                 devices?: null | string[];
                             };
                             /** Format: date-time */

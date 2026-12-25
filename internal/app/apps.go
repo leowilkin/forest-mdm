@@ -32,8 +32,13 @@ func (a *App) AddAppVersion(ctx context.Context, fileName string, r io.Reader) (
 	if fileName == "." || fileName == "/" || fileName == "" {
 		fileName = "app.ipa"
 	}
-	if ext := strings.ToLower(path.Ext(fileName)); ext != ".ipa" {
-		return nil, nil, op.Invalid("file", "Forest accepts iPhone and iPad apps (.ipa) for now. Android and Mac apps are planned")
+	kind := strings.TrimPrefix(strings.ToLower(path.Ext(fileName)), ".")
+	switch kind {
+	case core.AppKindIPA, core.AppKindAPK:
+	case "aab":
+		return nil, nil, op.Invalid("file", "this is an Android App Bundle, which only Google Play can install. Build an APK instead (Build, Generate Signed App Bundle or APK, APK)")
+	default:
+		return nil, nil, op.Invalid("file", "Forest accepts iPhone and iPad apps (.ipa) and Android apps (.apk). Mac apps are planned")
 	}
 	blobID := NewID()
 	size, sum, err := a.Store.WriteBlob(ctx, blobID, r, MaxAppSize)
@@ -56,15 +61,15 @@ func (a *App) AddAppVersion(ctx context.Context, fileName string, r io.Reader) (
 	if err != nil {
 		return nil, nil, err
 	}
-	info, err := readIPA(blob, size, time.Now())
+	u, err := readUpload(kind, blob, size)
 	if err != nil {
 		return nil, nil, op.Invalid("file", "%s", err.Error())
 	}
 	now := core.Now()
-	x, err := a.Store.AppByIdentifier(ctx, core.AppKindIPA, info.Identifier)
+	x, err := a.Store.AppByIdentifier(ctx, kind, u.Identifier)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		x = &core.App{ID: NewID(), Kind: core.AppKindIPA, Identifier: info.Identifier, CreatedAt: now}
+		x = &core.App{ID: NewID(), Kind: kind, Identifier: u.Identifier, Name: u.Identifier, CreatedAt: now}
 	case err != nil:
 		return nil, nil, err
 	default:
@@ -73,14 +78,21 @@ func (a *App) AddAppVersion(ctx context.Context, fileName string, r io.Reader) (
 			return nil, nil, err
 		}
 		for _, v := range versions {
-			if v.Version == info.Version && v.Build == info.Build {
-				return nil, nil, op.Conflict("%s %s is already in the library. Raise the build number (CFBundleVersion) in Xcode and upload again", x.Name, v.Label)
+			if v.Version == u.Version && v.Build == u.Build {
+				return nil, nil, op.Conflict("%s %s is already in the library. %s and upload again", x.Name, v.Label, u.raiseBuild)
 			}
 		}
+		if kind == core.AppKindAPK && len(versions) > 0 && versions[0].Signing != nil && u.Signing != nil &&
+			versions[0].Signing.CertSHA256 != u.Signing.CertSHA256 {
+			return nil, nil, op.Conflict("this APK is signed with a different certificate than %s %s in the library, and Android refuses to update an app to a build with another signature. Sign it with the same key, or delete the app from the library first (devices then need the old app removed)", x.Name, versions[0].Label)
+		}
 	}
-	x.Name, x.Platforms, x.UpdatedAt = info.Name, info.Platforms, now
-	v := &core.AppVersion{ID: NewID(), AppID: x.ID, Version: info.Version, Build: info.Build, MinOS: info.MinOS,
-		FileName: fileName, Size: size, SHA256: sum, Signing: info.Signing, CreatedAt: now}
+	if u.Name != "" {
+		x.Name = u.Name
+	}
+	x.Platforms, x.UpdatedAt = u.Platforms, now
+	v := &core.AppVersion{ID: NewID(), AppID: x.ID, Version: u.Version, Build: u.Build, MinOS: u.MinOS,
+		FileName: fileName, Size: size, SHA256: sum, Signing: u.Signing, CreatedAt: now}
 	v.Label = core.AppVersionLabel(v.Version, v.Build)
 	if err := a.Store.AddAppVersion(ctx, x, v, blobID); err != nil {
 		return nil, nil, err
@@ -89,6 +101,33 @@ func (a *App) AddAppVersion(ctx context.Context, fileName string, r io.Reader) (
 	x.Latest = v
 	a.AppsChanged(ctx, x.ID)
 	return x, v, nil
+}
+
+// upload is what Forest read out of an app file, whatever its kind.
+type upload struct {
+	Identifier, Name, Version, Build, MinOS string
+	Platforms                               []core.Platform
+	Signing                                 *core.AppSigning
+	raiseBuild                              string // how to make the next upload a new version
+}
+
+func readUpload(kind string, r io.ReaderAt, size int64) (*upload, error) {
+	if kind == core.AppKindAPK {
+		info, err := readAPK(r, size)
+		if err != nil {
+			return nil, err
+		}
+		return &upload{Identifier: info.Package, Name: info.Name, Version: info.VersionName, Build: info.VersionCode,
+			MinOS: info.MinSDK, Platforms: []core.Platform{core.Android}, Signing: info.Signing,
+			raiseBuild: "Raise versionCode in the app's build.gradle"}, nil
+	}
+	info, err := readIPA(r, size, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	return &upload{Identifier: info.Identifier, Name: info.Name, Version: info.Version, Build: info.Build,
+		MinOS: info.MinOS, Platforms: info.Platforms, Signing: info.Signing,
+		raiseBuild: "Raise the build number (CFBundleVersion) in Xcode"}, nil
 }
 
 // AppTarget is a library app a device should have, at the version it should have.

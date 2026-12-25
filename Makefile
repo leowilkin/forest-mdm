@@ -2,7 +2,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X forestmdm/internal/app.Version=$(VERSION) -X forestmdm/internal/agentd.Version=$(VERSION)
 AGENT_TARGETS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
 
-.PHONY: all build ui agents test lint run
+.PHONY: all build ui agents android test lint run
 
 all: ui build agents
 
@@ -21,6 +21,11 @@ agents: ## cross-compile the agent for every platform into bin/agents
 		echo "agent $$os/$$arch"; \
 		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags "$(LDFLAGS)" -o bin/agents/forest-agent-$$os-$$arch$$ext ./cmd/forest-agent || exit 1; \
 	done
+
+android: ## build the Android agent into bin/agents (needs a JDK 17+ and the Android SDK; see android/README.md)
+	@mkdir -p bin/agents
+	cd android && ./gradlew assembleRelease
+	cp android/app/build/outputs/apk/release/app-release.apk bin/agents/forest-agent-android.apk
 
 test: ## run all Go tests (set FOREST_TEST_DATABASE_URL to also cover PostgreSQL)
 	go test ./...

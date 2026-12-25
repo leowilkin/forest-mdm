@@ -43,8 +43,9 @@ func registerApps(a *app.App, r *op.Registry) {
 	op.Register(r, op.Meta{ID: "apps.upload", Method: "POST", Path: "/apps/upload", Tag: "apps", Role: op.Admin,
 		Summary: "Upload an app or a new version of one",
 		Description: "Send the file as the raw request body (filename query parameter for its name), or give source_url. " +
-			"Accepted today: iPhone and iPad apps (.ipa) signed for Enterprise (in-house) or Ad Hoc distribution; App Store and TestFlight builds cannot be installed by MDM and are refused. " +
-			"Forest reads the bundle identifier and version from the file. The first upload of an identifier creates the app; later uploads add versions, and every device whose policies list the app moves to the newest version unless a policy pins one."},
+			"Accepted: iPhone and iPad apps (.ipa) signed for Enterprise (in-house) or Ad Hoc distribution; App Store and TestFlight builds cannot be installed by MDM and are refused. " +
+			"Android apps (.apk), signed, installed by the Forest agent on Android devices it manages as device owner; app bundles (.aab), split and test-only APKs are refused, and a new version must be signed with the same certificate as the previous one. " +
+			"Forest reads the bundle identifier or package name and the version from the file. The first upload of an identifier creates the app; later uploads add versions, and every device whose policies list the app moves to the newest version unless a policy pins one."},
 		func(ctx context.Context, in uploadIn) (uploadOut, error) {
 			var body io.Reader
 			name := ""

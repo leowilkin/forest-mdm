@@ -3,13 +3,14 @@ package core
 // App kinds: the file format an app in the library was uploaded as.
 const (
 	AppKindIPA = "ipa" // iPhone and iPad app, signed for in-house or ad-hoc distribution
+	AppKindAPK = "apk" // Android app, installed by the Forest agent on devices it manages as device owner
 )
 
 // App is an app in Forest's library: uploaded once, installed on devices by
 // policies that list it, and updated whenever a newer version is uploaded.
 type App struct {
 	ID         string     `json:"id"`
-	Kind       string     `json:"kind" jsonschema:"file format: ipa"`
+	Kind       string     `json:"kind" jsonschema:"file format: ipa or apk"`
 	Identifier string     `json:"identifier" jsonschema:"bundle identifier (Apple) or package name (Android)"`
 	Name       string     `json:"name"`
 	Platforms  []Platform `json:"platforms" jsonschema:"platforms the app runs on"`
@@ -25,10 +26,10 @@ type App struct {
 type AppVersion struct {
 	ID        string      `json:"id"`
 	AppID     string      `json:"app_id"`
-	Version   string      `json:"version" jsonschema:"the version people see (CFBundleShortVersionString)"`
-	Build     string      `json:"build,omitempty" jsonschema:"the build number (CFBundleVersion)"`
+	Version   string      `json:"version" jsonschema:"the version people see (CFBundleShortVersionString, versionName)"`
+	Build     string      `json:"build,omitempty" jsonschema:"the build number (CFBundleVersion, versionCode)"`
 	Label     string      `json:"label" jsonschema:"version and build as devices report them, e.g. 1.2 (34)"`
-	MinOS     string      `json:"min_os,omitempty" jsonschema:"oldest OS version the app supports"`
+	MinOS     string      `json:"min_os,omitempty" jsonschema:"oldest OS version the app supports; for Android the API level (minSdkVersion)"`
 	FileName  string      `json:"file_name"`
 	Size      int64       `json:"size" jsonschema:"bytes"`
 	SHA256    string      `json:"sha256"`
@@ -37,13 +38,16 @@ type AppVersion struct {
 }
 
 // AppSigning is what the provisioning profile inside an iOS app says about
-// who may install it.
+// who may install it, or which certificate signed an Android app.
 type AppSigning struct {
-	Distribution string `json:"distribution" jsonschema:"enterprise (any device) or ad_hoc / development (only the devices listed in the profile)"`
+	Distribution string `json:"distribution" jsonschema:"iOS: enterprise (any device) or ad_hoc / development (only the devices listed in the profile). Android: release, or debug for a build signed with the Android debug key"`
 	Team         string `json:"team,omitempty"`
 	TeamID       string `json:"team_id,omitempty"`
 	ProfileName  string `json:"profile_name,omitempty"`
-	ExpiresAt    Time   `json:"expires_at" jsonschema:"after this the app no longer opens on devices; upload a re-signed build before then"`
+	ExpiresAt    Time   `json:"expires_at,omitzero" jsonschema:"iOS: after this the app no longer opens on devices; upload a re-signed build before then"`
+	// CertSHA256 is the SHA-256 of an Android app's signing certificate.
+	// Android installs an update only when it is signed with the same one.
+	CertSHA256 string `json:"cert_sha256,omitempty" jsonschema:"Android: SHA-256 of the signing certificate, in hex"`
 	// Devices lists the UDIDs an ad-hoc or development profile allows. Empty for enterprise.
 	Devices []string `json:"devices,omitempty"`
 }

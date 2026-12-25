@@ -28,6 +28,8 @@ internal/api/          HTTP server: REST binding, OpenAPI, MCP, core operations,
 internal/channel/      one package per channel: agent, apple, windows, android
 internal/agentd/       the agent program itself (collectors, executor, service install);
                        docs/agent.md describes what it does and its protocol
+android/               the Forest agent for Android: a device-owner app speaking the
+                       agent protocol (docs/android.md); Kotlin, no dependencies
 internal/webui/        embeds the built console (web/ -> internal/webui/dist)
 web/                   the console (React + TypeScript + Vite)
 deploy/                compose files, Helm chart, plain Kubernetes manifest

@@ -414,6 +414,7 @@ HTTPS to your server. The types are in `internal/agentd/wire`.
 | `GET /agent/v1/download/{os}/{arch}` | the agent program (`linux`, `darwin`, `windows`; `amd64`, `arm64`) |
 | `GET /agent/v1/download/{os}/{arch}/sha256` | its SHA-256, in `sha256sum` format |
 | `GET /agent/install.sh`, `GET /agent/install.ps1` | the installers, with this server's address filled in |
+| `GET /agent/android.apk` | the Android agent, for QR provisioning ([android.md](android.md)) |
 
 Every request but enroll and the downloads carries `Authorization: Bearer
 <secret>` and `X-Forest-Install: <install id>`. The server stores only a hash
@@ -440,6 +441,13 @@ then enrolls once under a new install id, as a new device, and says in one
 line that the old record stays until an administrator removes or merges it.
 It does not try again after that. Any other refusal, such as a link that was
 made for one device and has been used, is printed as the server worded it.
+
+**Android.** The Android agent enrolls with platform `android` and uses the
+same requests. Its check-in answers also carry `apps`, the complete list of
+library apps the device should have (package, version code, download URL,
+SHA-256), sent together with the policies whenever the policy hash changes;
+the hash covers both. Its check-ins carry `apps` reports: `installing`,
+`installed` or `failed` with a reason, per app and version.
 
 **Checking in.** A check-in carries whatever is ready: facts, the software
 list, command results, policy results, and the hash of the policy set the

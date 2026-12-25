@@ -3,7 +3,12 @@
 // HTTPS, reports inventory, runs commands and enforces policy. It is the only
 // channel for Linux and complements native MDM on macOS and Windows.
 //
-// The agent itself is internal/agentd; the JSON both sides exchange is
+// The same protocol serves the Forest Android agent (android/ in the
+// repository), an app that becomes device owner through QR provisioning and
+// installs library apps without Google Play. android.go holds what is
+// particular to it.
+//
+// The computer agent is internal/agentd; the JSON both sides exchange is
 // internal/agentd/wire. docs/agent.md describes the protocol.
 package agent
 
@@ -43,6 +48,8 @@ type Channel struct {
 
 	// claims keeps two check-ins of one device from claiming at once.
 	claims [64]sync.Mutex
+
+	android androidBuild // the Android agent's APK, read once per file change
 }
 
 type fileHash struct {
@@ -55,11 +62,14 @@ func New() *Channel { return &Channel{hashes: map[string]fileHash{}} }
 
 var computers = []core.Platform{core.Linux, core.MacOS, core.Windows}
 
+// platforms are the platforms that may enroll: the computers and Android.
+var platforms = []core.Platform{core.Linux, core.MacOS, core.Windows, core.Android}
+
 func (c *Channel) Info() app.ChannelInfo {
 	cmds := []string{core.CmdRefresh, core.CmdRunScript, core.CmdRestart, core.CmdShutdown, core.CmdLock, core.CmdMessage, core.CmdUnenroll}
 	info := app.ChannelInfo{ID: ID, Name: "Forest agent",
-		Description: "A small program for Linux, macOS and Windows computers. Reports inventory, runs scripts and commands, checks settings and enforces the ones it safely can.",
-		Platforms:   computers, Commands: map[core.Platform][]string{}, Settings: map[core.Platform][]string{},
+		Description: "A small program for Linux, macOS and Windows computers. Reports inventory, runs scripts and commands, checks settings and enforces the ones it safely can. On Android, an app that manages a factory-reset device as its device owner, without Google: it installs apps from the Forest library, keeps them updated and can lock the device to one app.",
+		Platforms:   platforms, Commands: map[core.Platform][]string{}, Settings: map[core.Platform][]string{},
 		Notes: []string{
 			"Scripts run as root on Linux and macOS and as SYSTEM on Windows. A policy script runs once per version of its text; one that fails is tried again an hour later, three times in all, and then left until its text changes. A script with an interval runs again every interval whether it succeeded or not.",
 			"Linux firewall: the agent turns on ufw or firewalld only when it can read from the system which port SSH uses and then sees SSH allowed in the rules in force; the ports in use stay open. If it cannot establish that, or only nftables or iptables is there, it leaves the firewall alone and reports what it found.",
@@ -70,9 +80,11 @@ func (c *Channel) Info() app.ChannelInfo {
 			"Checked and reported, never changed: disk encryption (LUKS, FileVault, BitLocker) on every platform, and password rules on Linux and Windows. The agent does not check password rules on macOS; use Apple management for those.",
 			"When a policy goes away the agent puts back what it changed and keeps a note of anything it could not put back, to try again. It never turns a firewall off and cannot erase a computer. On macOS and Windows, add native management for wipe and for settings the system only accepts from an MDM.",
 		}}
+	info.Notes = append(info.Notes, androidNotes...)
 	for _, p := range computers {
 		info.Commands[p], info.Settings[p] = cmds, wire.Settings(p)
 	}
+	info.Commands[core.Android], info.Settings[core.Android] = androidCommands, wire.Settings(core.Android)
 	return info
 }
 
@@ -88,6 +100,7 @@ func (c *Channel) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /agent/v1/download/{os}/{arch}/sha256", c.handleDownloadSum)
 	mux.HandleFunc("GET /agent/install.sh", c.handleInstallSh)
 	mux.HandleFunc("GET /agent/install.ps1", c.handleInstallPs1)
+	mux.HandleFunc("GET "+androidPath, c.handleAndroidDownload)
 }
 
 func (c *Channel) Ready(ctx context.Context) bool { return c.a.PublicURL(ctx) != "" }
@@ -164,6 +177,11 @@ func (c *Channel) Guide(ctx context.Context) (*app.Guide, error) {
 		}
 		downloads.Blocks = append(downloads.Blocks, app.Status(b.Label, ok, buildName(b.OS, b.Arch)))
 	}
+	if _, _, err := c.androidAgent(); err == nil {
+		downloads.Blocks = append(downloads.Blocks, app.Status("Android agent", true, AndroidAPK))
+	} else {
+		downloads.Blocks = append(downloads.Blocks, app.Status("Android agent", false, err.Error()+". Build it with `make android`; without it, enrollment links offer no Android method."))
+	}
 	downloads.State = stepState(have > 0)
 	switch {
 	case have == 0:
@@ -235,7 +253,7 @@ func (c *Channel) Enrollment(ctx context.Context, tok *core.EnrollmentToken) ([]
 	unix := unixInstallCommand(base, tok.Secret)
 	win := windowsInstallCommand(base, tok.Secret)
 	again := app.Text("Running the command again later upgrades the agent and keeps this computer's record.")
-	return []app.EnrollmentMethod{
+	methods := []app.EnrollmentMethod{
 		{ID: "agent-linux", Channel: ID, Platforms: []core.Platform{core.Linux}, Title: "Install the Forest agent",
 			Summary: "Run one command in a terminal.", Blocks: []app.Block{
 				app.Text("Open a terminal on the computer and run:"), app.Copy("Install command", unix),
@@ -247,7 +265,11 @@ func (c *Channel) Enrollment(ctx context.Context, tok *core.EnrollmentToken) ([]
 		{ID: "agent-windows", Channel: ID, Platforms: []core.Platform{core.Windows}, Title: "Install the Forest agent",
 			Summary: "Run one command in PowerShell as administrator. Works on every edition, including Home.", Blocks: []app.Block{
 				app.Text("Right-click **Start**, choose **Terminal (Admin)** and run:"), app.Copy("Install command", win), again}},
-	}, nil
+	}
+	if m := c.androidEnrollment(base, tok); m != nil {
+		methods = append(methods, *m)
+	}
+	return methods, nil
 }
 
 // ---- protocol ----
@@ -300,8 +322,8 @@ func (c *Channel) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, maxEnrollBody, &req) {
 		return
 	}
-	if req.InstallID == "" || !contains(computers, req.Platform) {
-		fail(w, 400, "bad_request", "install_id and a platform of linux, macos or windows are required")
+	if req.InstallID == "" || !contains(platforms, req.Platform) {
+		fail(w, 400, "bad_request", "install_id and a platform of linux, macos, windows or android are required")
 		return
 	}
 	tok, err := c.a.Store.EnrollmentTokenBySecret(r.Context(), req.Token)
@@ -451,6 +473,9 @@ func (c *Channel) storeReports(ctx context.Context, link *core.DeviceChannel, re
 			return false, fmt.Errorf("report policy: %w", err)
 		}
 	}
+	if err := c.storeAppReports(ctx, deviceID, req.Apps); err != nil {
+		return false, err
+	}
 	if req.Software != nil {
 		if err := c.a.Store.ReplaceSoftware(ctx, deviceID, req.Software); err != nil {
 			return false, fmt.Errorf("software: %w", err)
@@ -499,14 +524,14 @@ func (c *Channel) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	resp, err := c.work(ctx, deviceID, req.PolicyHash, true)
 	// Long poll: nothing to do yet, so wait for a wake-up, checking the
 	// database now and then in case another replica queued the work.
-	if wait := min(req.WaitSeconds, wire.MaxWaitSeconds); err == nil && wait > 0 && len(resp.Commands) == 0 && resp.Policies == nil {
+	if wait := min(req.WaitSeconds, wire.MaxWaitSeconds); err == nil && wait > 0 && len(resp.Commands) == 0 && resp.Policies == nil && resp.Apps == nil {
 		deadline := time.Now().Add(time.Duration(wait) * time.Second)
 		for time.Now().Before(deadline) {
 			c.a.WaitWake(ctx, deviceID, min(5*time.Second, time.Until(deadline)))
 			if ctx.Err() != nil {
 				return // the agent hung up: claim nothing for it
 			}
-			if resp, err = c.work(ctx, deviceID, req.PolicyHash, false); err != nil || len(resp.Commands) > 0 || resp.Policies != nil {
+			if resp, err = c.work(ctx, deviceID, req.PolicyHash, false); err != nil || len(resp.Commands) > 0 || resp.Policies != nil || resp.Apps != nil {
 				break
 			}
 		}
@@ -547,11 +572,24 @@ func (c *Channel) work(ctx context.Context, deviceID, policyHash string, reportO
 		pols = append(pols, p)
 	}
 	b, _ := json.Marshal(pols)
-	resp.PolicyHash = app.HashSecret(string(b))[:16]
+	apps, err := c.androidApps(ctx, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	hashed := b
+	if apps != nil {
+		// Android: a new app version changes the hash as a policy change does.
+		ab, _ := json.Marshal(apps)
+		hashed = append(append(append([]byte{}, b...), '\n'), ab...)
+	}
+	resp.PolicyHash = app.HashSecret(string(hashed))[:16]
 	budget := wire.MaxResponseBytes - 4096
 	if resp.PolicyHash != policyHash {
 		resp.Policies = &pols
-		budget -= len(b)
+		budget -= len(hashed)
+		if apps != nil {
+			resp.Apps = &apps
+		}
 	}
 	if resp.Commands, err = c.claim(ctx, deviceID, budget); err != nil {
 		return nil, err

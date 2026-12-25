@@ -1,4 +1,4 @@
-// The app library: upload iPhone and iPad apps, see their versions, and see
+// The app library: upload iPhone, iPad and Android apps, see their versions, and see
 // which devices have which version.
 import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
@@ -28,6 +28,8 @@ const DISTRIBUTION: Record<string, string> = {
   enterprise: "Enterprise (in-house): installs on any device",
   ad_hoc: "Ad Hoc: installs only on the devices in its profile",
   development: "Development: installs only on the devices in its profile",
+  release: "Release key",
+  debug: "Android debug key: fine for testing",
 };
 
 /** Sends a file as the raw request body, reporting progress, the way apps.upload expects it. */
@@ -86,7 +88,7 @@ function UploadButton({ label = "Upload an app", variant = "primary" }: { label?
 
   return (
     <>
-      <input ref={input} type="file" accept=".ipa" hidden onChange={(e) => void pick(e)} aria-label="App file" />
+      <input ref={input} type="file" accept=".ipa,.apk" hidden onChange={(e) => void pick(e)} aria-label="App file" />
       <Button variant={variant} icon="upload" blocked={can("admin")} busy={progress !== null} onClick={() => input.current?.click()}>
         {label}
       </Button>
@@ -117,7 +119,7 @@ export function AppsPage() {
   const items = apps.data?.items ?? [];
   return (
     <>
-      <PageHeader title="Apps" lead="Upload your own iPhone and iPad apps, put them on devices with a policy, and Forest keeps every device on the newest version." actions={<UploadButton />} />
+      <PageHeader title="Apps" lead="Upload your own iPhone, iPad and Android apps, put them on devices with a policy, and Forest keeps every device on the newest version." actions={<UploadButton />} />
       {apps.isPending ? (
         <Loading label="Loading apps" />
       ) : apps.isError ? (
@@ -126,6 +128,9 @@ export function AppsPage() {
         <EmptyState icon="box" title="No apps in the library yet" actions={<UploadButton label="Upload the first app" />}>
           <p>
             Upload an <strong>.ipa</strong> exported from Xcode with <strong>Enterprise (in-house)</strong> or <strong>Ad Hoc</strong> distribution. Apple does not let MDM install App Store or TestFlight builds from a file, so Forest refuses those and says why.
+          </p>
+          <p>
+            Or upload a signed Android <strong>.apk</strong>. It installs on Android devices enrolled with the Forest agent, which installs every new version silently.
           </p>
           <p>Then add the app to a policy under Apps, or as the kiosk app for single-app mode.</p>
         </EmptyState>
@@ -268,18 +273,36 @@ export function AppPage() {
       />
       <div className="stack">
         <Card title="Newest version">
-          <Facts
-            rows={[
-              ["Version", <>{latest?.label ?? "None"} {signingNote(latest)}</>],
-              ["Runs on", platformList(arr(app.platforms) as Platform[])],
-              ["Needs at least", latest?.min_os ? `iOS ${latest.min_os}` : "Not stated"],
-              ["Signed for", latest?.signing ? (DISTRIBUTION[latest.signing.distribution] ?? latest.signing.distribution) : "Unknown"],
-              ["Signed by", latest?.signing?.team ? `${latest.signing.team}${latest.signing.team_id ? ` (${latest.signing.team_id})` : ""}` : "Unknown"],
-              ["Profile expires", latest?.signing?.expires_at ? formatDate(latest.signing.expires_at) : "Unknown"],
-              ["Devices in profile", latest?.signing?.devices?.length ? plural(latest.signing.devices.length, "device") : "Any device"],
-            ]}
-          />
-          <p className="muted">After the profile expires the app stops opening on devices. Upload a build signed with a renewed profile before then; Forest moves devices to it.</p>
+          {app.kind === "apk" ? (
+            <>
+              <Facts
+                rows={[
+                  ["Version", latest?.label ?? "None"],
+                  ["Package", app.identifier],
+                  ["Needs at least", latest?.min_os ? `Android API level ${latest.min_os}` : "Not stated"],
+                  ["Signed with", latest?.signing ? (DISTRIBUTION[latest.signing.distribution] ?? latest.signing.distribution) : "Unknown"],
+                  ["Signed by", latest?.signing?.team || "Unknown"],
+                  ["Certificate SHA-256", latest?.signing?.cert_sha256 ? <code className="mono">{latest.signing.cert_sha256}</code> : "Unknown"],
+                ]}
+              />
+              <p className="muted">Android installs an update only when it is signed with the same certificate, so Forest refuses uploads signed with another one. Installs on Android devices enrolled with the Forest agent.</p>
+            </>
+          ) : (
+            <>
+              <Facts
+                rows={[
+                  ["Version", <>{latest?.label ?? "None"} {signingNote(latest)}</>],
+                  ["Runs on", platformList(arr(app.platforms) as Platform[])],
+                  ["Needs at least", latest?.min_os ? `iOS ${latest.min_os}` : "Not stated"],
+                  ["Signed for", latest?.signing ? (DISTRIBUTION[latest.signing.distribution] ?? latest.signing.distribution) : "Unknown"],
+                  ["Signed by", latest?.signing?.team ? `${latest.signing.team}${latest.signing.team_id ? ` (${latest.signing.team_id})` : ""}` : "Unknown"],
+                  ["Profile expires", latest?.signing?.expires_at ? formatDate(latest.signing.expires_at) : "Unknown"],
+                  ["Devices in profile", latest?.signing?.devices?.length ? plural(latest.signing.devices.length, "device") : "Any device"],
+                ]}
+              />
+              <p className="muted">After the profile expires the app stops opening on devices. Upload a build signed with a renewed profile before then; Forest moves devices to it.</p>
+            </>
+          )}
         </Card>
         <Card title="Devices" flush>
           <Installs app={app} />

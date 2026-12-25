@@ -88,6 +88,9 @@ type CheckinRequest struct {
 	Software []core.Software `json:"software"`
 	Results  []CommandResult `json:"results,omitempty"`
 	Policies []PolicyReport  `json:"policies,omitempty"`
+	// Apps reports where the device stands with library apps it was given.
+	// Only agents that install apps (Android) send it.
+	Apps []AppReport `json:"apps,omitempty"`
 	// PolicyHash is the hash the agent last received; the server sends
 	// policies again only when the desired set differs.
 	PolicyHash string `json:"policy_hash,omitempty"`
@@ -114,13 +117,25 @@ type PolicyReport struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
+// AppReport is where a device stands with one library app.
+type AppReport struct {
+	ID        string `json:"id"`         // library app id
+	VersionID string `json:"version_id"` // the version the report is about
+	Status    string `json:"status"`     // core.AppInstalling, core.AppInstalled or core.AppFailed
+	Detail    string `json:"detail,omitempty"`
+}
+
 type CheckinResponse struct {
 	Commands []Command `json:"commands"`
 	// Policies is the full desired set, present only when PolicyHash changed.
 	// A present but empty list means "remove everything you enforced".
-	Policies        *[]Policy `json:"policies,omitempty"`
-	PolicyHash      string    `json:"policy_hash"`
-	IntervalSeconds int       `json:"interval_seconds"` // how long to wait before the next check-in when the server did not hold this one open
+	Policies *[]Policy `json:"policies,omitempty"`
+	// Apps is the full set of library apps the device should have, sent with
+	// Policies (PolicyHash covers both) and only to agents that install apps.
+	// An app that leaves the set is left installed.
+	Apps            *[]App `json:"apps,omitempty"`
+	PolicyHash      string `json:"policy_hash"`
+	IntervalSeconds int    `json:"interval_seconds"` // how long to wait before the next check-in when the server did not hold this one open
 }
 
 type Command struct {
@@ -136,6 +151,22 @@ type Policy struct {
 	Priority int             `json:"priority"`
 	Settings []string        `json:"settings"` // the setting keys the agent is expected to handle
 	Spec     core.PolicySpec `json:"spec"`
+}
+
+// App is a library app the device should have, at the version it should have.
+type App struct {
+	ID          string `json:"id"` // library app id
+	Package     string `json:"package"`
+	Name        string `json:"name"`
+	VersionID   string `json:"version_id"`
+	Version     string `json:"version"`      // versionName
+	VersionCode int64  `json:"version_code"` // what Android compares
+	MinSDK      int    `json:"min_sdk,omitempty"`
+	URL         string `json:"url"` // download address; needs no credentials
+	SHA256      string `json:"sha256"`
+	Size        int64  `json:"size"`
+	// CertSHA256 is the SHA-256 of the signing certificate, in hex.
+	CertSHA256 string `json:"cert_sha256,omitempty"`
 }
 
 // StatusResponse answers GET /agent/v1/status: the agent's credentials are valid.
@@ -162,6 +193,12 @@ func Settings(p core.Platform) []string {
 		// No passcode: macOS only accepts password rules from an MDM
 		// profile, and the agent has no honest way to check them.
 		return []string{"scripts", "firewall", "os_updates", "screen_lock", "disk_encryption"}
+	case core.Android:
+		// The Forest Android agent, as device owner.
+		return []string{"apps", "kiosk", "passcode", "screen_lock", "os_updates",
+			"restrictions.camera", "restrictions.screenshots", "restrictions.factory_reset", "restrictions.add_accounts",
+			"restrictions.usb_storage", "restrictions.unknown_sources", "restrictions.developer_options",
+			"restrictions.bluetooth", "restrictions.tethering"}
 	}
 	return nil
 }
