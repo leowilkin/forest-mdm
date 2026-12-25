@@ -4,6 +4,26 @@
  */
 
 export interface paths {
+    "/android/companion": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the companion app that installs library apps
+         * @description Google installs only Google Play apps on Android Enterprise devices. APKs from Forest's app library reach them through the Forest companion app: publish it once as a private app in managed Google Play for your enterprise, then enter its package name here. Devices whose policies list library apps then get the companion app with Android's COMPANION_APP role, and it downloads each APK from Forest and installs it as a custom app. This works on fully managed devices only, not on work profiles. Empty stops using the companion: library apps are then reported as failed.
+         */
+        put: operations["android.companion.set"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/android/enterprise": {
         parameters: {
             query?: never;
@@ -1245,6 +1265,99 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    "android.companion.set": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description package name of the Forest companion app as published in managed Google Play, e.g. se.alphabeti.forest.companion; empty to stop using it */
+                    package: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description true when a key is uploaded and an enterprise is connected, so devices can enroll */
+                        ready: boolean;
+                        /** @description the Google Cloud project the uploaded key belongs to */
+                        project_id?: string;
+                        /** @description address of the service account Forest signs in to Google as */
+                        service_account?: string;
+                        /** @description result of a live call to Google with the key; null when no key is uploaded */
+                        key_works: null | boolean;
+                        /** @description what to fix when key_works is false */
+                        key_problem?: string;
+                        /** @description the connected Android Enterprise, e.g. enterprises/LC0123abcd */
+                        enterprise?: string;
+                        enterprise_display_name?: string;
+                        /** @description enterprises that already exist in the project and can be connected with android.enterprise.adopt */
+                        available_enterprises: null | {
+                            /** @description Google's identifier, e.g. enterprises/LC0123abcd */
+                            name: string;
+                            display_name?: string;
+                        }[];
+                        /** @description a signup link was created and Google has not sent the administrator back yet */
+                        signup_pending: boolean;
+                        /** @description devices currently managed through this channel */
+                        devices: number;
+                        /**
+                         * Format: date-time
+                         * @description when the device list was last read from Google
+                         */
+                        last_sync_at: null | string;
+                        last_sync_problem?: string;
+                        /** @description devices in the enterprise that Forest neither enrolled nor removed, because its records cannot prove whether their enrollment link was valid when they enrolled; settle each with android.devices.accept or android.devices.remove */
+                        held_devices: null | {
+                            /** @description Google's id for the device; pass it to android.devices.accept or android.devices.remove */
+                            id: string;
+                            name: string;
+                            serial?: string;
+                            /** @description DEVICE_OWNER (fully managed) or PROFILE_OWNER (work profile), as Google reports it */
+                            mode?: string;
+                            /** @description COMPANY_OWNED or PERSONALLY_OWNED, as Google reports it */
+                            ownership?: string;
+                            enrolled_at?: string;
+                            reason: string;
+                            /** @description true unless Google reports a personally owned device with a work profile. android.devices.remove then needs erase=true, because removing the device can erase all of it */
+                            needs_erase: boolean;
+                        }[];
+                        /** @description package of the Forest companion app that installs library APKs; empty until set with android.companion.set */
+                        companion_package?: string;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
     "android.enterprise.unbind": {
         parameters: {
             query?: {
@@ -1360,6 +1473,8 @@ export interface operations {
                             /** @description true unless Google reports a personally owned device with a work profile. android.devices.remove then needs erase=true, because removing the device can erase all of it */
                             needs_erase: boolean;
                         }[];
+                        /** @description package of the Forest companion app that installs library APKs; empty until set with android.companion.set */
+                        companion_package?: string;
                     };
                 };
             };
@@ -1451,6 +1566,8 @@ export interface operations {
                             /** @description true unless Google reports a personally owned device with a work profile. android.devices.remove then needs erase=true, because removing the device can erase all of it */
                             needs_erase: boolean;
                         }[];
+                        /** @description package of the Forest companion app that installs library APKs; empty until set with android.companion.set */
+                        companion_package?: string;
                     };
                 };
             };
@@ -1689,6 +1806,8 @@ export interface operations {
                             /** @description true unless Google reports a personally owned device with a work profile. android.devices.remove then needs erase=true, because removing the device can erase all of it */
                             needs_erase: boolean;
                         }[];
+                        /** @description package of the Forest companion app that installs library APKs; empty until set with android.companion.set */
+                        companion_package?: string;
                     };
                 };
             };
@@ -1810,6 +1929,8 @@ export interface operations {
                             /** @description true unless Google reports a personally owned device with a work profile. android.devices.remove then needs erase=true, because removing the device can erase all of it */
                             needs_erase: boolean;
                         }[];
+                        /** @description package of the Forest companion app that installs library APKs; empty until set with android.companion.set */
+                        companion_package?: string;
                     };
                 };
             };

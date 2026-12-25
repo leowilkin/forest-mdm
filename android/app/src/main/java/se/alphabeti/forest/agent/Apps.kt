@@ -7,6 +7,7 @@ import android.content.pm.PackageInstaller
 import android.os.Build
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -100,7 +101,9 @@ object Apps {
         val dir = File(context.cacheDir, "apps").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
         val file = File(dir, a.getString("version_id") + ".apk")
-        val conn = URL(a.getString("url")).openConnection() as HttpURLConnection
+        val url = URL(a.getString("url"))
+        if (!BuildConfig.DEBUG && url.protocol != "https") throw IOException("the download link must start with https:// (this build does not use plain HTTP)")
+        val conn = url.openConnection() as HttpURLConnection
         conn.connectTimeout = 20_000
         conn.readTimeout = 60_000
         try {

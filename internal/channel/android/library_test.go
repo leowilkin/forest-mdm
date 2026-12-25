@@ -75,6 +75,14 @@ func TestLibraryApps(t *testing.T) {
 	h.sync()
 	dev := h.devices()[0]
 	pn := policyOf(dev.ID)
+	workName := h.phone("dev2", obj{"managementMode": "PROFILE_OWNER", "ownership": "PERSONALLY_OWNED"})
+	h.sync()
+	var work deviceView
+	for _, d := range h.devices() {
+		if d.ID != dev.ID {
+			work = d
+		}
+	}
 
 	signer := testapk.NewSigner("Example Release")
 	build := func(code int, version string) []byte {
@@ -143,6 +151,19 @@ func TestLibraryApps(t *testing.T) {
 	}
 	if b, code := fetch(t, q.URL); code != 200 || len(b) != int(v1.Version.Size) {
 		t.Fatalf("download from the companion configuration: %d, %d bytes", code, len(b))
+	}
+
+	// A work profile gets no custom apps, and says why.
+	if p := h.g.policy(policyOf(work.ID)); appEntry(p, "test.example.kiosk") != nil || appEntry(p, "test.example.companion") != nil {
+		t.Fatalf("a work profile got custom apps: %v", p["applications"])
+	}
+	h.g.applies(workName)
+	h.sync()
+	if i := h.installs(v1.App.ID)[work.ID]; i.Status != core.AppFailed || !strings.Contains(i.Detail, "work profile") {
+		t.Fatalf("work profile install: %+v", i)
+	}
+	if s := h.policyStatus(pol.ID)[work.ID]; s.Status != core.PolicyFailed || !strings.Contains(s.Detail, "fully managed") {
+		t.Fatalf("work profile policy: %+v", s)
 	}
 
 	// The kiosk waits for the app; the app is being installed.

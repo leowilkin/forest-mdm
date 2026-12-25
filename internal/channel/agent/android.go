@@ -132,7 +132,7 @@ func (c *Channel) androidEnrollment(base string, tok *core.EnrollmentToken) *app
 		app.Text("Android 7 and newer. A device that is already set up cannot be enrolled this way: Android lets an app become device owner only during first setup."),
 	}
 	if strings.HasPrefix(base, "http://") {
-		m.Blocks = append(m.Blocks, app.Note("warning", "This server's address is not encrypted (`http://`). The enrollment token and everything the agent sends would cross the network in the clear, and some Android versions refuse to download the agent over plain HTTP during setup. Put Forest behind HTTPS before enrolling devices outside a test network."))
+		m.Blocks = append(m.Blocks, app.Note("warning", "This server's address is not encrypted (`http://`). A release build of the Forest agent for Android only talks HTTPS, so devices set up from this code will not reach the server; only a debug build of the agent accepts plain HTTP, for test networks. Put Forest behind HTTPS before enrolling devices."))
 	}
 	return m
 }

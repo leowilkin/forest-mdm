@@ -10,7 +10,7 @@ What works today:
 |---|---|---|---|
 | iPhone, iPad | `.ipa` | Apple MDM `InstallApplication` with a manifest Forest serves | Supported |
 | Android | `.apk` | The Forest agent for Android, as device owner (no Google needed) | Supported |
-| Android | `.apk` | A companion app beside Google's Android Device Policy | Planned |
+| Android | `.apk` | The Forest companion app beside Google's Android Device Policy (Android Enterprise, fully managed) | Supported |
 | Mac | `.pkg`, `.dmg` | Apple MDM for signed `.pkg`, the Forest agent for `.dmg` | Planned |
 
 ## iPhone and iPad apps
@@ -110,11 +110,14 @@ Upload a build signed with a renewed profile before then.
 
 ## Android apps
 
-Android devices get library apps through the Forest agent for Android, an app
-that becomes the device owner when a factory-reset device scans Forest's QR
-code. See [android.md](android.md) for enrolling. Devices managed through
-Android Enterprise (Google's Android Management API) cannot install library
-apps yet.
+Android devices get library apps in one of two ways:
+
+- through the Forest agent for Android, an app that becomes the device owner
+  when a factory-reset device scans Forest's QR code. It needs no Google
+  services. See [android.md](android.md);
+- on devices managed through Android Enterprise (Google's Android Management
+  API), through the Forest companion app. See
+  [Android Enterprise devices](#android-enterprise-devices) below.
 
 ### What Forest accepts
 
@@ -161,6 +164,62 @@ off returns the device to its normal home screen.
 
 As on iOS, taking an app out of a policy leaves it installed, and an agent
 that is unenrolled leaves the apps it installed.
+
+### Android Enterprise devices
+
+Google installs only Google Play apps on devices it manages, never an APK
+from a URL. For anything else Google offers custom apps: the app goes into
+the device's policy as a `CUSTOM` app, and an app of yours holding Android's
+`COMPANION_APP` role hands the APK to Google's Android Device Policy through
+Google's AMAPI SDK. The Forest companion app is that app.
+
+Set it up once:
+
+1. Build it: `make android-companion` writes
+   `bin/forest-companion-android.apk`. Sign it with your own key
+   (`FOREST_COMPANION_KEYSTORE`, `FOREST_COMPANION_KEYSTORE_PASSWORD`,
+   `FOREST_COMPANION_KEY_ALIAS`, `FOREST_COMPANION_KEY_PASSWORD`) and keep the
+   key: managed Google Play only accepts later uploads signed with it.
+2. Publish it as a private app for your enterprise in managed Google Play
+   (the Play console's private app upload, or managed Google Play in your
+   EMM settings). Only your enterprise sees it.
+3. Enter its package name in Forest (`android.companion.set`; the default
+   build is `se.alphabeti.forest.companion`).
+
+From then on, a policy that lists a library APK under **Required apps** or
+**Kiosk mode** puts it into the device's Android policy as a custom app with
+its signing certificate, and force-installs the companion app with the
+`COMPANION_APP` role. The companion reads the list of apps from its managed
+configuration, which Forest writes into the same policy: package, version
+code, a download link to Forest, size and SHA-256. It downloads each missing
+or older app, checks it, and asks Android Device Policy to install it.
+
+What to know:
+
+- It works on **fully managed** devices only. Google does not offer custom
+  apps on work profiles, so a library app on a work profile device stays
+  uninstalled and is reported as failed.
+- Devices download from Forest's public URL, which must be HTTPS: the
+  release build of the companion refuses plain HTTP.
+- Forest learns the outcome from Google's app reports, about once a minute:
+  **installing**, then **installed** once the device reports the version
+  code it should have, or **failed** with Google's reason. The companion's
+  own screen ("Forest apps" on the device) shows each app's last attempt.
+  Failed installs are retried after 15 minutes, then less often, up to every
+  six hours.
+- A new upload changes the managed configuration, and the companion installs
+  it. Android never installs an older build over a newer one: pinning an
+  older version than the device has is reported as failed.
+- As the single kiosk app, a library app is pinned with Google's `KIOSK`
+  role. Google accepts that role for a custom app only once it is installed,
+  so the kiosk starts after the first install, and the policy shows as
+  pending until then.
+- Removing an app from every policy takes it out of the device's Android
+  policy. Google documents that such an app is uninstalled unless the
+  device's Play Store mode allows apps that are not listed (set
+  `restrictions.app_store` to true to keep it).
+- The companion uses Google's AMAPI SDK, which brings Google Play services
+  libraries and Google's data transport library with it.
 
 ## Storage
 

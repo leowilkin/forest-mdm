@@ -29,7 +29,8 @@ var packageName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-
 
 // library collects the library APKs the device's desired policies list.
 func (c *Channel) library(ctx context.Context, deviceID string, st *linkState) (library, error) {
-	lib := library{Apps: map[string]customApp{}, Installed: st.Installed, Companion: c.a.Setting(ctx, setCompanion)}
+	lib := library{Apps: map[string]customApp{}, Installed: st.Installed, Companion: c.a.Setting(ctx, setCompanion),
+		WorkProfile: st.Mode == "PROFILE_OWNER"}
 	targets, err := c.a.DesiredApps(ctx, deviceID, ID)
 	if err != nil {
 		return lib, err
@@ -58,6 +59,8 @@ func (c *Channel) reportApps(ctx context.Context, deviceID string, lib library, 
 		status, detail := core.AppInstalling, "waiting for the Forest companion app to install it"
 		have, installed := st.Installed[ca.Package]
 		switch {
+		case lib.WorkProfile:
+			status, detail = core.AppFailed, "this device is managed through a work profile; Google installs apps from outside Google Play only on fully managed devices"
 		case lib.Companion == "":
 			status, detail = core.AppFailed, "the Forest companion app is not set up; enter its package name in Forest's Android settings"
 		case installed && have == ca.VersionCode:

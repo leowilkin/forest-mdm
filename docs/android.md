@@ -47,9 +47,10 @@ A device that is already set up cannot be enrolled this way. Android lets an
 app become device owner only during first setup.
 
 The QR code holds the server address and the enrollment token. Treat a
-printed code like the token itself. Use an HTTPS address: over plain HTTP
-the token and everything the agent reports cross the network in the clear,
-and some Android versions refuse to download the agent during setup.
+printed code like the token itself. The server needs an HTTPS address: a
+release build of the agent refuses plain HTTP, both for check-ins and for
+app downloads. Only a debug build accepts `http://`, for test networks and
+emulators.
 
 ## Building and signing the agent
 
@@ -80,7 +81,7 @@ adb shell am start -n se.alphabeti.forest.agent/.HomeActivity \
 ```
 
 `set-device-owner` works only on an emulator with no accounts. Release
-builds ignore the two extras.
+builds ignore the two extras, and only debug builds talk plain HTTP.
 
 ## How it talks to the server
 

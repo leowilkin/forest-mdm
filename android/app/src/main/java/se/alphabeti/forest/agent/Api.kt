@@ -16,7 +16,9 @@ class Api(private val state: State) {
         post("/agent/v1/checkin", body, auth = true, readTimeout = (waitSeconds + 25) * 1000)
 
     private fun post(path: String, body: JSONObject, auth: Boolean, readTimeout: Int): JSONObject {
-        val conn = URL(state.server + path).openConnection() as HttpURLConnection
+        val url = URL(state.server + path)
+        if (!BuildConfig.DEBUG && url.protocol != "https") throw IOException("the Forest server address must start with https:// (this build does not use plain HTTP)")
+        val conn = url.openConnection() as HttpURLConnection
         try {
             conn.requestMethod = "POST"
             conn.connectTimeout = 20_000

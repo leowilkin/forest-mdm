@@ -4,7 +4,7 @@ buildscript {
     configurations.classpath {
         resolutionStrategy.eachDependency {
             if (requested.group == "org.jetbrains.kotlin" && requested.name in setOf("kotlin-stdlib", "kotlin-reflect")) {
-                useVersion(if (requested.name == "kotlin-reflect") "2.1.0" else "2.2.20")
+                useVersion("2.4.21")
             }
         }
     }
@@ -12,5 +12,6 @@ buildscript {
 
 plugins {
     id("com.android.application") version "8.10.1" apply false
-    id("org.jetbrains.kotlin.android") version "2.2.20" apply false
+    // 2.4: the AMAPI SDK (companion app) is built with Kotlin 2.4.
+    id("org.jetbrains.kotlin.android") version "2.4.21" apply false
 }

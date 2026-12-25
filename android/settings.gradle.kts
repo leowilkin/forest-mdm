@@ -14,3 +14,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "forest-agent-android"
 include(":app")
+include(":companion")

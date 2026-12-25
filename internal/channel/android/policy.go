@@ -55,6 +55,9 @@ type library struct {
 	Apps      map[string]customApp // by Forest app id: the Android APKs the device should have
 	Installed map[string]int64     // package -> version code of sideloaded apps on the device
 	Companion string               // package of the Forest companion app; empty when not set up
+	// WorkProfile is set when Google reports the device as managed through a
+	// work profile, where Google does not offer custom apps.
+	WorkProfile bool
 }
 
 type compiled struct {
@@ -199,6 +202,10 @@ func compile(desired []app.DesiredPolicy, lib library) compiled {
 					// A library app: only APKs this device gets, through the companion app.
 					ca, ok := fromLibrary(a)
 					if !ok {
+						continue
+					}
+					if lib.WorkProfile {
+						part.Errors = append(part.Errors, fmt.Sprintf("%s app %s comes from the Forest app library, which Google installs only on fully managed devices, not on a work profile", what, ca.Package))
 						continue
 					}
 					if lib.Companion == "" {
