@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -25,11 +26,27 @@ const (
 	APITokenPrefix = "fst_"
 )
 
+// argonSlot lets one argon2id computation run at a time. Each one allocates
+// its whole memory cost (64 MiB) at once, so two together, or one started
+// before the garbage collector has returned the last, can push a container
+// with a small memory limit over it and get the process killed mid-request.
+var argonSlot = make(chan struct{}, 1)
+
+func argonKey(password, salt []byte, t, m uint32, p uint8, n uint32) []byte {
+	argonSlot <- struct{}{}
+	defer func() {
+		// Hand the block back now rather than when the heap next doubles.
+		runtime.GC()
+		<-argonSlot
+	}()
+	return argon2.IDKey(password, salt, t, m, p, n)
+}
+
 // HashPassword returns an argon2id hash in the standard encoded form.
 func HashPassword(password string) string {
 	salt := make([]byte, 16)
 	_, _ = rand.Read(salt)
-	key := argon2.IDKey([]byte(password), salt, 2, 64*1024, 2, 32)
+	key := argonKey([]byte(password), salt, 2, 64*1024, 2, 32)
 	return fmt.Sprintf("$argon2id$v=19$m=65536,t=2,p=2$%s$%s",
 		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key))
 }
@@ -49,7 +66,7 @@ func CheckPassword(encoded, password string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	got := argon2.IDKey([]byte(password), salt, t, m, p, uint32(len(want)))
+	got := argonKey([]byte(password), salt, t, m, p, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
