@@ -20,6 +20,7 @@ var applied = map[string]string{
 	"0002_token_device.sql":         "7d9f7acd6d82fcc0a8518b681a7876cb64fa644e2a16c6705b141db59bfb497f",
 	"0003_one_link_per_channel.sql": "e0f393ff5ad61842b0288312103250f7b0c0e230273071366d009bc277788de5",
 	"0004_people_and_teams.sql":     "067272aef4337b80bd23d4c84aedb87366c68f174cb94a79603984d8b5ea1bf6",
+	"0005_device_team.sql":          "b6143e1c6fc257d17da1e8f3446beed4889c402ee7700017753fa8a63baa9235",
 }
 
 func TestMigrationsAreNeverEdited(t *testing.T) {

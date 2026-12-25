@@ -4,10 +4,12 @@ import { ADMIN, adminApi, enrollFake, laptop, signIn } from "./support";
 
 let spruce: FakeDevice;
 let larch: FakeDevice;
+let rowan: FakeDevice;
 
 test.beforeAll(async ({ request }) => {
   spruce = await enrollFake(request, laptop("spruce", 6));
   larch = await enrollFake(request, laptop("larch", 7));
+  rowan = await enrollFake(request, laptop("rowan", 8));
   // A device labelled the old way, before people existed.
   const call = await adminApi(request);
   await call("PATCH", `/devices/${larch.deviceId}`, { assigned_user: "front desk" });
@@ -54,7 +56,7 @@ test("a person without a Forest account gets a device, and a team's group follow
   await dialog.getByLabel("Name").fill("Design laptops");
   await dialog.getByRole("radio", { name: "A rule chooses them" }).check();
   await dialog.getByRole("checkbox", { name: "Design" }).check();
-  await expect(dialog).toContainText("belongs to someone on the team Design");
+  await expect(dialog).toContainText("is on the team Design");
   await dialog.getByRole("button", { name: "Create group" }).click();
   await expect(main.getByRole("heading", { name: "Members (1)" })).toBeVisible();
   await expect(main.getByRole("link", { name: "spruce" })).toBeVisible();
@@ -72,18 +74,38 @@ test("a person without a Forest account gets a device, and a team's group follow
   await expect(main.getByRole("heading", { name: "Members (0)" })).toBeVisible();
 });
 
-test("an old owner label is assigned to a person by hand", async ({ page }) => {
+test("an old label for a shared device goes to a team, and a shared device is assigned from the team page", async ({ page }) => {
   await signIn(page, ADMIN, "/people");
   const main = page.getByRole("main");
-  const labels = main.getByRole("table", { name: "Owner labels not linked to a person" });
+  const labels = main.getByRole("table", { name: "Owner labels not linked to a person or team" });
   await expect(labels).toContainText("front desk");
-  await labels.getByRole("combobox", { name: "Person for front desk" }).selectOption({ label: "Ada Example (ada@example.test)" });
+  await labels.getByRole("combobox", { name: "Assign front desk to" }).selectOption({ label: "Design" });
   await labels.getByRole("button", { name: "Assign" }).click();
-  await expect(page.getByText("Assigned 1 device to Ada Example")).toBeVisible();
+  await expect(page.getByText("Assigned 1 device to the team Design")).toBeVisible();
   await expect(labels).toHaveCount(0);
 
   await page.goto(`/devices/${larch.deviceId}`);
-  await expect(main.getByRole("link", { name: "Ada Example (ada@example.test)" })).toBeVisible();
+  await expect(main.getByRole("link", { name: "Design" })).toBeVisible();
+
+  // On the team page the device is on the team directly, and the team's group picked it up.
+  await page.goto("/people/teams");
+  await main.getByRole("link", { name: "Design", exact: true }).click();
+  const devices = main.getByRole("table", { name: "Devices of Design" });
+  await expect(devices.getByRole("row", { name: /larch/ })).toContainText("Directly, shared");
+  await expect(main.getByRole("listitem").filter({ hasText: "Design laptops" })).toContainText("1 device");
+
+  await main.getByRole("button", { name: "Assign shared devices" }).click();
+  const dialog = page.getByRole("dialog", { name: "Assign shared devices to Design" });
+  await dialog.getByRole("searchbox", { name: "Search devices" }).fill("rowan");
+  await dialog.getByRole("checkbox", { name: /rowan/ }).check();
+  await dialog.getByRole("button", { name: "Assign to team" }).click();
+  await expect(devices.getByRole("row", { name: /rowan/ })).toContainText("Directly, shared");
+  await expect(main.getByRole("heading", { name: "Devices (2)" })).toBeVisible();
+
+  await devices.getByRole("row", { name: /rowan/ }).getByRole("button", { name: "Take off team" }).click();
+  await expect(main.getByRole("heading", { name: "Devices (1)" })).toBeVisible();
+  await page.goto(`/devices/${rowan.deviceId}`);
+  await expect(main.getByRole("link", { name: "Design" })).toHaveCount(0);
 });
 
 test("console accounts live apart from people", async ({ page }) => {

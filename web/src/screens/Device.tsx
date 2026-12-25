@@ -24,7 +24,7 @@ import { SelectField, TextArea, TextField } from "../ui/form";
 import { MethodList } from "./EnrollPage";
 import { NotFound } from "./NotFound";
 import { ADMIN_COMMANDS, CommandDialog, CommandList, anyActive } from "./commands";
-import { ComplianceBadge, Presence, asRecord } from "./shared";
+import { ComplianceBadge, Presence, asRecord, useTeams } from "./shared";
 
 function yesNo(v: boolean | null | undefined, yes = "Yes", no = "No") {
   if (v === null || v === undefined) return null;
@@ -38,17 +38,21 @@ function EditDialog({ device, open, onClose }: { device: Device; open: boolean; 
   const toast = useToast();
   const [name, setName] = useState(device.name);
   const [personId, setPersonId] = useState(device.person_id ?? "");
+  const [teamId, setTeamId] = useState(device.team_id ?? "");
   const [owner, setOwner] = useState(device.assigned_user ?? "");
   const [notes, setNotes] = useState(device.notes ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const people = useQuery({ queryKey: ["people", "all"], queryFn: () => api.people({ limit: 1000 }), enabled: open, staleTime: 15_000 });
   const peopleList = people.data?.items ?? [];
+  const teams = useTeams();
+  const teamList = teams.data?.items ?? [];
 
   useEffect(() => {
     if (open) {
       setName(device.name);
       setPersonId(device.person_id ?? "");
+      setTeamId(device.team_id ?? "");
       setOwner(device.assigned_user ?? "");
       setNotes(device.notes ?? "");
       setError(null);
@@ -60,8 +64,9 @@ function EditDialog({ device, open, onClose }: { device: Device; open: boolean; 
     setBusy(true);
     setError(null);
     try {
-      // Choosing a person replaces the older label; the server clears it.
-      await api.updateDevice(device.id, { name: name.trim(), person_id: personId, ...(personId ? {} : { assigned_user: owner.trim() }), notes });
+      // Choosing a person or a team replaces the older label; the server clears it.
+      const owned = Boolean(personId || teamId);
+      await api.updateDevice(device.id, { name: name.trim(), person_id: personId, team_id: teamId, ...(owned ? {} : { assigned_user: owner.trim() }), notes });
       await qc.invalidateQueries({ queryKey: ["devices"] });
       toast.ok("Saved");
       onClose();
@@ -98,8 +103,21 @@ function EditDialog({ device, open, onClose }: { device: Device; open: boolean; 
         help={peopleList.length ? "The device follows this person's teams into groups and policies. People do not need a Forest account." : "Nobody to choose yet. Add the people who use your devices under People."}
         options={[{ value: "", label: "Nobody" }, ...peopleList.map((p) => ({ value: p.id, label: p.email ? `${p.name} (${p.email})` : p.name }))]}
       />
-      {!personId && device.assigned_user ? (
-        <TextField label="Older owner label" optional value={owner} onChange={(e) => setOwner(e.target.value)} error={fe.assigned_user} help="Free text from before people existed. Choose a person above to replace it." />
+      <SelectField
+        label="Team"
+        value={teamId}
+        onChange={(e) => setTeamId(e.target.value)}
+        error={fe.team_id}
+        disabled={teams.isLoading}
+        help={
+          teamList.length
+            ? "For a shared device nobody owns, such as a lab tablet. A device with a person is already on that person's teams; set this only to add one more."
+            : "No teams yet. Create them under People, Teams."
+        }
+        options={[{ value: "", label: "No team of its own" }, ...teamList.map((t) => ({ value: t.id, label: t.name }))]}
+      />
+      {!personId && !teamId && device.assigned_user ? (
+        <TextField label="Older owner label" optional value={owner} onChange={(e) => setOwner(e.target.value)} error={fe.assigned_user} help="Free text from before people existed. Choose a person or a team above to replace it." />
       ) : null}
       <TextArea label="Notes" optional value={notes} onChange={(e) => setNotes(e.target.value)} error={fe.notes} rows={4} />
       {error && Object.keys(fe).length === 0 ? <ErrorNote error={error} /> : null}
@@ -307,7 +325,8 @@ function Overview({ device }: { device: Device }) {
       <Card title="Management">
         <Facts
           rows={[
-            ["Assigned to", device.person ? <Link to={`/people/${device.person.id}`}>{device.person.email ? `${device.person.name} (${device.person.email})` : device.person.name}</Link> : device.assigned_user],
+            ["Assigned to", device.person ? <Link to={`/people/${device.person.id}`}>{device.person.email ? `${device.person.name} (${device.person.email})` : device.person.name}</Link> : device.team ? null : device.assigned_user],
+            ["Team", device.team ? <Link to={`/people/teams/${device.team.id}`}>{device.team.name}</Link> : null],
             ["Enrolled", device.enrolled_at ? formatDateTime(device.enrolled_at) : null],
             ["Last seen", device.last_seen_at ? formatDateTime(device.last_seen_at) : "Never"],
             ["First recorded", formatDateTime(device.created_at)],

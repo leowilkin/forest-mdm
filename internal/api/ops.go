@@ -326,7 +326,7 @@ func registerDevices(a *app.App, r *op.Registry) {
 		op.Paging
 		Search    string `json:"search,omitempty" query:"search" jsonschema:"matches name, serial, model, the assigned person's name and email, and the older owner label"`
 		PersonID  string `json:"person_id,omitempty" query:"person_id" jsonschema:"devices assigned to this person; none for devices assigned to nobody"`
-		TeamID    string `json:"team_id,omitempty" query:"team_id" jsonschema:"devices whose person is on this team"`
+		TeamID    string `json:"team_id,omitempty" query:"team_id" jsonschema:"devices on this team, directly or through their person"`
 		Platform  string `json:"platform,omitempty" query:"platform" jsonschema:"macos, ios, ipados, tvos, android, windows or linux"`
 		Status    string `json:"status,omitempty" query:"status" jsonschema:"pending, enrolled or unenrolled"`
 		GroupID   string `json:"group_id,omitempty" query:"group_id"`
@@ -388,12 +388,13 @@ func registerDevices(a *app.App, r *op.Registry) {
 		ID           string  `json:"id" path:"id"`
 		Name         *string `json:"name,omitempty"`
 		PersonID     *string `json:"person_id,omitempty" jsonschema:"assign the device to this person; an empty string assigns it to nobody"`
+		TeamID       *string `json:"team_id,omitempty" jsonschema:"put the device on this team directly, for shared devices nobody owns; an empty string takes it off"`
 		AssignedUser *string `json:"assigned_user,omitempty" jsonschema:"older free-text owner label; prefer person_id"`
 		Notes        *string `json:"notes,omitempty"`
 	}
 	op.Register(r, op.Meta{ID: "devices.update", Method: "PATCH", Path: "/devices/{id}", Tag: "devices", Role: op.Operator,
-		Summary:     "Rename a device, assign it to a person, or change its notes",
-		Description: "Assigning a person (person_id) clears the older free-text owner label. The device then belongs to that person's teams, which dynamic groups can match on."},
+		Summary:     "Rename a device, assign it to a person or a team, or change its notes",
+		Description: "A device can have a person (person_id), a team of its own (team_id, for shared devices nobody owns), or both. It belongs to its own team and to its person's teams, which dynamic groups can match on. Assigning either clears the older free-text owner label."},
 		func(ctx context.Context, in updateIn) (deviceOut, error) {
 			d, err := a.Store.Device(ctx, in.ID)
 			if err != nil {
@@ -410,6 +411,11 @@ func registerDevices(a *app.App, r *op.Registry) {
 			}
 			if in.PersonID != nil {
 				if err := a.AssignDevice(ctx, d, strings.TrimSpace(*in.PersonID)); err != nil {
+					return deviceOut{}, err
+				}
+			}
+			if in.TeamID != nil {
+				if err := a.AssignDeviceTeam(ctx, d, strings.TrimSpace(*in.TeamID)); err != nil {
 					return deviceOut{}, err
 				}
 			}

@@ -95,7 +95,9 @@ type Device struct {
 	Status       string          `json:"status" jsonschema:"pending, enrolled or unenrolled"`
 	PersonID     string          `json:"person_id,omitempty" jsonschema:"the person this device is assigned to; see people_list"`
 	Person       *PersonRef      `json:"person,omitempty" jsonschema:"read-only: name and email of the assigned person"`
-	TeamIDs      []string        `json:"team_ids" jsonschema:"read-only: the teams of the assigned person"`
+	TeamID       string          `json:"team_id,omitempty" jsonschema:"a team the device belongs to directly, for shared devices nobody owns"`
+	Team         *TeamRef        `json:"team,omitempty" jsonschema:"read-only: name of the team in team_id"`
+	TeamIDs      []string        `json:"team_ids" jsonschema:"read-only: every team the device belongs to: team_id plus the teams of the assigned person"`
 	AssignedUser string          `json:"assigned_user,omitempty" jsonschema:"older free-text owner label. Assign a person with person_id instead; doing so clears this label. people_unmatched_labels lists the labels still in use"`
 	Notes        string          `json:"notes,omitempty"`
 	Facts        Facts           `json:"facts"`
@@ -193,7 +195,7 @@ type GroupRule struct {
 	Supervised           *bool      `json:"supervised,omitempty"`
 	AssignedUserContains string     `json:"assigned_user_contains,omitempty" jsonschema:"text in the assigned person's name or email, or in the older owner label"`
 	PersonIDs            []string   `json:"person_ids,omitempty" jsonschema:"match devices assigned to any of these people"`
-	TeamIDs              []string   `json:"team_ids,omitempty" jsonschema:"match devices whose person is on any of these teams"`
+	TeamIDs              []string   `json:"team_ids,omitempty" jsonschema:"match devices that belong to any of these teams, directly or through their person"`
 }
 
 // Person is someone devices are assigned to. People are not console users:
@@ -216,13 +218,20 @@ type PersonRef struct {
 	Email string `json:"email,omitempty"`
 }
 
-// Team is a set of people. A device belongs to the teams of its person.
+// TeamRef is the part of a team shown alongside a device.
+type TeamRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// Team is a set of people. A device belongs to the teams of its person, and
+// can also belong to one team directly.
 type Team struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	PersonCount int    `json:"person_count"`
-	DeviceCount int    `json:"device_count" jsonschema:"devices assigned to the team's people"`
+	DeviceCount int    `json:"device_count" jsonschema:"devices assigned to the team directly or to its people"`
 	CreatedAt   Time   `json:"created_at"`
 }
 

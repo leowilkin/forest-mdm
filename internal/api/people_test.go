@@ -256,3 +256,102 @@ func TestOwnerLabelsMoveToPeople(t *testing.T) {
 		t.Fatalf("second start should leave labels alone: %+v", dev)
 	}
 }
+
+type deviceTeam struct {
+	TeamID       string        `json:"team_id"`
+	Team         *core.TeamRef `json:"team"`
+	TeamIDs      []string      `json:"team_ids"`
+	PersonID     string        `json:"person_id"`
+	AssignedUser string        `json:"assigned_user"`
+}
+
+// A shared device nobody owns goes on a team directly and gets the team's
+// policy like any team member's device.
+func TestSharedDeviceOnTeam(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	ags := enrollAgents(h, "kiosk", "laptop", "spare")
+	kiosk, laptop, spare := ags[0], ags[1], ags[2]
+
+	var lab, design core.Team
+	h.must("POST", "/api/v1/teams", map[string]any{"name": "Lab"}, &lab)
+	h.must("POST", "/api/v1/teams", map[string]any{"name": "Design"}, &design)
+	var group core.Group
+	h.must("POST", "/api/v1/groups", map[string]any{"name": "Lab devices", "rule": map[string]any{"team_ids": []string{lab.ID}}}, &group)
+	var pol core.Policy
+	h.must("POST", "/api/v1/policies", map[string]any{"name": "Lab baseline", "group_ids": []string{group.ID},
+		"spec": map[string]any{"firewall": map[string]any{"enabled": true}}}, &pol)
+
+	if code := h.do("PATCH", "/api/v1/devices/"+kiosk.deviceID, map[string]any{"team_id": "nope"}, h.token, nil); code != 422 {
+		t.Fatalf("unknown team: want 422, got %d", code)
+	}
+	h.must("PATCH", "/api/v1/devices/"+kiosk.deviceID, map[string]any{"assigned_user": "front desk"}, nil)
+	var dev deviceTeam
+	h.must("PATCH", "/api/v1/devices/"+kiosk.deviceID, map[string]any{"team_id": lab.ID}, &dev)
+	if dev.TeamID != lab.ID || dev.Team == nil || dev.Team.Name != "Lab" || len(dev.TeamIDs) != 1 || dev.PersonID != "" || dev.AssignedUser != "" {
+		t.Fatalf("shared device on a team: %+v", dev)
+	}
+	if n := h.groupCount(group.ID); n != 1 {
+		t.Fatalf("group after putting the kiosk on Lab: %d", n)
+	}
+	resp, _ := kiosk.checkin(agent.CheckinRequest{})
+	if resp.Policies == nil || len(*resp.Policies) != 1 || (*resp.Policies)[0].ID != pol.ID {
+		t.Fatalf("the kiosk should get the team's policy: %+v", resp.Policies)
+	}
+
+	// A device with a person on Design that is also on Lab belongs to both.
+	var ada personOut
+	h.must("POST", "/api/v1/people", map[string]any{"name": "Ada Example", "team_ids": []string{design.ID}}, &ada)
+	dev = deviceTeam{}
+	h.must("PATCH", "/api/v1/devices/"+laptop.deviceID, map[string]any{"person_id": ada.ID, "team_id": lab.ID}, &dev)
+	if len(dev.TeamIDs) != 2 || dev.TeamIDs[0] != lab.ID || dev.TeamIDs[1] != design.ID {
+		t.Fatalf("own team first, then the person's: %+v", dev)
+	}
+	var page struct{ Total int }
+	h.must("GET", "/api/v1/devices?team_id="+lab.ID, nil, &page)
+	if page.Total != 2 {
+		t.Fatalf("devices on Lab: %d", page.Total)
+	}
+	var team core.Team
+	h.must("GET", "/api/v1/teams/"+lab.ID, nil, &team)
+	if team.DeviceCount != 2 || team.PersonCount != 0 {
+		t.Fatalf("Lab counts: %+v", team)
+	}
+
+	// Taking the kiosk off the team takes it out of the group and its policy.
+	h.must("PATCH", "/api/v1/devices/"+kiosk.deviceID, map[string]any{"team_id": ""}, nil)
+	if n := h.groupCount(group.ID); n != 1 {
+		t.Fatalf("group after taking the kiosk off: %d", n)
+	}
+	resp, _ = kiosk.checkin(agent.CheckinRequest{PolicyHash: resp.PolicyHash})
+	if resp.Policies == nil || len(*resp.Policies) != 0 {
+		t.Fatalf("the kiosk should lose the policy: %+v", resp.Policies)
+	}
+
+	// An old label can go to a team instead of a person.
+	h.must("PATCH", "/api/v1/devices/"+spare.deviceID, map[string]any{"assigned_user": "spare shelf"}, nil)
+	if code := h.do("POST", "/api/v1/people/assign-label", map[string]any{"label": "spare shelf", "person_id": ada.ID, "team_id": lab.ID}, h.token, nil); code != 422 {
+		t.Fatalf("both a person and a team: want 422, got %d", code)
+	}
+	var res struct{ Devices int }
+	h.must("POST", "/api/v1/people/assign-label", map[string]any{"label": "spare shelf", "team_id": lab.ID}, &res)
+	dev = deviceTeam{}
+	h.must("GET", "/api/v1/devices/"+spare.deviceID, nil, &dev)
+	if res.Devices != 1 || dev.TeamID != lab.ID || dev.AssignedUser != "" {
+		t.Fatalf("label to team: %d %+v", res.Devices, dev)
+	}
+
+	// Deleting the team leaves its shared devices on no team.
+	h.must("DELETE", "/api/v1/groups/"+group.ID, nil, nil)
+	h.must("DELETE", "/api/v1/teams/"+lab.ID, nil, nil)
+	dev = deviceTeam{}
+	h.must("GET", "/api/v1/devices/"+spare.deviceID, nil, &dev)
+	if dev.TeamID != "" || dev.Team != nil || len(dev.TeamIDs) != 0 {
+		t.Fatalf("device of a deleted team: %+v", dev)
+	}
+	dev = deviceTeam{}
+	h.must("GET", "/api/v1/devices/"+laptop.deviceID, nil, &dev)
+	if dev.TeamID != "" || len(dev.TeamIDs) != 1 || dev.TeamIDs[0] != design.ID {
+		t.Fatalf("person's device after its own team went: %+v", dev)
+	}
+}

@@ -196,19 +196,43 @@ func (a *App) AssignDevice(ctx context.Context, d *core.Device, personID string)
 	return nil
 }
 
-// AssignLabel assigns every unassigned device with this exact older owner
-// label to a person. It returns how many devices changed.
-func (a *App) AssignLabel(ctx context.Context, label, personID string) (int, error) {
+// AssignDeviceTeam puts a device on a team directly, or on none when teamID
+// is empty. This is for shared devices nobody owns; a device with a person is
+// also on that person's teams. Assigning a team clears the older owner label.
+func (a *App) AssignDeviceTeam(ctx context.Context, d *core.Device, teamID string) error {
+	if teamID != "" {
+		if err := a.checkTeams(ctx, "team_id", []string{teamID}); err != nil {
+			return err
+		}
+		d.AssignedUser = ""
+	}
+	d.TeamID = teamID
+	return nil
+}
+
+// AssignLabel gives every device with this exact older owner label, and
+// neither a person nor a team, to a person or to a team (exactly one). It
+// returns how many devices changed.
+func (a *App) AssignLabel(ctx context.Context, label, personID, teamID string) (int, error) {
 	if label == "" {
 		return 0, op.Invalid("label", "choose a label from people_unmatched_labels")
 	}
-	if _, err := a.Store.Person(ctx, personID); err != nil {
+	if (personID == "") == (teamID == "") {
+		return 0, op.Invalid("person_id", "give either person_id or team_id")
+	}
+	column, id := "person_id", personID
+	if teamID != "" {
+		column, id = "team_id", teamID
+		if err := a.checkTeams(ctx, "team_id", []string{teamID}); err != nil {
+			return 0, err
+		}
+	} else if _, err := a.Store.Person(ctx, personID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return 0, op.Invalid("person_id", "no person with id %s; people_list shows the people", personID)
 		}
 		return 0, err
 	}
-	ids, err := a.Store.AssignLabel(ctx, label, personID)
+	ids, err := a.Store.AssignLabel(ctx, label, column, id)
 	if err != nil {
 		return 0, err
 	}
@@ -272,8 +296,8 @@ func (a *App) UpdateTeam(ctx context.Context, id string, name, description *stri
 	return a.Store.Team(ctx, t.ID)
 }
 
-// DeleteTeam removes a team; its people stay. It refuses while a group rule
-// names the team.
+// DeleteTeam removes a team; its people stay, and devices that were on it
+// directly stay on no team. It refuses while a group rule names the team.
 func (a *App) DeleteTeam(ctx context.Context, id string) error {
 	if _, err := a.Store.Team(ctx, id); err != nil {
 		return err
@@ -287,7 +311,14 @@ func (a *App) DeleteTeam(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	direct, err := a.Store.TeamDeviceIDs(ctx, id)
+	if err != nil {
+		return err
+	}
 	if err := a.Store.DeleteTeam(ctx, id); err != nil {
+		return err
+	}
+	if err := a.devicesChanged(ctx, direct); err != nil {
 		return err
 	}
 	return a.peopleChanged(ctx, people)
@@ -390,7 +421,7 @@ func (a *App) adoptOwnerLabels(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			ids, err := a.Store.AssignLabel(ctx, l.Label, p.ID)
+			ids, err := a.Store.AssignLabel(ctx, l.Label, "person_id", p.ID)
 			if err != nil {
 				return err
 			}

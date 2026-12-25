@@ -70,7 +70,7 @@ export function describeRule(rule: GroupRule | null | undefined, teamNames: Map<
   if (rule.supervised === false) parts.push("is not supervised");
   if (rule.assigned_user_contains) parts.push(`owner contains “${rule.assigned_user_contains}”`);
   const teams = arr(rule.team_ids).map((t) => teamNames.get(t) ?? "a deleted team");
-  if (teams.length) parts.push(`belongs to someone on ${teams.length === 1 ? "the team" : "any of the teams"} ${teams.join(", ")}`);
+  if (teams.length) parts.push(`is on ${teams.length === 1 ? "the team" : "any of the teams"} ${teams.join(", ")}`);
   const people = arr(rule.person_ids).length;
   if (people) parts.push(`is assigned to ${people === 1 ? "a chosen person" : `one of ${people} chosen people`}`);
   if (parts.length === 0) return "Every device";
@@ -99,7 +99,7 @@ function RuleBuilder({ value, onChange }: { value: RuleForm; onChange: (f: RuleF
         <TextField label="Owner contains" optional help="Matches the assigned person's name or email, or an older owner label." value={value.assigned_user_contains} onChange={(e) => set("assigned_user_contains", e.target.value)} placeholder="@example.test" />
       </div>
       {teamOptions.length ? (
-        <CheckGroup legend="Owner is on any of these teams" help="Leave all unticked to ignore teams. A device follows its person: when they join or leave a team, the device joins or leaves this group." values={value.team_ids} onChange={(v) => set("team_ids", v)} options={teamOptions} />
+        <CheckGroup legend="On any of these teams" help="Leave all unticked to ignore teams. A device is on its own team and on its person's teams, so it joins or leaves this group as they change." values={value.team_ids} onChange={(v) => set("team_ids", v)} options={teamOptions} />
       ) : (
         <p className="field__help">
           To match devices by team, first create teams under <Link to="/people/teams">People, Teams</Link> and put people on them.

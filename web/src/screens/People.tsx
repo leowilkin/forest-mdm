@@ -1,7 +1,7 @@
 // People and teams: who devices belong to. A person here is not a console
 // account: they never sign in to Forest, they own devices.
 import { useEffect, useState } from "react";
-import type { FormEvent } from "react";
+import type { FormEvent, ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, fieldsOf } from "../api/client";
@@ -18,7 +18,7 @@ import { useToast } from "../ui/Toast";
 import { Badge, Button, Card, EmptyState, ErrorNote, Loading, PageHeader, Pagination, cx } from "../ui/core";
 import { CheckGroup, TextField } from "../ui/form";
 import { NotFound } from "./NotFound";
-import { ComplianceBadge, DeviceName, DevicePicker, Presence, ownerOf, useGroups, useTeams } from "./shared";
+import { ComplianceBadge, DeviceName, DevicePicker, Presence, useGroups, useTeams } from "./shared";
 
 const LIMIT = 25;
 
@@ -58,7 +58,13 @@ function useReload() {
 
 // ---- a table of devices, shared by the person and team pages ----
 
-function DeviceTable({ caption, items, showOwner, onUnassign, unassignBlocked }: { caption: string; items: Device[]; showOwner?: boolean; onUnassign?: (d: Device) => void; unassignBlocked?: string | null }) {
+interface DeviceColumn {
+  header: string;
+  cell: (d: Device) => ReactNode;
+}
+
+/** Devices with their compliance and presence, plus one optional column and a per-row action. */
+function DeviceTable({ caption, items, column, action }: { caption: string; items: Device[]; column?: DeviceColumn; action?: (d: Device) => ReactNode }) {
   return (
     <div className="tablewrap">
       <table className="table">
@@ -66,16 +72,16 @@ function DeviceTable({ caption, items, showOwner, onUnassign, unassignBlocked }:
         <thead>
           <tr>
             <th scope="col">Name</th>
-            {showOwner ? (
+            {column ? (
               <th scope="col" className="col-md">
-                Assigned to
+                {column.header}
               </th>
             ) : null}
             <th scope="col" className="col-md">
               Compliance
             </th>
             <th scope="col">Last seen</th>
-            {onUnassign ? (
+            {action ? (
               <th scope="col" className="table__actions">
                 <span className="sr-only">Actions</span>
               </th>
@@ -89,18 +95,12 @@ function DeviceTable({ caption, items, showOwner, onUnassign, unassignBlocked }:
                 <DeviceName device={d} />
                 <div className="table__sub">{[platformLabel(d.platform), d.os_version].filter(Boolean).join(" ")}</div>
               </td>
-              {showOwner ? <td className="col-md">{d.person ? <Link to={`/people/${d.person.id}`}>{d.person.name}</Link> : ownerOf(d)}</td> : null}
+              {column ? <td className="col-md">{column.cell(d)}</td> : null}
               <td className="col-md">{d.status === "enrolled" ? <ComplianceBadge compliant={d.compliant} /> : null}</td>
               <td>
                 <Presence device={d} />
               </td>
-              {onUnassign ? (
-                <td className="table__actions">
-                  <Button size="sm" blocked={unassignBlocked} onClick={() => onUnassign(d)}>
-                    Unassign
-                  </Button>
-                </td>
-              ) : null}
+              {action ? <td className="table__actions">{action(d)}</td> : null}
             </tr>
           ))}
         </tbody>
@@ -325,17 +325,19 @@ function PersonPicker({ open, onClose, title, confirmLabel, onConfirm, exclude }
 
 // ---- older owner labels waiting for a person ----
 
-function LabelRow({ label, people }: { label: OwnerLabel; people: Person[] }) {
+function LabelRow({ label, people, teams }: { label: OwnerLabel; people: Person[]; teams: Team[] }) {
   const can = useCan();
   const toast = useToast();
   const reload = useReload();
-  const [personId, setPersonId] = useState("");
+  // "p:<id>" for a person, "t:<id>" for a team.
+  const [target, setTarget] = useState("");
   const [busy, setBusy] = useState(false);
   const assign = async () => {
+    const [kind, targetId] = [target.slice(0, 1), target.slice(2)];
     setBusy(true);
     try {
-      const res = await api.assignLabel(label.label, personId);
-      const who = people.find((p) => p.id === personId)?.name ?? "them";
+      const res = await api.assignLabel(label.label, kind === "t" ? { team_id: targetId } : { person_id: targetId });
+      const who = kind === "t" ? `the team ${teams.find((t) => t.id === targetId)?.name ?? ""}` : (people.find((p) => p.id === targetId)?.name ?? "them");
       toast.ok(`Assigned ${plural(res.devices, "device")} to ${who}`);
       await reload();
     } catch (e) {
@@ -351,19 +353,32 @@ function LabelRow({ label, people }: { label: OwnerLabel; people: Person[] }) {
         <div className="table__sub">{plural(label.device_count, "device")}</div>
       </td>
       <td>
-        <span className="row">
-          <select className="input input--select" aria-label={`Person for ${label.label}`} value={personId} onChange={(e) => setPersonId(e.target.value)}>
-            <option value="">Choose a person</option>
-            {people.map((p) => (
-              <option key={p.id} value={p.id}>
-                {personLabel(p)}
-              </option>
-            ))}
-          </select>
-          <Button size="sm" busy={busy} blocked={can("operator") ?? (personId ? null : "Choose a person first")} onClick={() => void assign()}>
-            Assign
-          </Button>
-        </span>
+        <select className="input input--select" aria-label={`Assign ${label.label} to`} value={target} onChange={(e) => setTarget(e.target.value)}>
+          <option value="">Choose a person or team</option>
+          {people.length ? (
+            <optgroup label="People">
+              {people.map((p) => (
+                <option key={p.id} value={`p:${p.id}`}>
+                  {personLabel(p)}
+                </option>
+              ))}
+            </optgroup>
+          ) : null}
+          {teams.length ? (
+            <optgroup label="Teams, for shared devices nobody owns">
+              {teams.map((t) => (
+                <option key={t.id} value={`t:${t.id}`}>
+                  {t.name}
+                </option>
+              ))}
+            </optgroup>
+          ) : null}
+        </select>
+      </td>
+      <td className="table__actions">
+        <Button size="sm" busy={busy} blocked={can("operator") ?? (target ? null : "Choose a person or team first")} onClick={() => void assign()}>
+          Assign
+        </Button>
       </td>
     </tr>
   );
@@ -372,25 +387,29 @@ function LabelRow({ label, people }: { label: OwnerLabel; people: Person[] }) {
 function UnmatchedLabels() {
   const labels = useQuery({ queryKey: ["people", "labels"], queryFn: api.unmatchedLabels });
   const people = useQuery({ queryKey: ["people", "all"], queryFn: () => api.people({ limit: 1000 }) });
+  const teams = useTeams();
   const items = labels.data?.items ?? [];
   if (!labels.data || items.length === 0) return null;
   return (
     <Card title="Owner labels to sort out" flush>
       <p className="card__empty muted">
-        Before people existed, a device's owner was free text. Labels that were email addresses became people automatically. Forest does not guess who these mean: choose a person for each, or add the person first.
+        Before people existed, a device's owner was free text. Labels that were email addresses became people automatically. Forest does not guess who these mean: give each to a person, or to a team if the devices are shared and nobody owns them.
       </p>
       <div className="tablewrap">
         <table className="table">
-          <caption className="sr-only">Owner labels not linked to a person</caption>
+          <caption className="sr-only">Owner labels not linked to a person or team</caption>
           <thead>
             <tr>
               <th scope="col">Label</th>
               <th scope="col">Assign its devices to</th>
+              <th scope="col" className="table__actions">
+                <span className="sr-only">Actions</span>
+              </th>
             </tr>
           </thead>
           <tbody>
             {items.map((l) => (
-              <LabelRow key={l.label} label={l} people={people.data?.items ?? []} />
+              <LabelRow key={l.label} label={l} people={people.data?.items ?? []} teams={teams.data?.items ?? []} />
             ))}
           </tbody>
         </table>
@@ -605,7 +624,16 @@ export function PersonPage() {
           {devices.isPending ? <Loading label="Loading devices" /> : null}
           {devices.isError ? <ErrorNote error={devices.error} retry={() => void devices.refetch()} /> : null}
           {devices.data && items.length === 0 ? <p className="card__empty muted">No devices assigned to {person.name} yet.</p> : null}
-          {items.length > 0 ? <DeviceTable caption={`Devices assigned to ${person.name}`} items={items} onUnassign={(d) => void unassign(d)} unassignBlocked={can("operator")} /> : null}
+          {items.length > 0 ? <DeviceTable
+              caption={`Devices assigned to ${person.name}`}
+              items={items}
+              column={{ header: "Own team", cell: (d) => (d.team ? <Link to={`/people/teams/${d.team.id}`}>{d.team.name}</Link> : <span className="muted">None</span>) }}
+              action={(d) => (
+                <Button size="sm" blocked={can("operator")} onClick={() => void unassign(d)}>
+                  Unassign
+                </Button>
+              )}
+            /> : null}
           {devices.data ? <Pagination total={devices.data.total} limit={LIMIT} offset={offset} onChange={setOffset} noun="device" /> : null}
         </Card>
       </div>
@@ -661,7 +689,7 @@ export function TeamsPage() {
     <>
       <PageHeader
         title="People"
-        lead="A team is a set of people. Each device belongs to the teams of the person it is assigned to."
+        lead="A team is a set of people. A device belongs to the teams of its person, and a shared device nobody owns can be put on a team directly."
         actions={
           <Button variant="primary" icon="plus" blocked={can("admin")} onClick={() => setCreating(true)}>
             New team
@@ -728,6 +756,7 @@ export function TeamPage() {
   const [deviceOffset, setDeviceOffset] = useState(0);
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [assigning, setAssigning] = useState(false);
   const [adding, setAdding] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
@@ -758,6 +787,16 @@ export function TeamPage() {
   const members = people.data?.items ?? [];
   const deviceItems = devices.data?.items ?? [];
   const usedBy = (groups.data?.items ?? []).filter((g) => arr(g.rule?.team_ids).includes(team.id));
+
+  const takeOff = async (d: Device) => {
+    try {
+      await api.updateDevice(d.id, { team_id: "" });
+      toast.ok(`${d.name} is off ${team.name}`);
+      await reload();
+    } catch (e) {
+      toast.error(e);
+    }
+  };
 
   const remove = async () => {
     setBusy(true);
@@ -802,7 +841,7 @@ export function TeamPage() {
             </ul>
           ) : (
             <p className="muted">
-              None yet. To give this team's devices a policy, create a group under <Link to="/groups">Groups</Link> with a rule that ticks {team.name} under “Owner is on any of these teams”, then assign the policy to that group.
+              None yet. To give this team's devices a policy, create a group under <Link to="/groups">Groups</Link> with a rule that ticks {team.name} under “On any of these teams”, then assign the policy to that group.
             </p>
           )}
         </Card>
@@ -874,16 +913,66 @@ export function TeamPage() {
           {people.data ? <Pagination total={people.data.total} limit={LIMIT} offset={peopleOffset} onChange={setPeopleOffset} noun="person" /> : null}
         </Card>
 
-        <Card title={`Devices (${team.device_count})`} flush>
+        <Card
+          title={`Devices (${team.device_count})`}
+          flush
+          actions={
+            <Button size="sm" icon="plus" variant="primary" blocked={can("operator")} onClick={() => setAssigning(true)}>
+              Assign shared devices
+            </Button>
+          }
+        >
           {devices.isPending ? <Loading label="Loading devices" /> : null}
           {devices.isError ? <ErrorNote error={devices.error} retry={() => void devices.refetch()} /> : null}
-          {devices.data && deviceItems.length === 0 ? <p className="card__empty muted">No devices are assigned to anyone on this team.</p> : null}
-          {deviceItems.length > 0 ? <DeviceTable caption={`Devices of ${team.name}`} items={deviceItems} showOwner /> : null}
+          {devices.data && deviceItems.length === 0 ? <p className="card__empty muted">No devices yet. Assign a shared device to the team here, or put people on the team and their devices follow.</p> : null}
+          {deviceItems.length > 0 ? (
+            <DeviceTable
+              caption={`Devices of ${team.name}`}
+              items={deviceItems}
+              column={{
+                header: "On the team",
+                cell: (d) =>
+                  d.team_id === team.id ? (
+                    d.person ? (
+                      <>
+                        Directly, and assigned to <Link to={`/people/${d.person.id}`}>{d.person.name}</Link>
+                      </>
+                    ) : (
+                      "Directly, shared"
+                    )
+                  ) : d.person ? (
+                    <>
+                      Through <Link to={`/people/${d.person.id}`}>{d.person.name}</Link>
+                    </>
+                  ) : null,
+              }}
+              action={(d) =>
+                d.team_id === team.id ? (
+                  <Button size="sm" blocked={can("operator")} onClick={() => void takeOff(d)}>
+                    Take off team
+                  </Button>
+                ) : null
+              }
+            />
+          ) : null}
           {devices.data ? <Pagination total={devices.data.total} limit={LIMIT} offset={deviceOffset} onChange={setDeviceOffset} noun="device" /> : null}
         </Card>
       </div>
 
       <TeamDialog open={editing} onClose={() => setEditing(false)} team={team} />
+      <DevicePicker
+        open={assigning}
+        onClose={() => setAssigning(false)}
+        title={`Assign shared devices to ${team.name}`}
+        confirmLabel="Assign to team"
+        exclude={new Set(deviceItems.filter((d) => d.team_id === team.id).map((d) => d.id))}
+        onConfirm={async (ids) => {
+          // A device has one team of its own; one that was on another team moves here.
+          for (const deviceId of ids) await api.updateDevice(deviceId, { team_id: team.id });
+          toast.ok(`Assigned ${plural(ids.length, "device")} to ${team.name}`);
+          await reload();
+        }}
+      />
       <PersonPicker
         open={adding}
         onClose={() => setAdding(false)}
@@ -909,7 +998,7 @@ export function TeamPage() {
           void navigate("/people/teams");
         }}
       >
-        <p>Its {plural(team.person_count, "person", "people")} and their devices stay in Forest. Only the team goes.</p>
+        <p>Its {plural(team.person_count, "person", "people")} and all devices stay in Forest. Devices that were on the team directly are on no team afterwards.</p>
       </ConfirmDialog>
     </>
   );

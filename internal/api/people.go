@@ -66,7 +66,7 @@ func registerPeople(a *app.App, r *op.Registry) {
 	op.Register(r, op.Meta{ID: "people.unmatched_labels", Method: "GET", Path: "/people/unmatched-labels", Tag: "people", Role: op.Viewer,
 		Summary: "Owner labels not yet linked to a person",
 		Description: "Before people existed, a device's owner was a free-text label. Labels that were plain email addresses were assigned to people automatically. " +
-			"These are the rest, with how many devices carry each. Assign each to a person with people_assign_label."},
+			"These are the rest, on devices with neither a person nor a team, with how many devices carry each. Assign each to a person or a team with people_assign_label."},
 		func(ctx context.Context, _ op.Empty) (op.Page[store.OwnerLabel], error) {
 			ls, err := a.Store.UnmatchedLabels(ctx)
 			if ls == nil {
@@ -77,16 +77,17 @@ func registerPeople(a *app.App, r *op.Registry) {
 
 	type assignLabelIn struct {
 		Label    string `json:"label" jsonschema:"exactly as people_unmatched_labels lists it"`
-		PersonID string `json:"person_id"`
+		PersonID string `json:"person_id,omitempty" jsonschema:"give the devices to this person"`
+		TeamID   string `json:"team_id,omitempty" jsonschema:"or put them on this team directly, for shared devices nobody owns"`
 	}
 	type assignLabelOut struct {
 		Devices int `json:"devices" jsonschema:"how many devices were assigned"`
 	}
 	op.Register(r, op.Meta{ID: "people.assign_label", Method: "POST", Path: "/people/assign-label", Tag: "people", Role: op.Operator,
-		Summary:     "Assign every device with an owner label to a person",
-		Description: "Only devices assigned to nobody are changed. Their label is cleared."},
+		Summary:     "Assign every device with an owner label to a person or a team",
+		Description: "Give exactly one of person_id and team_id. Only devices with neither a person nor a team are changed. Their label is cleared."},
 		func(ctx context.Context, in assignLabelIn) (assignLabelOut, error) {
-			n, err := a.AssignLabel(ctx, in.Label, in.PersonID)
+			n, err := a.AssignLabel(ctx, in.Label, in.PersonID, in.TeamID)
 			return assignLabelOut{Devices: n}, err
 		})
 
@@ -94,7 +95,7 @@ func registerPeople(a *app.App, r *op.Registry) {
 
 	op.Register(r, op.Meta{ID: "teams.list", Method: "GET", Path: "/teams", Tag: "teams", Role: op.Viewer,
 		Summary:     "List teams",
-		Description: "A team is a set of people. A device belongs to the teams of the person it is assigned to. To give a team's devices a policy, make a dynamic group whose rule has team_ids and assign the policy to that group."},
+		Description: "A team is a set of people. A device belongs to the teams of the person it is assigned to, and a shared device nobody owns can be put on a team directly (devices_update with team_id). To give a team's devices a policy, make a dynamic group whose rule has team_ids and assign the policy to that group."},
 		func(ctx context.Context, _ op.Empty) (op.Page[*core.Team], error) {
 			ts, err := a.Store.Teams(ctx)
 			if ts == nil {
@@ -130,7 +131,7 @@ func registerPeople(a *app.App, r *op.Registry) {
 
 	op.Register(r, op.Meta{ID: "teams.delete", Method: "DELETE", Path: "/teams/{id}", Tag: "teams", Role: op.Admin, Destructive: true,
 		Summary:     "Delete a team",
-		Description: "Its people and their devices stay. Refused while a group rule uses the team: change the rule first."},
+		Description: "Its people and their devices stay; devices that were on the team directly are on no team afterwards. Refused while a group rule uses the team: change the rule first."},
 		func(ctx context.Context, in idIn) (op.Empty, error) { return op.Empty{}, a.DeleteTeam(ctx, in.ID) })
 
 	type membersIn struct {

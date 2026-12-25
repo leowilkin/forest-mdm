@@ -71,9 +71,9 @@ export function useTeams() {
   return useQuery({ queryKey: ["teams"], queryFn: api.teams, staleTime: 15_000 });
 }
 
-/** Who a device belongs to: its person, or the older free-text label. */
+/** Who a device belongs to: its person, else its own team, else the older free-text label. */
 export function ownerOf(d: Device): string {
-  return d.person?.name || d.assigned_user || "";
+  return d.person?.name || (d.team ? `${d.team.name} (team)` : "") || d.assigned_user || "";
 }
 
 /** A dialog to choose devices by searching, for adding to groups and running scripts. */

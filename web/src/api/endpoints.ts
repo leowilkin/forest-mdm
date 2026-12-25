@@ -53,7 +53,7 @@ export const api = {
   updatePerson: (personId: string, b: Omit<Body<"people.update">, "id">) => send<T.Person>("PATCH", `/people/${id(personId)}`, b),
   deletePerson: (personId: string) => send<void>("DELETE", `/people/${id(personId)}`),
   unmatchedLabels: () => page<T.OwnerLabel>("/people/unmatched-labels"),
-  assignLabel: (label: string, personId: string) => send<Ok<"people.assign_label">>("POST", "/people/assign-label", { label, person_id: personId }),
+  assignLabel: (label: string, to: { person_id: string } | { team_id: string }) => send<Ok<"people.assign_label">>("POST", "/people/assign-label", { label, ...to }),
 
   teams: () => page<T.Team>("/teams"),
   team: (teamId: string) => get<T.Team>(`/teams/${id(teamId)}`),

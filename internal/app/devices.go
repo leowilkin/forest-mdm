@@ -246,9 +246,10 @@ func (a *App) MergeDevices(ctx context.Context, sourceID, targetID string) (*cor
 	fill(&dst.Model, src.Model)
 	fill(&dst.Manufacturer, src.Manufacturer)
 	fill(&dst.PersonID, src.PersonID)
+	fill(&dst.TeamID, src.TeamID)
 	fill(&dst.AssignedUser, src.AssignedUser)
-	if dst.PersonID != "" {
-		dst.AssignedUser = "" // the person replaces the older label
+	if dst.PersonID != "" || dst.TeamID != "" {
+		dst.AssignedUser = "" // a person or team replaces the older label
 	}
 	if src.Notes != "" && src.Notes != dst.Notes {
 		dst.Notes = strings.TrimSpace(dst.Notes + "\n" + src.Notes)

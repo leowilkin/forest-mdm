@@ -535,8 +535,8 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * Rename a device, assign it to a person, or change its notes
-         * @description Assigning a person (person_id) clears the older free-text owner label. The device then belongs to that person's teams, which dynamic groups can match on.
+         * Rename a device, assign it to a person or a team, or change its notes
+         * @description A device can have a person (person_id), a team of its own (team_id, for shared devices nobody owns), or both. It belongs to its own team and to its person's teams, which dynamic groups can match on. Assigning either clears the older free-text owner label.
          */
         patch: operations["devices.update"];
         trace?: never;
@@ -801,8 +801,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Assign every device with an owner label to a person
-         * @description Only devices assigned to nobody are changed. Their label is cleared.
+         * Assign every device with an owner label to a person or a team
+         * @description Give exactly one of person_id and team_id. Only devices with neither a person nor a team are changed. Their label is cleared.
          */
         post: operations["people.assign_label"];
         delete?: never;
@@ -820,7 +820,7 @@ export interface paths {
         };
         /**
          * Owner labels not yet linked to a person
-         * @description Before people existed, a device's owner was a free-text label. Labels that were plain email addresses were assigned to people automatically. These are the rest, with how many devices carry each. Assign each to a person with people_assign_label.
+         * @description Before people existed, a device's owner was a free-text label. Labels that were plain email addresses were assigned to people automatically. These are the rest, on devices with neither a person nor a team, with how many devices carry each. Assign each to a person or a team with people_assign_label.
          */
         get: operations["people.unmatched_labels"];
         put?: never;
@@ -1120,7 +1120,7 @@ export interface paths {
         };
         /**
          * List teams
-         * @description A team is a set of people. A device belongs to the teams of the person it is assigned to. To give a team's devices a policy, make a dynamic group whose rule has team_ids and assign the policy to that group.
+         * @description A team is a set of people. A device belongs to the teams of the person it is assigned to, and a shared device nobody owns can be put on a team directly (devices_update with team_id). To give a team's devices a policy, make a dynamic group whose rule has team_ids and assign the policy to that group.
          */
         get: operations["teams.list"];
         put?: never;
@@ -1148,7 +1148,7 @@ export interface paths {
         post?: never;
         /**
          * Delete a team
-         * @description Its people and their devices stay. Refused while a group rule uses the team: change the rule first.
+         * @description Its people and their devices stay; devices that were on the team directly are on no team afterwards. Refused while a group rule uses the team: change the rule first.
          */
         delete: operations["teams.delete"];
         options?: never;
@@ -2958,7 +2958,14 @@ export interface operations {
                                 name: string;
                                 email?: string;
                             };
-                            /** @description read-only: the teams of the assigned person */
+                            /** @description a team the device belongs to directly, for shared devices nobody owns */
+                            team_id?: string;
+                            /** @description read-only: name of the team in team_id */
+                            team?: null | {
+                                id: string;
+                                name: string;
+                            };
+                            /** @description read-only: every team the device belongs to: team_id plus the teams of the assigned person */
                             team_ids: null | string[];
                             /** @description older free-text owner label. Assign a person with person_id instead; doing so clears this label. people_unmatched_labels lists the labels still in use */
                             assigned_user?: string;
@@ -3142,7 +3149,14 @@ export interface operations {
                             name: string;
                             email?: string;
                         };
-                        /** @description read-only: the teams of the assigned person */
+                        /** @description a team the device belongs to directly, for shared devices nobody owns */
+                        team_id?: string;
+                        /** @description read-only: name of the team in team_id */
+                        team?: null | {
+                            id: string;
+                            name: string;
+                        };
+                        /** @description read-only: every team the device belongs to: team_id plus the teams of the assigned person */
                         team_ids: null | string[];
                         /** @description older free-text owner label. Assign a person with person_id instead; doing so clears this label. people_unmatched_labels lists the labels still in use */
                         assigned_user?: string;
@@ -3290,6 +3304,8 @@ export interface operations {
                     name?: null | string;
                     /** @description assign the device to this person; an empty string assigns it to nobody */
                     person_id?: null | string;
+                    /** @description put the device on this team directly, for shared devices nobody owns; an empty string takes it off */
+                    team_id?: null | string;
                     /** @description older free-text owner label; prefer person_id */
                     assigned_user?: null | string;
                     notes?: null | string;
@@ -3322,7 +3338,14 @@ export interface operations {
                             name: string;
                             email?: string;
                         };
-                        /** @description read-only: the teams of the assigned person */
+                        /** @description a team the device belongs to directly, for shared devices nobody owns */
+                        team_id?: string;
+                        /** @description read-only: name of the team in team_id */
+                        team?: null | {
+                            id: string;
+                            name: string;
+                        };
+                        /** @description read-only: every team the device belongs to: team_id plus the teams of the assigned person */
                         team_ids: null | string[];
                         /** @description older free-text owner label. Assign a person with person_id instead; doing so clears this label. people_unmatched_labels lists the labels still in use */
                         assigned_user?: string;
@@ -3594,7 +3617,14 @@ export interface operations {
                             name: string;
                             email?: string;
                         };
-                        /** @description read-only: the teams of the assigned person */
+                        /** @description a team the device belongs to directly, for shared devices nobody owns */
+                        team_id?: string;
+                        /** @description read-only: name of the team in team_id */
+                        team?: null | {
+                            id: string;
+                            name: string;
+                        };
+                        /** @description read-only: every team the device belongs to: team_id plus the teams of the assigned person */
                         team_ids: null | string[];
                         /** @description older free-text owner label. Assign a person with person_id instead; doing so clears this label. people_unmatched_labels lists the labels still in use */
                         assigned_user?: string;
@@ -4098,7 +4128,7 @@ export interface operations {
                                 assigned_user_contains?: string;
                                 /** @description match devices assigned to any of these people */
                                 person_ids?: null | string[];
-                                /** @description match devices whose person is on any of these teams */
+                                /** @description match devices that belong to any of these teams, directly or through their person */
                                 team_ids?: null | string[];
                             };
                             /** @description true for the All devices group, which cannot be deleted */
@@ -4160,7 +4190,7 @@ export interface operations {
                         assigned_user_contains?: string;
                         /** @description match devices assigned to any of these people */
                         person_ids?: null | string[];
-                        /** @description match devices whose person is on any of these teams */
+                        /** @description match devices that belong to any of these teams, directly or through their person */
                         team_ids?: null | string[];
                     };
                 };
@@ -4192,7 +4222,7 @@ export interface operations {
                             assigned_user_contains?: string;
                             /** @description match devices assigned to any of these people */
                             person_ids?: null | string[];
-                            /** @description match devices whose person is on any of these teams */
+                            /** @description match devices that belong to any of these teams, directly or through their person */
                             team_ids?: null | string[];
                         };
                         /** @description true for the All devices group, which cannot be deleted */
@@ -4260,7 +4290,7 @@ export interface operations {
                             assigned_user_contains?: string;
                             /** @description match devices assigned to any of these people */
                             person_ids?: null | string[];
-                            /** @description match devices whose person is on any of these teams */
+                            /** @description match devices that belong to any of these teams, directly or through their person */
                             team_ids?: null | string[];
                         };
                         /** @description true for the All devices group, which cannot be deleted */
@@ -4359,7 +4389,7 @@ export interface operations {
                         assigned_user_contains?: string;
                         /** @description match devices assigned to any of these people */
                         person_ids?: null | string[];
-                        /** @description match devices whose person is on any of these teams */
+                        /** @description match devices that belong to any of these teams, directly or through their person */
                         team_ids?: null | string[];
                     };
                 };
@@ -4391,7 +4421,7 @@ export interface operations {
                             assigned_user_contains?: string;
                             /** @description match devices assigned to any of these people */
                             person_ids?: null | string[];
-                            /** @description match devices whose person is on any of these teams */
+                            /** @description match devices that belong to any of these teams, directly or through their person */
                             team_ids?: null | string[];
                         };
                         /** @description true for the All devices group, which cannot be deleted */
@@ -4465,7 +4495,7 @@ export interface operations {
                             assigned_user_contains?: string;
                             /** @description match devices assigned to any of these people */
                             person_ids?: null | string[];
-                            /** @description match devices whose person is on any of these teams */
+                            /** @description match devices that belong to any of these teams, directly or through their person */
                             team_ids?: null | string[];
                         };
                         /** @description true for the All devices group, which cannot be deleted */
@@ -4539,7 +4569,7 @@ export interface operations {
                             assigned_user_contains?: string;
                             /** @description match devices assigned to any of these people */
                             person_ids?: null | string[];
-                            /** @description match devices whose person is on any of these teams */
+                            /** @description match devices that belong to any of these teams, directly or through their person */
                             team_ids?: null | string[];
                         };
                         /** @description true for the All devices group, which cannot be deleted */
@@ -4710,7 +4740,10 @@ export interface operations {
                 "application/json": {
                     /** @description exactly as people_unmatched_labels lists it */
                     label: string;
-                    person_id: string;
+                    /** @description give the devices to this person */
+                    person_id?: string;
+                    /** @description or put them on this team directly, for shared devices nobody owns */
+                    team_id?: string;
                 };
             };
         };
@@ -6874,7 +6907,7 @@ export interface operations {
                             name: string;
                             description?: string;
                             person_count: number;
-                            /** @description devices assigned to the team's people */
+                            /** @description devices assigned to the team directly or to its people */
                             device_count: number;
                             /** Format: date-time */
                             created_at: null | string;
@@ -6932,7 +6965,7 @@ export interface operations {
                         name: string;
                         description?: string;
                         person_count: number;
-                        /** @description devices assigned to the team's people */
+                        /** @description devices assigned to the team directly or to its people */
                         device_count: number;
                         /** Format: date-time */
                         created_at: null | string;
@@ -6982,7 +7015,7 @@ export interface operations {
                         name: string;
                         description?: string;
                         person_count: number;
-                        /** @description devices assigned to the team's people */
+                        /** @description devices assigned to the team directly or to its people */
                         device_count: number;
                         /** Format: date-time */
                         created_at: null | string;
@@ -7078,7 +7111,7 @@ export interface operations {
                         name: string;
                         description?: string;
                         person_count: number;
-                        /** @description devices assigned to the team's people */
+                        /** @description devices assigned to the team directly or to its people */
                         device_count: number;
                         /** Format: date-time */
                         created_at: null | string;
@@ -7134,7 +7167,7 @@ export interface operations {
                         name: string;
                         description?: string;
                         person_count: number;
-                        /** @description devices assigned to the team's people */
+                        /** @description devices assigned to the team directly or to its people */
                         device_count: number;
                         /** Format: date-time */
                         created_at: null | string;
@@ -7190,7 +7223,7 @@ export interface operations {
                         name: string;
                         description?: string;
                         person_count: number;
-                        /** @description devices assigned to the team's people */
+                        /** @description devices assigned to the team directly or to its people */
                         device_count: number;
                         /** Format: date-time */
                         created_at: null | string;
