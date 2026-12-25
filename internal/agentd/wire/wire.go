@@ -14,6 +14,7 @@ const (
 	PathEnroll  = "/agent/v1/enroll"
 	PathCheckin = "/agent/v1/checkin"
 	PathLeave   = "/agent/v1/leave"
+	PathStatus  = "/agent/v1/status"
 )
 
 // HeaderInstall carries the install id next to the bearer secret.
@@ -22,6 +23,10 @@ const HeaderInstall = "X-Forest-Install"
 // ErrorUnenrolled is the error code of the 401 that tells an agent it is no
 // longer enrolled.
 const ErrorUnenrolled = "unenrolled"
+
+// ErrorAlreadyEnrolled is the error code of the 409 that refuses an install
+// id which is enrolled and was not proven with PreviousSecret.
+const ErrorAlreadyEnrolled = "already_enrolled"
 
 // MaxWaitSeconds is the longest the server holds a check-in open.
 const MaxWaitSeconds = 50
@@ -38,6 +43,10 @@ type EnrollRequest struct {
 	Manufacturer string        `json:"manufacturer,omitempty"`
 	OSVersion    string        `json:"os_version,omitempty"`
 	AgentVersion string        `json:"agent_version,omitempty"`
+	// PreviousSecret proves that an install id which is already enrolled
+	// belongs to this agent. Without it the server refuses to re-enroll the
+	// id, because an install id alone could be copied.
+	PreviousSecret string `json:"previous_secret,omitempty"`
 }
 
 type EnrollResponse struct {
@@ -97,8 +106,30 @@ type Policy struct {
 	Spec     core.PolicySpec `json:"spec"`
 }
 
+// StatusResponse answers GET /agent/v1/status: the agent's credentials are valid.
+type StatusResponse struct {
+	DeviceID string `json:"device_id"`
+}
+
 // ErrorResponse is the body of every non-200 answer.
 type ErrorResponse struct {
 	Error   string `json:"error"`
 	Message string `json:"message"`
+}
+
+// Settings lists the policy setting keys the agent acts on for a platform.
+// The server declares exactly this list, so it sends the agent only the
+// policy sections the agent handles; the agent's own code is checked against
+// it in a test. What "acts on" means per key and platform (enforced, or only
+// verified and reported) is in docs/agent.md.
+func Settings(p core.Platform) []string {
+	switch p {
+	case core.Linux, core.Windows:
+		return []string{"scripts", "firewall", "os_updates", "screen_lock", "disk_encryption", "passcode"}
+	case core.MacOS:
+		// No passcode: macOS only accepts password rules from an MDM
+		// profile, and the agent has no honest way to check them.
+		return []string{"scripts", "firewall", "os_updates", "screen_lock", "disk_encryption"}
+	}
+	return nil
 }
