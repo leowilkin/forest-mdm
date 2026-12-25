@@ -48,7 +48,9 @@ type EnrollRequest struct {
 // existing device on the strength of those values. A second channel for the
 // same machine becomes its own record, which an administrator can combine
 // with MergeDevices (the console suggests it when serials match). Coming back
-// on the same channel id needs Reenroll.
+// on the same channel id needs Reenroll. The one way to join an existing
+// record directly is an enrollment link an administrator made for that device
+// (Token.DeviceID): single use, and only for a channel the device lacks.
 func (a *App) Enroll(ctx context.Context, r EnrollRequest) (*core.Device, error) {
 	if r.Channel == "" || r.ExternalID == "" || !r.Platform.Valid() {
 		return nil, fmt.Errorf("enroll: channel, external id and a valid platform are required")
@@ -58,8 +60,9 @@ func (a *App) Enroll(ctx context.Context, r EnrollRequest) (*core.Device, error)
 	}
 	now := core.Now()
 	var d *core.Device
-	created := false
+	created, relink := false, false
 	if link, err := a.Store.ChannelLink(ctx, r.Channel, r.ExternalID); err == nil {
+		relink = true
 		if !r.Reenroll {
 			return nil, op.Conflict("this device is already enrolled; remove it from Forest or unenroll it first")
 		}
@@ -70,13 +73,27 @@ func (a *App) Enroll(ctx context.Context, r EnrollRequest) (*core.Device, error)
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
-	if r.Token != nil {
-		ok, err := a.Store.UseEnrollmentToken(ctx, r.Token.ID)
-		if err != nil {
+	if r.Token != nil && r.Token.DeviceID != "" {
+		// The link was made by an administrator for one device: attach to it.
+		target, err := a.Store.Device(ctx, r.Token.DeviceID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, op.Forbidden("the device this enrollment link was made for no longer exists")
+		} else if err != nil {
 			return nil, err
 		}
-		if !ok {
-			return nil, op.Forbidden("this enrollment link is no longer valid")
+		if d != nil && d.ID != target.ID {
+			return nil, op.Conflict("this device is already enrolled as a different device; remove that record first")
+		}
+		if target.Platform != r.Platform {
+			return nil, op.Conflict("this enrollment link was made for a %s device", target.Platform)
+		}
+		if d == nil {
+			if _, err := a.Store.ChannelLinkForDevice(ctx, target.ID, r.Channel); err == nil {
+				return nil, op.Conflict("that device is already connected this way; remove the old connection first")
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return nil, err
+			}
+			d = target
 		}
 	}
 	if d == nil {
@@ -103,17 +120,44 @@ func (a *App) Enroll(ctx context.Context, r EnrollRequest) (*core.Device, error)
 	if d.EnrolledAt.IsZero() {
 		d.EnrolledAt = now
 	}
-	var err error
-	if created {
-		err = a.Store.InsertDevice(ctx, a.Store, d)
-	} else {
-		err = a.Store.SaveDevice(ctx, a.Store, d)
-	}
-	if err != nil {
-		return nil, err
-	}
+	// Counting the link's use, saving the device and writing the channel link
+	// succeed or fail together. A new link is inserted, never upserted, so two
+	// enrollments racing for the same id (or for the same channel of one
+	// device) cannot both win: the database keys refuse the second.
 	link := &core.DeviceChannel{DeviceID: d.ID, Channel: r.Channel, ExternalID: r.ExternalID, State: r.State, EnrolledAt: now, LastSeenAt: now}
-	if err := a.Store.UpsertChannelLink(ctx, a.Store, link); err != nil {
+	errSpent := errors.New("enrollment link spent")
+	err := a.Store.Tx(ctx, func(tx *store.Tx) error {
+		if r.Token != nil {
+			if ok, err := a.Store.UseEnrollmentToken(ctx, tx, r.Token.ID); err != nil {
+				return err
+			} else if !ok {
+				return errSpent
+			}
+		}
+		if created {
+			if err := a.Store.InsertDevice(ctx, tx, d); err != nil {
+				return err
+			}
+		} else if err := a.Store.SaveDevice(ctx, tx, d); err != nil {
+			return err
+		}
+		if relink {
+			return a.Store.UpsertChannelLink(ctx, tx, link)
+		}
+		return a.Store.InsertChannelLink(ctx, tx, link)
+	})
+	if errors.Is(err, errSpent) {
+		return nil, op.Forbidden("this enrollment link is no longer valid")
+	} else if err != nil {
+		if !relink {
+			// Lost a race: someone else created the link while we were working.
+			if _, e := a.Store.ChannelLink(ctx, r.Channel, r.ExternalID); e == nil {
+				return nil, op.Conflict("this device is already enrolled; remove it from Forest or unenroll it first")
+			}
+			if _, e := a.Store.ChannelLinkForDevice(ctx, d.ID, r.Channel); e == nil {
+				return nil, op.Conflict("that device is already connected this way; remove the old connection first")
+			}
+		}
 		return nil, err
 	}
 	if r.Token != nil && r.Token.GroupID != "" && r.Token.GroupID != core.AllDevicesGroupID {
@@ -485,6 +529,8 @@ type DesiredPolicy struct {
 // DesiredPolicies returns the policies a channel should enforce on a device
 // right now, highest priority first. Policies with nothing the channel can
 // enforce are left out (the core has already marked them unsupported).
+// Each spec is cut down to the settings the channel declares for the device's
+// platform, so secrets in other sections never leave the server.
 func (a *App) DesiredPolicies(ctx context.Context, deviceID, channel string) ([]DesiredPolicy, error) {
 	d, err := a.Store.Device(ctx, deviceID)
 	if err != nil {
@@ -502,7 +548,9 @@ func (a *App) DesiredPolicies(ctx context.Context, deviceID, channel string) ([]
 	var out []DesiredPolicy
 	for _, p := range pols {
 		if use := intersect(p.Spec.UsedSettings(), supported); len(use) > 0 {
-			out = append(out, DesiredPolicy{Policy: p, Settings: use})
+			cut := *p
+			cut.Spec = p.Spec.Only(use)
+			out = append(out, DesiredPolicy{Policy: &cut, Settings: use})
 		}
 	}
 	return out, nil

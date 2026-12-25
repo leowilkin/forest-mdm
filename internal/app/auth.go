@@ -85,14 +85,20 @@ func (a *App) CreateUser(ctx context.Context, email, name, role, password string
 
 // CreateFirstAdmin creates the first administrator, guarded by the setup code.
 func (a *App) CreateFirstAdmin(ctx context.Context, code, email, name, password string) (*core.User, error) {
+	code0 := a.SetupCode()
+	// One at a time, so two requests cannot both find the instance empty.
 	a.setupMu.Lock()
-	initialized := a.Initialized(ctx)
-	a.setupMu.Unlock()
-	if initialized {
+	defer a.setupMu.Unlock()
+	if a.Initialized(ctx) {
 		return nil, op.Conflict("this instance is already set up; sign in instead")
 	}
+	key := "setup:" + op.ActorFrom(ctx).IP
+	if a.logins.blocked(key) {
+		return nil, op.Errorf(429, "too_many_attempts", "too many wrong setup codes; wait a few minutes")
+	}
 	norm := func(s string) string { return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(s), "-", "")) }
-	if subtle.ConstantTimeCompare([]byte(norm(code)), []byte(norm(a.SetupCode()))) != 1 {
+	if subtle.ConstantTimeCompare([]byte(norm(code)), []byte(norm(code0))) != 1 {
+		a.logins.fail(key)
 		return nil, op.Invalid("setup_code", "that is not the setup code from the server log")
 	}
 	return a.CreateUser(ctx, email, name, string(op.Admin), password)
@@ -158,21 +164,51 @@ func (a *App) Login(ctx context.Context, email, password string) (*core.User, st
 		a.logins.fail(keys...)
 		return nil, "", op.Errorf(401, "bad_credentials", "wrong email or password")
 	}
-	token, err := a.NewSession(ctx, u.ID)
+	// The session is only stored while the hash that was just checked is still
+	// the user's password, so a sign-in racing a password change cannot outlive it.
+	token := NewSecret(32)
+	ok, err := a.Store.StartSession(ctx, HashSecret(token), u.ID, u.PasswordHash, core.Now().After(SessionTTL))
 	if err != nil {
 		return nil, "", err
 	}
+	if !ok {
+		return nil, "", op.Errorf(401, "bad_credentials", "wrong email or password")
+	}
 	u.LastLoginAt = core.Now()
-	_ = a.Store.UpdateUser(ctx, u)
 	actx := op.WithActor(ctx, &op.Actor{Type: "user", ID: u.ID, Name: u.Email, IP: ip})
 	a.Audit(actx, "auth.login", "user", u.ID, nil)
 	return u, token, nil
 }
 
-// NewSession starts a console session for a user and returns its token.
+// NewSession starts a console session for a user without asking for a
+// password. It is for the first administrator, right after they are created.
 func (a *App) NewSession(ctx context.Context, userID string) (string, error) {
 	token := NewSecret(32)
 	return token, a.Store.InsertSession(ctx, HashSecret(token), userID, core.Now().After(SessionTTL))
+}
+
+// ChangePassword replaces a user's password after checking the current one,
+// ends all their sessions and returns the token of one new session.
+func (a *App) ChangePassword(ctx context.Context, userID, current, next string) (string, error) {
+	u, err := a.Store.User(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	if !CheckPassword(u.PasswordHash, current) {
+		return "", op.Invalid("current", "that is not your current password")
+	}
+	if len(next) < 10 {
+		return "", op.Invalid("new", "use at least 10 characters")
+	}
+	token := NewSecret(32)
+	ok, err := a.Store.ChangePassword(ctx, u.ID, u.PasswordHash, HashPassword(next), HashSecret(token), core.Now().After(SessionTTL))
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", op.Conflict("your password was changed a moment ago; sign in again")
+	}
+	return token, nil
 }
 
 // ActorForSession resolves a session cookie value to an actor.
