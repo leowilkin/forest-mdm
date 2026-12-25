@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 
 	"forestmdm/internal/core"
@@ -125,13 +127,27 @@ func (s *Store) GroupDeviceIDs(ctx context.Context, groupID string) ([]string, e
 
 const policyCols = `id, name, description, enabled, priority, version, spec, created_at, updated_at`
 
-func scanPolicy(sc scanner) (*core.Policy, error) {
+const sealedPrefix = "sealed:"
+
+func (s *Store) scanPolicy(sc scanner) (*core.Policy, error) {
 	var p core.Policy
 	var spec string
 	if err := sc.Scan(&p.ID, &p.Name, &p.Description, &p.Enabled, &p.Priority, &p.Version, &spec, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(spec), &p.Spec)
+	raw := []byte(spec)
+	if strings.HasPrefix(spec, sealedPrefix) {
+		if s.Open == nil {
+			return nil, errors.New("policy is encrypted but the store has no key")
+		}
+		var err error
+		if raw, err = s.Open(strings.TrimPrefix(spec, sealedPrefix)); err != nil {
+			return nil, fmt.Errorf("policy %s: cannot decrypt; was FOREST_SECRET_KEY changed? %w", p.ID, err)
+		}
+	}
+	if err := json.Unmarshal(raw, &p.Spec); err != nil {
+		return nil, fmt.Errorf("policy %s: %w", p.ID, err)
+	}
 	p.GroupIDs = []string{}
 	return &p, nil
 }
@@ -163,7 +179,7 @@ func (s *Store) attachPolicyGroups(ctx context.Context, ps []*core.Policy) error
 
 func (s *Store) Policies(ctx context.Context) ([]*core.Policy, error) {
 	rows, err := s.Query(ctx, `SELECT `+policyCols+` FROM policies ORDER BY priority DESC, LOWER(name)`)
-	ps, err := collect(rows, err, scanPolicy)
+	ps, err := collect(rows, err, s.scanPolicy)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +187,7 @@ func (s *Store) Policies(ctx context.Context) ([]*core.Policy, error) {
 }
 
 func (s *Store) Policy(ctx context.Context, id string) (*core.Policy, error) {
-	p, err := scanPolicy(s.QueryRow(ctx, `SELECT `+policyCols+` FROM policies WHERE id = ?`, id))
+	p, err := s.scanPolicy(s.QueryRow(ctx, `SELECT `+policyCols+` FROM policies WHERE id = ?`, id))
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -180,12 +196,16 @@ func (s *Store) Policy(ctx context.Context, id string) (*core.Policy, error) {
 
 // SavePolicy inserts or updates a policy and its group assignments.
 func (s *Store) SavePolicy(ctx context.Context, p *core.Policy) error {
-	spec, _ := json.Marshal(p.Spec)
+	specJSON, _ := json.Marshal(p.Spec)
+	spec := string(specJSON)
+	if s.Seal != nil {
+		spec = sealedPrefix + s.Seal(specJSON)
+	}
 	return s.Tx(ctx, func(tx *Tx) error {
 		_, err := tx.Exec(ctx, `INSERT INTO policies (`+policyCols+`) VALUES (`+placeholders(9)+`)
 			ON CONFLICT (id) DO UPDATE SET name = excluded.name, description = excluded.description, enabled = excluded.enabled,
 			priority = excluded.priority, version = excluded.version, spec = excluded.spec, updated_at = excluded.updated_at`,
-			p.ID, p.Name, p.Description, p.Enabled, p.Priority, p.Version, string(spec), p.CreatedAt, p.UpdatedAt)
+			p.ID, p.Name, p.Description, p.Enabled, p.Priority, p.Version, spec, p.CreatedAt, p.UpdatedAt)
 		if err != nil {
 			return err
 		}
@@ -212,7 +232,7 @@ func (s *Store) PoliciesForDevice(ctx context.Context, deviceID string) ([]*core
 	rows, err := s.Query(ctx, `SELECT `+policyCols+` FROM policies WHERE enabled = TRUE AND id IN (
 		SELECT policy_id FROM policy_groups WHERE group_id = 'all' OR group_id IN (SELECT group_id FROM group_members WHERE device_id = ?))
 		ORDER BY priority DESC, LOWER(name)`, deviceID)
-	return collect(rows, err, scanPolicy)
+	return collect(rows, err, s.scanPolicy)
 }
 
 func scanPolicyStatus(sc scanner) (core.PolicyStatus, error) {

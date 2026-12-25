@@ -426,3 +426,195 @@ func TestGuides(t *testing.T) {
 		t.Fatalf("instance guide state: %s", inst.State)
 	}
 }
+
+// login signs a fresh browser-like client in and returns it.
+func (h *harness) login(email, password string) (*http.Client, int) {
+	jar, _ := cookiejar.New(nil)
+	c := &http.Client{Jar: jar}
+	b, _ := json.Marshal(map[string]string{"email": email, "password": password})
+	resp, err := c.Post(h.srv.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(b))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	resp.Body.Close()
+	return c, resp.StatusCode
+}
+
+func cookieGet(c *http.Client, url string) int {
+	resp, err := c.Get(url)
+	if err != nil {
+		return 0
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func TestCommandRoles(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"name": "t"}, &tok)
+	ag := &agentClient{h: h, installID: "install-roles"}
+	ag.enroll(tok.Secret, core.Linux, "box")
+	var operator struct{ Token string }
+	h.must("POST", "/api/v1/api-tokens", map[string]any{"name": "op", "role": "operator"}, &operator)
+
+	path := "/api/v1/devices/" + ag.deviceID + "/commands"
+	for _, typ := range []string{"run_script", "raw", "wipe", "unenroll", "install_app"} {
+		if code := h.do("POST", path, map[string]any{"type": typ, "payload": map[string]any{"script": "id"}}, operator.Token, nil); code != 403 {
+			t.Errorf("operator sending %s: want 403, got %d", typ, code)
+		}
+	}
+	if code := h.do("POST", "/api/v1/commands", map[string]any{"type": "run_script", "device_ids": []string{ag.deviceID}, "payload": map[string]any{"script": "id"}}, operator.Token, nil); code != 403 {
+		t.Errorf("operator bulk run_script: want 403, got %d", code)
+	}
+	if code := h.do("POST", path, map[string]any{"type": "restart"}, operator.Token, nil); code != 200 {
+		t.Errorf("operator sending restart: want 200, got %d", code)
+	}
+	// Operators can run a script an administrator saved.
+	var script core.Script
+	h.must("POST", "/api/v1/scripts", map[string]any{"name": "uptime", "content": "uptime"}, &script)
+	if code := h.do("POST", "/api/v1/scripts/"+script.ID+"/run", map[string]any{"device_ids": []string{ag.deviceID}}, operator.Token, nil); code != 200 {
+		t.Errorf("operator running a saved script: want 200, got %d", code)
+	}
+	if code := h.do("POST", "/api/v1/scripts", map[string]any{"name": "x", "content": "id"}, operator.Token, nil); code != 403 {
+		t.Errorf("operator saving a script: want 403, got %d", code)
+	}
+}
+
+func TestPolicySecrets(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"name": "t"}, &tok)
+	var viewer struct{ Token string }
+	h.must("POST", "/api/v1/api-tokens", map[string]any{"name": "ro", "role": "viewer"}, &viewer)
+
+	spec := map[string]any{
+		"firewall": map[string]any{"enabled": true},
+		"wifi":     []map[string]any{{"ssid": "Office", "security": "wpa2", "password": "hunter2-wifi"}},
+		"custom":   map[string]any{"windows_csp": []map[string]any{{"loc_uri": "./Vendor/Example", "data": "vpn-shared-secret"}}},
+	}
+	var created json.RawMessage
+	var pol core.Policy
+	h.must("POST", "/api/v1/policies", map[string]any{"name": "Net", "group_ids": []string{"all"}, "spec": spec}, &created)
+	_ = json.Unmarshal(created, &pol)
+	if strings.Contains(string(created), "hunter2-wifi") {
+		t.Fatal("create response returns the Wi-Fi password")
+	}
+
+	read := func(token string) string {
+		var raw json.RawMessage
+		if code := h.do("GET", "/api/v1/policies/"+pol.ID, nil, token, &raw); code != 200 {
+			t.Fatalf("read policy: %d", code)
+		}
+		var list json.RawMessage
+		h.do("GET", "/api/v1/policies", nil, token, &list)
+		return string(raw) + string(list)
+	}
+	admin := read(h.token)
+	if strings.Contains(admin, "hunter2-wifi") || !strings.Contains(admin, `"password_set":true`) || !strings.Contains(admin, "vpn-shared-secret") {
+		t.Fatalf("admin read should hide the Wi-Fi password, flag it as set, and show custom payloads: %s", admin)
+	}
+	ro := read(viewer.Token)
+	if strings.Contains(ro, "hunter2-wifi") || strings.Contains(ro, "vpn-shared-secret") || !strings.Contains(ro, `"redacted":true`) {
+		t.Fatalf("viewer read leaks secrets: %s", ro)
+	}
+
+	// At rest the spec is sealed.
+	var stored string
+	if err := h.app.Store.QueryRow(context.Background(), `SELECT spec FROM policies WHERE id = ?`, pol.ID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(stored, "sealed:") || strings.Contains(stored, "hunter2") || strings.Contains(stored, "Office") {
+		t.Fatalf("policy spec is not encrypted at rest: %.60s", stored)
+	}
+
+	// Saving the policy back as the console would (no password) keeps the stored password,
+	// and the device still receives the real one.
+	var got struct{ Spec map[string]any }
+	h.must("GET", "/api/v1/policies/"+pol.ID, nil, &got)
+	got.Spec["firewall"] = map[string]any{"enabled": false}
+	h.must("PATCH", "/api/v1/policies/"+pol.ID, map[string]any{"spec": got.Spec}, nil)
+	desired, err := h.app.Store.PoliciesForDevice(context.Background(), "nobody")
+	if err != nil || len(desired) != 1 || desired[0].Spec.WiFi[0].Password != "hunter2-wifi" || desired[0].Version != 2 {
+		t.Fatalf("password lost on update: %+v %v", desired, err)
+	}
+}
+
+func TestPasswordChangeEndsSessions(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	const email, pass = "admin@example.test", "correct horse battery"
+	thief, code := h.login(email, pass)
+	if code != 200 || cookieGet(thief, h.srv.URL+"/api/v1/auth/me") != 200 {
+		t.Fatalf("second session: %d", code)
+	}
+	if code := h.do("POST", "/api/v1/auth/password", map[string]string{"current": pass, "new": "a brand new passphrase"}, "cookie", nil); code != 204 {
+		t.Fatalf("change password: %d", code)
+	}
+	if got := cookieGet(thief, h.srv.URL+"/api/v1/auth/me"); got != 401 {
+		t.Fatalf("other session after password change: want 401, got %d", got)
+	}
+	if code := h.do("GET", "/api/v1/auth/me", nil, "cookie", nil); code != 200 {
+		t.Fatalf("the caller should stay signed in with a fresh session, got %d", code)
+	}
+	if _, code := h.login(email, pass); code != 401 {
+		t.Fatalf("old password still works: %d", code)
+	}
+}
+
+func TestLoginLimiterNormalizesEmail(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	variants := []string{"victim@example.test", " victim@example.test", "VICTIM@example.test", "victim@example.test ", "Victim@Example.Test"}
+	last := 0
+	for i := 0; i < 12; i++ {
+		last = h.do("POST", "/api/v1/auth/login", map[string]string{"email": variants[i%len(variants)], "password": "wrong-password"}, "", nil)
+	}
+	if last != 429 {
+		t.Fatalf("spelling variants of one email must share a limit: want 429, got %d", last)
+	}
+}
+
+func TestEnrollmentDoesNotTrustClaimedIdentity(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"name": "t"}, &tok)
+
+	victim := &agentClient{h: h, installID: "install-victim"}
+	if code := victim.enroll(tok.Secret, core.Linux, "victim"); code != 200 {
+		t.Fatalf("enroll: %d", code)
+	}
+	// Someone with the same enrollment link claims the victim's install id: refused.
+	thief := &agentClient{h: h, installID: "install-victim"}
+	if code := thief.enroll(tok.Secret, core.Linux, "victim"); code != 409 {
+		t.Fatalf("re-enrolling a known install id without its secret: want 409, got %d", code)
+	}
+	if _, code := victim.checkin(agent.CheckinRequest{}); code != 200 {
+		t.Fatalf("the real agent must keep working, got %d", code)
+	}
+	// Claiming the victim's serial from a new install id yields a separate record, not a takeover.
+	clone := &agentClient{h: h, installID: "install-clone"}
+	if code := clone.enroll(tok.Secret, core.Linux, "victim"); code != 200 || clone.deviceID == victim.deviceID {
+		t.Fatalf("same serial must not merge automatically: %d %s", code, clone.deviceID)
+	}
+	var dev struct {
+		SameHardware []string `json:"same_hardware"`
+	}
+	h.must("GET", "/api/v1/devices/"+victim.deviceID, nil, &dev)
+	if len(dev.SameHardware) != 1 || dev.SameHardware[0] != clone.deviceID {
+		t.Fatalf("same_hardware hint: %+v", dev.SameHardware)
+	}
+	// Two agent enrollments are two machines: merging them is refused.
+	if code := h.do("POST", "/api/v1/devices/"+victim.deviceID+"/merge", map[string]string{"source_id": clone.deviceID}, h.token, nil); code != 409 {
+		t.Fatalf("merging two devices on the same channel: want 409, got %d", code)
+	}
+	// The real agent can re-enroll by proving its previous secret.
+	var resp agent.EnrollResponse
+	code := h.do("POST", "/agent/v1/enroll", agent.EnrollRequest{Token: tok.Secret, InstallID: "install-victim", Platform: core.Linux, Hostname: "victim", PreviousSecret: victim.secret}, "", &resp)
+	if code != 200 || resp.DeviceID != victim.deviceID {
+		t.Fatalf("re-enroll with proof: %d %+v", code, resp)
+	}
+}

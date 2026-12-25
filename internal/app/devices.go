@@ -32,29 +32,37 @@ type EnrollRequest struct {
 	Token *core.EnrollmentToken
 	// State is channel-private data stored with the link (never exposed by the API).
 	State json.RawMessage
+	// Reenroll must be set by the channel when ExternalID is already linked and
+	// the channel has verified that this really is the same device coming back
+	// (for example it proved possession of its previous credentials). Without
+	// it, enrolling over an existing link is refused, because the identifier
+	// alone is something any holder of an enrollment link could claim.
+	Reenroll bool
 }
 
-// Enroll records that a device joined through a channel. If the same machine
-// is already known (same channel id, or same serial / hardware UUID through
-// another channel) the existing record is reused, so a Mac with both Apple MDM
-// and the agent is one device.
+// Enroll records that a device joined through a channel.
+//
+// Identifiers a device reports about itself (serial, hardware UUID, its id in
+// the channel) are claims, not proof: anyone holding an enrollment link could
+// send someone else's. So Enroll never attaches a new enrollment to an
+// existing device on the strength of those values. A second channel for the
+// same machine becomes its own record, which an administrator can combine
+// with MergeDevices (the console suggests it when serials match). Coming back
+// on the same channel id needs Reenroll.
 func (a *App) Enroll(ctx context.Context, r EnrollRequest) (*core.Device, error) {
 	if r.Channel == "" || r.ExternalID == "" || !r.Platform.Valid() {
 		return nil, fmt.Errorf("enroll: channel, external id and a valid platform are required")
 	}
-	if r.Token != nil {
-		ok, err := a.Store.UseEnrollmentToken(ctx, r.Token.ID)
-		if err != nil {
-			return nil, err
-		}
-		if !ok || !r.Token.Usable() {
-			return nil, op.Forbidden("this enrollment link is no longer valid")
-		}
+	if r.Token != nil && !r.Token.Usable() {
+		return nil, op.Forbidden("this enrollment link is no longer valid")
 	}
 	now := core.Now()
 	var d *core.Device
 	created := false
 	if link, err := a.Store.ChannelLink(ctx, r.Channel, r.ExternalID); err == nil {
+		if !r.Reenroll {
+			return nil, op.Conflict("this device is already enrolled; remove it from Forest or unenroll it first")
+		}
 		d, err = a.Store.Device(ctx, link.DeviceID)
 		if err != nil {
 			return nil, err
@@ -62,11 +70,13 @@ func (a *App) Enroll(ctx context.Context, r EnrollRequest) (*core.Device, error)
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
-	if d == nil {
-		if found, err := a.Store.FindDeviceByHardware(ctx, r.Serial, r.HardwareUUID); err == nil && samePlatformFamily(found.Platform, r.Platform) {
-			d = found
-		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+	if r.Token != nil {
+		ok, err := a.Store.UseEnrollmentToken(ctx, r.Token.ID)
+		if err != nil {
 			return nil, err
+		}
+		if !ok {
+			return nil, op.Forbidden("this enrollment link is no longer valid")
 		}
 	}
 	if d == nil {
@@ -118,9 +128,81 @@ func (a *App) Enroll(ctx context.Context, r EnrollRequest) (*core.Device, error)
 	return a.Store.Device(ctx, d.ID)
 }
 
-func samePlatformFamily(x, y core.Platform) bool {
-	apple := func(p core.Platform) bool { return p == core.IOS || p == core.IPadOS }
-	return x == y || (apple(x) && apple(y))
+// MergeDevices folds the source device into the target: the source's channel
+// links, group memberships and history move to the target and the source
+// record is removed. It is how an administrator says "these two records are
+// the same machine", for example a Mac enrolled through Apple MDM and through
+// the agent. Both devices must be of the same platform, and the target must
+// not already be linked through any channel the source uses.
+func (a *App) MergeDevices(ctx context.Context, sourceID, targetID string) (*core.Device, error) {
+	if sourceID == targetID {
+		return nil, op.BadRequest("choose two different devices")
+	}
+	src, err := a.Store.Device(ctx, sourceID)
+	if err != nil {
+		return nil, wrapNotFound(err, "source device")
+	}
+	dst, err := a.Store.Device(ctx, targetID)
+	if err != nil {
+		return nil, wrapNotFound(err, "target device")
+	}
+	if src.Platform != dst.Platform {
+		return nil, op.Conflict("these devices run different platforms (%s and %s) and cannot be the same machine", src.Platform, dst.Platform)
+	}
+	for _, sl := range src.Channels {
+		for _, dl := range dst.Channels {
+			if sl.Channel == dl.Channel {
+				return nil, op.Conflict("both devices are connected through the %s channel, so they are two different enrollments", sl.Channel)
+			}
+		}
+	}
+	err = a.Store.Tx(ctx, func(tx *store.Tx) error {
+		stmts := []string{
+			`UPDATE device_channels SET device_id = ? WHERE device_id = ?`,
+			`UPDATE commands SET device_id = ? WHERE device_id = ?`,
+			`UPDATE device_software SET device_id = ? WHERE device_id = ?`,
+		}
+		for _, q := range stmts {
+			if _, err := tx.Exec(ctx, q, dst.ID, src.ID); err != nil {
+				return err
+			}
+		}
+		// Memberships: add the ones the target lacks, the rest go with the source row.
+		if _, err := tx.Exec(ctx, `INSERT INTO group_members (group_id, device_id)
+			SELECT group_id, ? FROM group_members WHERE device_id = ?
+			AND group_id NOT IN (SELECT group_id FROM group_members WHERE device_id = ?)`, dst.ID, src.ID, dst.ID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM devices WHERE id = ?`, src.ID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	mergeFacts(&dst.Facts, src.Facts)
+	fill := func(d *string, v string) {
+		if *d == "" {
+			*d = v
+		}
+	}
+	fill(&dst.Serial, src.Serial)
+	fill(&dst.HardwareUUID, src.HardwareUUID)
+	fill(&dst.Model, src.Model)
+	fill(&dst.Manufacturer, src.Manufacturer)
+	fill(&dst.AssignedUser, src.AssignedUser)
+	if src.Notes != "" && src.Notes != dst.Notes {
+		dst.Notes = strings.TrimSpace(dst.Notes + "\n" + src.Notes)
+	}
+	if src.LastSeenAt.Time.After(dst.LastSeenAt.Time) {
+		dst.LastSeenAt = src.LastSeenAt
+	}
+	if err := a.Store.SaveDevice(ctx, a.Store, dst); err != nil {
+		return nil, err
+	}
+	if err := a.DeviceChanged(ctx, dst.ID); err != nil {
+		return nil, err
+	}
+	return a.Store.Device(ctx, dst.ID)
 }
 
 func firstNonEmpty(vals ...string) string {
