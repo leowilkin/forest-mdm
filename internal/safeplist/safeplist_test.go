@@ -47,6 +47,14 @@ func TestUnmarshal(t *testing.T) {
 	}
 	fan = append(fan, []byte{0x08})
 	blowup := build(0, fan...)
+	// An array of 200 references to one 1 MB data object: 200 MB built.
+	big := append([]byte{0x4f, 0x12, 0x00, 0x10, 0x00, 0x00}, make([]byte, 1<<20)...)
+	arr := []byte{0xaf, 0x10, 200}
+	for range 200 {
+		arr = append(arr, 1)
+	}
+	shared := buildWide(0, arr, big)
+	deepXML := []byte(`<?xml version="1.0"?><plist version="1.0">` + strings.Repeat("<array>", 10000) + strings.Repeat("</array>", 10000) + `</plist>`)
 	for name, c := range map[string]struct {
 		data []byte
 		want string
@@ -58,10 +66,30 @@ func TestUnmarshal(t *testing.T) {
 		"bad reference":  {badRef, "damaged"},
 		"shared fan-out": {blowup, "too large"},
 		"truncated":      {[]byte("bplist00"), "damaged"},
+		"shared data":    {shared, "too large"},
+		"deep XML":       {deepXML, "nested too deeply"},
 	} {
 		var v any
 		if err := Unmarshal(c.data, &v); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: err = %v", name, err)
 		}
 	}
+}
+
+// buildWide is build with 4-byte offsets, for objects past 255 bytes.
+func buildWide(top int, objects ...[]byte) []byte {
+	b := []byte("bplist00")
+	var offsets []byte
+	for _, o := range objects {
+		offsets = binary.BigEndian.AppendUint32(offsets, uint32(len(b)))
+		b = append(b, o...)
+	}
+	table := len(b)
+	b = append(b, offsets...)
+	t := make([]byte, 32)
+	t[6], t[7] = 4, 1
+	binary.BigEndian.PutUint64(t[8:], uint64(len(objects)))
+	binary.BigEndian.PutUint64(t[16:], uint64(top))
+	binary.BigEndian.PutUint64(t[24:], uint64(table))
+	return append(b, t...)
 }

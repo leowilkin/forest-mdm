@@ -12,15 +12,18 @@ package safeplist
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/micromdm/plist"
 )
 
 const (
 	maxDepth = 64
-	maxNodes = 1 << 18 // objects the library builds, counting each shared reference again
+	maxNodes = 1 << 18  // objects the library builds, counting each shared reference again
+	maxBytes = 32 << 20 // bytes of data and strings it builds, counted the same way
 )
 
 var errDamaged = errors.New("damaged binary property list")
@@ -38,11 +41,10 @@ func Unmarshal(data []byte, v any) (err error) {
 	return plist.Unmarshal(data, v)
 }
 
-// Check refuses a binary property list the plist library cannot decode
-// safely. XML property lists pass; encoding/xml limits their nesting.
+// Check refuses a property list the plist library cannot decode safely.
 func Check(data []byte) error {
 	if !bytes.HasPrefix(data, []byte("bplist")) {
-		return nil
+		return checkXML(data)
 	}
 	if len(data) < 8+32 {
 		return errDamaged
@@ -63,61 +65,90 @@ func Check(data []byte) error {
 		}
 		offsets[i] = o
 	}
-	c := &checker{data: data[:table], offsets: offsets, refSize: refSize, state: make([]byte, num), nodes: make([]uint64, num)}
-	n, err := c.walk(top, 0)
-	if err != nil {
-		return err
-	}
-	if n > maxNodes {
-		return errors.New("binary property list is too large")
-	}
-	return nil
+	c := &checker{data: data[:table], offsets: offsets, refSize: refSize, state: make([]byte, num), sizes: make([]cost, num)}
+	_, err := c.walk(top, 0)
+	return err
 }
+
+// checkXML refuses an XML property list nested deeper than maxDepth: the
+// library's XML parser recurses once per level.
+func checkXML(data []byte) error {
+	d := xml.NewDecoder(bytes.NewReader(data))
+	depth := 0
+	for {
+		tok, err := d.RawToken()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return nil // the library reports malformed XML itself
+		}
+		switch tok.(type) {
+		case xml.StartElement:
+			if depth++; depth > maxDepth+2 { // plist and the top element
+				return errors.New("property list is nested too deeply")
+			}
+		case xml.EndElement:
+			depth--
+		}
+	}
+}
+
+// cost is what the library builds for an object and everything under it.
+type cost struct{ nodes, bytes uint64 }
+
+var errTooLarge = errors.New("binary property list is too large")
 
 type checker struct {
 	data    []byte
 	offsets []uint64
 	refSize int
-	state   []byte   // 0 not seen, 1 on the current path, 2 done
-	nodes   []uint64 // for done objects: size of the tree under them
+	state   []byte // 0 not seen, 1 on the current path, 2 done
+	sizes   []cost // for done objects
 }
 
-// walk returns how many objects the library builds for object i.
-func (c *checker) walk(i uint64, depth int) (uint64, error) {
+// walk returns what the library builds for object i.
+func (c *checker) walk(i uint64, depth int) (cost, error) {
 	switch c.state[i] {
 	case 1:
-		return 0, errors.New("binary property list refers to itself")
+		return cost{}, errors.New("binary property list refers to itself")
 	case 2:
-		return c.nodes[i], nil
+		return c.sizes[i], nil
 	}
 	if depth > maxDepth {
-		return 0, errors.New("binary property list is nested too deeply")
+		return cost{}, errors.New("binary property list is nested too deeply")
 	}
 	c.state[i] = 1
-	refs, err := c.object(c.offsets[i])
+	payload, refs, n, err := c.object(c.offsets[i])
 	if err != nil {
-		return 0, err
+		return cost{}, err
 	}
-	total := uint64(1)
-	for _, r := range refs {
+	total := cost{nodes: 1, bytes: payload}
+	for k := uint64(0); k < n; k++ {
+		r := uintN(refs[k*uint64(c.refSize):], c.refSize)
 		if r >= uint64(len(c.offsets)) {
-			return 0, errDamaged
+			return cost{}, errDamaged
 		}
-		n, err := c.walk(r, depth+1)
+		sub, err := c.walk(r, depth+1)
 		if err != nil {
-			return 0, err
+			return cost{}, err
 		}
-		if total += n; total > maxNodes {
-			return 0, errors.New("binary property list is too large")
+		total.nodes += sub.nodes
+		total.bytes += sub.bytes
+		if total.nodes > maxNodes || total.bytes > maxBytes {
+			return cost{}, errTooLarge
 		}
 	}
-	c.state[i], c.nodes[i] = 2, total
+	if total.bytes > maxBytes {
+		return cost{}, errTooLarge
+	}
+	c.state[i], c.sizes[i] = 2, total
 	return total, nil
 }
 
-// object checks the object at off fits in the file and returns the objects
-// it refers to.
-func (c *checker) object(off uint64) ([]uint64, error) {
+// object checks the object at off fits in the file. It returns the bytes the
+// library builds for it and, for collections, its n references.
+func (c *checker) object(off uint64) (payload uint64, refs []byte, n uint64, err error) {
 	d := c.data[off:]
 	marker := d[0]
 	kind, low := marker>>4, int(marker&0x0f)
@@ -140,23 +171,23 @@ func (c *checker) object(off uint64) ([]uint64, error) {
 	}
 	switch kind {
 	case 0x0: // null, bool, fill
-		return nil, nil
+		return 0, nil, 0, nil
 	case 0x1, 0x2, 0x3: // int, real, date
 		if 1<<low > len(d)-1 {
-			return nil, errDamaged
+			return 0, nil, 0, errDamaged
 		}
-		return nil, nil
+		return 0, nil, 0, nil
 	case 0x4, 0x5: // data, ASCII string
-		_, _, err := size(1)
-		return nil, err
-	case 0x6: // UTF-16 string
-		_, _, err := size(2)
-		return nil, err
+		n, _, err := size(1)
+		return n, nil, 0, err
+	case 0x6: // UTF-16 string: the library holds it as UTF-16, then as UTF-8
+		n, _, err := size(2)
+		return 5 * n, nil, 0, err
 	case 0x8: // UID
 		if low+1 > len(d)-1 {
-			return nil, errDamaged
+			return 0, nil, 0, errDamaged
 		}
-		return nil, nil
+		return 0, nil, 0, nil
 	case 0xa, 0xc, 0xd: // array, set, dict
 		per := uint64(c.refSize)
 		if kind == 0xd {
@@ -164,18 +195,18 @@ func (c *checker) object(off uint64) ([]uint64, error) {
 		}
 		n, rest, err := size(per)
 		if err != nil {
-			return nil, err
+			return 0, nil, 0, err
 		}
 		if kind == 0xd {
 			n *= 2
 		}
-		refs := make([]uint64, n)
-		for i := range refs {
-			refs[i] = uintN(rest[i*c.refSize:], c.refSize)
+		if n > maxNodes {
+			return 0, nil, 0, errTooLarge
 		}
-		return refs, nil
+		// The library allocates a slot per reference.
+		return 8 * n, rest, n, nil
 	}
-	return nil, errDamaged
+	return 0, nil, 0, errDamaged
 }
 
 func uintN(b []byte, n int) uint64 {
