@@ -99,13 +99,9 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 		}
 		return a.Decrypt(raw)
 	}
-	if _, err := st.Group(ctx, core.AllDevicesGroupID); errors.Is(err, store.ErrNotFound) {
-		err = st.InsertGroup(ctx, &core.Group{ID: core.AllDevicesGroupID, Name: "All devices",
-			Description: "Every device in this instance.", Builtin: true, CreatedAt: core.Now()})
-		if err != nil {
-			return nil, err
-		}
-	} else if err != nil {
+	// Replicas that start together all seed; the insert is a no-op for all but one.
+	if err := st.EnsureGroup(ctx, &core.Group{ID: core.AllDevicesGroupID, Name: "All devices",
+		Description: "Every device in this instance.", Builtin: true, CreatedAt: core.Now()}); err != nil {
 		return nil, err
 	}
 	return a, nil

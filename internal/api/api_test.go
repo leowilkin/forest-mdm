@@ -963,3 +963,24 @@ func TestCommandSecrets(t *testing.T) {
 		t.Fatalf("administrators should read policy script text: %s", raw)
 	}
 }
+
+// Replicas that start together on an empty database must all come up.
+func TestConcurrentFirstStart(t *testing.T) {
+	dir := t.TempDir()
+	cfg := app.Config{DataDir: dir, DatabaseURL: "sqlite:" + filepath.Join(dir, "forest.db"), SecretKey: "test-key", SetupCode: "TEST-CODE"}
+	errs := make(chan error, 6)
+	for i := 0; i < cap(errs); i++ {
+		go func() {
+			a, err := app.New(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if err == nil {
+				err = a.Close()
+			}
+			errs <- err
+		}()
+	}
+	for i := 0; i < cap(errs); i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("a replica failed to start: %v", err)
+		}
+	}
+}
