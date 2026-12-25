@@ -665,7 +665,7 @@ func (c *Channel) Guide(ctx context.Context) (*app.Guide, error) {
 		Summary: "Connect Forest to Google's Android Management API with your own Google Cloud project, then enroll devices by QR code: fully managed (company-owned) or with a work profile (personal)."}
 
 	intro := []app.Block{
-		app.Text("Android management goes through Google. Forest calls Google's **Android Management API** from this server, and Google's own *Android Device Policy* app on each device enforces what Forest asks for. There is no Forest app on the phone."),
+		app.Text("Android management goes through Google. Forest calls Google's **Android Management API** from this server, and Google's own *Android Device Policy* app on each device enforces what Forest asks for. The only Forest app that may go on a phone is the optional companion app, which installs apps from Forest's app library (the last step)."),
 		app.Note("info", "What this needs and what Google sees:\n\n- A Google account (a free Gmail account works) and a Google Cloud project. Both are free for this.\n- Devices with Google Play services. Devices without them cannot be managed this way.\n- Device inventory and policies are stored at Google by design: model, serial number, IMEI, installed apps and the settings you enforce.\n- Google limits how many devices a new project may manage and reviews requests for more."),
 		app.Link("Google's rules for using the Android Management API", "https://developers.google.com/android/management/permissible-usage"),
 		app.Status("Server address is set", base != "", firstNonEmpty(base, "Set it in the Forest setup guide. Google sends your browser back to it when you connect the enterprise.")),
@@ -763,6 +763,19 @@ func (c *Channel) Guide(ctx context.Context) (*app.Guide, error) {
 		}
 	}
 
+	companion := []app.Block{
+		app.Text("Google installs only Google Play apps on the devices it manages. To put apps from Forest's **Apps** library on them, Forest uses its companion app: devices whose policies list a library app get the companion app, and it downloads each app from Forest and has Android Device Policy install it.\n\n1. Build the companion app with `make android-companion` and sign it with your own key. Keep the key: managed Google Play accepts later uploads only when they are signed with it.\n2. Publish it as a **private app** for your enterprise in managed Google Play. Only your enterprise sees it.\n3. Enter its package name below."),
+		app.Note("info", "This works on **fully managed** devices only: Google does not install apps from outside Google Play on a work profile. Devices download the apps from this server's public address, which must be https."),
+	}
+	if st.CompanionPackage != "" {
+		companion = append(companion, app.Status("Companion app set", true, "`"+st.CompanionPackage+"`. Library apps in a policy go to fully managed devices through it."))
+	}
+	companion = append(companion,
+		app.FormBlock(app.Form{Operation: "android.companion.set", Method: "PUT", Path: "/api/v1/android/companion", Submit: "Save", Fields: []app.Field{
+			{Name: "package", Label: "Companion app package name", Type: "text", Default: st.CompanionPackage, Placeholder: "se.alphabeti.forest.companion",
+				Help: "As published in managed Google Play. The default build is se.alphabeti.forest.companion. Leave empty to stop using the companion app."},
+		}}))
+
 	g.Steps = []app.Step{
 		{ID: "before", Title: "Before you start", State: done(base != ""), Blocks: intro},
 		{ID: "project", Title: "Create or pick a Google Cloud project", State: done(keyOK), Blocks: project},
@@ -771,6 +784,7 @@ func (c *Channel) Guide(ctx context.Context) (*app.Guide, error) {
 		{ID: "key", Title: "Upload the key", State: done(keyOK), Blocks: key},
 		{ID: "enterprise", Title: "Connect an Android Enterprise", State: done(bound), Blocks: enterprise},
 		{ID: "enroll", Title: "Enroll the first device", State: done(bound && st.Devices > 0), Blocks: enroll},
+		{ID: "companion", Title: "Install apps from the Forest library", Optional: true, State: done(st.CompanionPackage != ""), Blocks: companion},
 	}
 	return g.Finish(), nil
 }

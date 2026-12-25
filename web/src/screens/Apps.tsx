@@ -130,7 +130,7 @@ export function AppsPage() {
             Upload an <strong>.ipa</strong> exported from Xcode with <strong>Enterprise (in-house)</strong> or <strong>Ad Hoc</strong> distribution. Apple does not let MDM install App Store or TestFlight builds from a file, so Forest refuses those and says why.
           </p>
           <p>
-            Or upload a signed Android <strong>.apk</strong>. It installs on Android devices enrolled with the Forest agent, which installs every new version silently.
+            Or upload a signed Android <strong>.apk</strong>. It installs on Android devices enrolled with the Forest agent, and on fully managed Android Enterprise devices once the <Link to="/setup/android">companion app</Link> is set up. Both install every new version silently.
           </p>
           <p>Then add the app to a policy under Apps, or as the kiosk app for single-app mode.</p>
         </EmptyState>
@@ -285,7 +285,7 @@ export function AppPage() {
                   ["Certificate SHA-256", latest?.signing?.cert_sha256 ? <code className="mono">{latest.signing.cert_sha256}</code> : "Unknown"],
                 ]}
               />
-              <p className="muted">Android installs an update only when it is signed with the same certificate, so Forest refuses uploads signed with another one. Installs on Android devices enrolled with the Forest agent.</p>
+              <p className="muted">Android installs an update only when it is signed with the same certificate, so Forest refuses uploads signed with another one. Installs on Android devices enrolled with the Forest agent, and on fully managed Android Enterprise devices through the <Link to="/setup/android">companion app</Link>.</p>
             </>
           ) : (
             <>

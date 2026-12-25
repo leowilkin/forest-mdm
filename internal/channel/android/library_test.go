@@ -117,9 +117,29 @@ func TestLibraryApps(t *testing.T) {
 	var st struct {
 		CompanionPackage string `json:"companion_package"`
 	}
+	if _, states := h.guide(); states["companion"] == "done" {
+		t.Fatal("the companion step is done before a package was set")
+	}
 	h.must("PUT", "/api/v1/android/companion", map[string]string{"package": "test.example.companion"}, &st)
 	if st.CompanionPackage != "test.example.companion" {
 		t.Fatalf("status: %+v", st)
+	}
+	// The setup guide shows it, with the form prefilled for changing it.
+	g, states := h.guide()
+	if states["companion"] != "done" {
+		t.Fatalf("companion step: %v", states)
+	}
+	prefilled := false
+	for _, step := range g.Steps {
+		for _, b := range step.Blocks {
+			if b.Form != nil && b.Form.Operation == "android.companion.set" && b.Form.Method == "PUT" &&
+				len(b.Form.Fields) == 1 && b.Form.Fields[0].Default == "test.example.companion" {
+				prefilled = true
+			}
+		}
+	}
+	if !prefilled {
+		t.Fatal("the companion form is not prefilled with the package")
 	}
 	h.sync()
 
