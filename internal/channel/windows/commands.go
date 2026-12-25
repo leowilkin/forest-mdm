@@ -1,13 +1,17 @@
 package windows
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
+	"time"
 
 	"forestmdm/internal/core"
+	"forestmdm/internal/store"
 )
 
 func sendCommand(s *session, b *response, cmd *core.Command) error {
@@ -97,6 +101,116 @@ func rawCommand(input, id string) (string, string, error) {
 			}
 		default:
 			return "", "", errRaw
+		}
+	}
+}
+
+// An exact retry can be the first time the PC receives the response.
+// Recheck the command even if the expiry sweep has not run yet.
+func (c *channel) deliverable(ctx context.Context, device, id string) (bool, error) {
+	cmd, err := c.a.Store.Command(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return cmd.Channel == ID && cmd.DeviceID == device && cmd.Status == core.CmdSent && (cmd.ExpiresAt.IsZero() || cmd.ExpiresAt.Time.After(time.Now())), nil
+}
+
+// CmdIDs can recur in later messages of this session.
+func replyKey(msg int, ref string) string {
+	return strconv.Itoa(msg) + "/" + ref
+}
+
+func (c *channel) retry(ctx context.Context, state *authenticated) (string, error) {
+	s := &state.session
+	device := state.link.DeviceID
+	drop := map[string]bool{}
+	cancelRefresh := len(s.Refresh) > 0
+	for _, id := range s.Refresh {
+		ok, err := c.deliverable(ctx, device, id)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			cancelRefresh = false
+			break
+		}
+	}
+	for ref, p := range s.Pending {
+		if p.Msg != s.Last {
+			continue
+		}
+		if p.CommandID != "" {
+			ok, err := c.deliverable(ctx, device, p.CommandID)
+			if err != nil {
+				return "", err
+			}
+			if ok {
+				continue
+			}
+		} else if !cancelRefresh || p.Kind != "Get" {
+			continue
+		}
+		drop[ref] = true
+		// The original response may still reach the PC. Keep enough
+		// state to report a late result without blocking subsequent work.
+		if s.Withdrawn == nil {
+			s.Withdrawn = map[string]pending{}
+		}
+		s.Withdrawn[replyKey(p.Msg, ref)] = p
+		delete(s.Pending, ref)
+	}
+	if len(drop) == 0 {
+		return s.Response, nil
+	}
+	filtered, err := omitCommands(s.Response, drop)
+	if err != nil {
+		return "", err
+	}
+	s.Response = filtered
+	return filtered, c.save(ctx, state.link, &state.auth, s)
+}
+
+// Keep the byte representation and CmdIDs of every other operation,
+// including nested raw XML. Only inspect direct children of SyncBody.
+func omitCommands(body string, drop map[string]bool) (string, error) {
+	d := xml.NewDecoder(strings.NewReader(body))
+	var out strings.Builder
+	var offset int64
+	inBody := false
+	for {
+		pos := d.InputOffset()
+		token, err := d.Token()
+		if err != nil {
+			return "", err
+		}
+		switch t := token.(type) {
+		case xml.StartElement:
+			if !inBody {
+				inBody = t.Name.Local == "SyncBody"
+				continue
+			}
+			var op struct {
+				ID string `xml:"CmdID"`
+			}
+			if err := d.DecodeElement(&op, &t); err != nil {
+				return "", err
+			}
+			if drop[op.ID] {
+				out.WriteString(body[offset:pos])
+				offset = d.InputOffset()
+				delete(drop, op.ID)
+			}
+		case xml.EndElement:
+			if inBody && t.Name.Local == "SyncBody" {
+				if len(drop) != 0 {
+					return "", errors.New("missing cached SyncML command")
+				}
+				out.WriteString(body[offset:])
+				return out.String(), nil
+			}
 		}
 	}
 }

@@ -27,10 +27,12 @@ const (
 	provider       = "Forest"
 )
 
-type channel struct{ a *app.App }
+type channel struct {
+	a            *app.App
+	challengeKey []byte
+}
 
 func New() app.Channel                                                           { return &channel{} }
-func (c *channel) Start(_ context.Context, a *app.App) error                     { c.a = a; return nil }
 func (*channel) Notify(context.Context, *core.Device, *core.DeviceChannel) error { return nil }
 func (*channel) Info() app.ChannelInfo {
 	return app.ChannelInfo{ID: ID, Name: "Windows PCs", Description: "Use the built-in management client on Windows 10 and 11 Pro, Enterprise or Education.", Platforms: []core.Platform{core.Windows},
@@ -38,7 +40,7 @@ func (*channel) Info() app.ChannelInfo {
 		Settings: map[core.Platform][]string{core.Windows: settingKeys},
 		Notes: []string{
 			"PCs poll on a schedule. There is no WNS push or reliable desktop remote lock. A successful wipe or restart means Windows accepted the request.",
-			"Device certificates last one year. Automatic renewal is unavailable. Unenroll and enroll again to replace a certificate.",
+			"Forest issues a one-year device certificate without automatic renewal. Forest checks a separate device secret at sync and does not check certificate expiry. Windows may still require re-enrollment.",
 			"Use the Forest agent for installed software and scripts. Some PCs omit storage totals, battery or security information.",
 			"DeviceLock follows Windows password complexity rules. Failed sign-ins can trigger BitLocker recovery. Forest does not escrow recovery keys or configure a lock grace period.",
 			"Wi-Fi supports open, WPA2 Personal and WPA3 Personal. Use a custom WLAN profile for enterprise authentication.",

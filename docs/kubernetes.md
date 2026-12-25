@@ -41,6 +41,11 @@ PostgreSQL separately. Allow the application role to create and migrate its
 own tables. Plan for up to 20 connections per replica plus rollout capacity.
 Use certificate verification for remote connections.
 
+Keep the replicas' clocks in step (NTP, as cluster nodes normally are). A
+Windows PC answers a sign-in challenge that is valid for a few minutes, and a
+replica whose clock is more than a minute off refuses challenges the others
+issued, so the PC only syncs when it happens to reach the same replica twice.
+
 Provide one Secret to **all replicas**. Store a backup of the exact
 `FOREST_SECRET_KEY` with the matching database backup, under separate access
 controls. A replacement key cannot open policy specs, channel credentials,

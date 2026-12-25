@@ -165,20 +165,16 @@ func (c *channel) soap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret := app.NewSecret(32)
-	// Bind APPSRV to the issued certificate rather than a user-selected
-	// name. Behind a TLS terminator the challenge proves possession of the
-	// matching enrollment secret, not possession of the RSA private key.
+	// The certificate fingerprint is the APPSRV username. Forest checks
+	// the separate digest secret at sync, without checking the certificate,
+	// its expiry, or possession of the RSA private key behind a TLS proxy.
 	username := fmt.Sprintf("%x", sha256.Sum256(cert))
 	verifier := md5.Sum([]byte(username + ":" + secret))
 	state, _ := json.Marshal(identity{Verifier: c.a.Encrypt(verifier[:]), Poll: s.PollMinutes})
 	// A reusable enrollment password does not authorize replacing an existing
 	// identity. Never use caller-supplied hardware identifiers to select a link.
-	ctx, release, ok := c.acquire(ctx, id)
-	if !ok {
-		e.fault(w, 409, "This device is already enrolling or syncing. Wait for it to finish and check its enrollment.")
-		return
-	}
-	defer release()
+	// Enroll atomically inserts the link and consumes the token. A
+	// concurrent enrollment loses the unique-key race and receives 409.
 	_, err = c.a.Enroll(ctx, app.EnrollRequest{Channel: ID, ExternalID: id, Platform: core.Windows, Name: attrs["DeviceName"], HardwareUUID: attrs["HWDevID"], OSVersion: attrs["OSVersion"], Token: tok, State: state})
 	if err != nil {
 		var oe *op.Error

@@ -1,11 +1,11 @@
 package windows
 
 import (
+	"bytes"
 	"context"
-	"crypto/md5" // OMA-DM 1.2 section 5.3
-	"crypto/subtle"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,57 +17,21 @@ import (
 	"forestmdm/internal/core"
 )
 
-// A short database lease serializes enrollment and session transitions across
-// replicas without holding a database transaction across calls into app.
-func (c *channel) acquire(ctx context.Context, id string) (context.Context, func(), bool) {
-	const bucket = "windows.leases"
-	key := app.HashSecret(id)
-	now := time.Now()
-	holder := app.NewSecret(16)
-	ok, err := c.a.Store.KVAcquire(ctx, bucket, key, holder, time.Minute)
-	if err != nil || !ok {
-		return ctx, nil, false
-	}
-	request, cancel := context.WithDeadline(ctx, now.Add(45*time.Second))
-	return request, func() {
-		cancel()
-		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer stop()
-		_ = c.a.Store.KVRelease(cleanup, bucket, key, holder)
-	}, true
-}
-
 type identity struct {
 	Verifier []byte
 	Poll     int
 	Sealed   []byte
 }
 
-type challenge struct {
-	SessionID, Nonce string
-	Expires          int64
-}
-
-func (ch challenge) current(id string) bool {
-	return ch.SessionID == id && ch.Nonce != "" && ch.Expires > time.Now().Unix()
-}
-
-func (ch challenge) accepts(m message, key []byte) bool {
-	cred := m.Cred
-	if !ch.current(m.SessionID) || cred == nil || cred.Format != "b64" || cred.Type != "syncml:auth-md5" {
-		return false
-	}
-	digest := md5.Sum([]byte(b64.EncodeToString(key) + ":" + ch.Nonce))
-	return subtle.ConstantTimeCompare([]byte(b64.EncodeToString(digest[:])), []byte(strings.TrimSpace(cred.Data))) == 1
-}
-
 // All replay data (including any Wi-Fi profile in a cached response) is
 // encrypted and deleted with the channel link.
 type session struct {
-	Active, Offered       challenge
+	Active                challenge
+	Used                  map[string]int64
 	Last                  int
 	RequestHash, Response string
 	Pending               map[string]pending
+	Withdrawn             map[string]pending
 	Installed             map[string]owner
 	LastInventory         int64
 	Refresh               []string
@@ -85,16 +49,20 @@ type pending struct {
 }
 
 type message struct {
-	XMLName   xml.Name `xml:"SyncML"`
-	SessionID string   `xml:"SyncHdr>SessionID"`
-	MsgID     int      `xml:"SyncHdr>MsgID"`
-	Source    string   `xml:"SyncHdr>Source>LocURI"`
+	XMLName   xml.Name `xml:"SyncHdr"`
+	SessionID string   `xml:"SessionID"`
+	MsgID     int      `xml:"MsgID"`
+	Source    string   `xml:"Source>LocURI"`
 	Cred      *struct {
 		Format string `xml:"Meta>Format"`
 		Type   string `xml:"Meta>Type"`
 		Data   string `xml:"Data"`
-	} `xml:"SyncHdr>Cred"`
-	Body struct {
+	} `xml:"Cred"`
+}
+type packet struct {
+	XMLName xml.Name   `xml:"SyncML"`
+	Headers []struct{} `xml:"SyncHdr"`
+	Bodies  []struct {
 		Ops []incoming `xml:",any"`
 	} `xml:"SyncBody"`
 }
@@ -125,35 +93,86 @@ func (b *response) ack(ref, cmd string, code int, challenge string) {
 }
 func (b *response) finish() string { b.WriteString("<Final/></SyncBody></SyncML>"); return b.String() }
 
+// The digest lives in SyncHdr, so even a challenge requires a bounded
+// prefix. Only authenticated devices may send the larger SyncBody.
+const (
+	maxHeader = 16 << 10
+	maxSyncML = 1 << 20
+)
+
+func readHeader(r io.Reader, m *message) bool {
+	d := xml.NewDecoder(r)
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return false
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			return t.Name.Local == "SyncML" && d.Decode(m) == nil
+		case xml.CharData:
+			if len(bytes.TrimSpace(bytes.TrimPrefix(t, []byte{0xef, 0xbb, 0xbf}))) > 0 {
+				return false
+			}
+		}
+	}
+}
+
 func (c *channel) management(w http.ResponseWriter, r *http.Request) {
+	if r.ContentLength > maxSyncML {
+		http.Error(w, "SyncML message exceeds 1 MiB", http.StatusRequestEntityTooLarge)
+		return
+	}
+	// Retain the exact bytes, including decoder read-ahead, for the
+	// request hash. Do not wait for a body chunk before challenging.
+	reader := http.MaxBytesReader(w, r.Body, maxSyncML)
+	var raw bytes.Buffer
+	prefix := &io.LimitedReader{R: io.TeeReader(reader, &raw), N: maxHeader}
 	var m message
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
-	if err != nil || !decode(raw, &m) || m.SessionID == "" || len(m.SessionID) > 128 || m.MsgID < 1 || m.Source == "" || len(m.Source) > 256 {
+	valid := readHeader(prefix, &m)
+	if !valid && prefix.N == 0 {
+		http.Error(w, "SyncML header exceeds 16 KiB", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if !valid || m.SessionID == "" || len(m.SessionID) > 128 || m.MsgID < 1 || m.Source == "" || len(m.Source) > 256 {
 		http.Error(w, "invalid SyncML message", 400)
 		return
 	}
-	ctx := r.Context()
-	// Avoid creating any state for unknown sources.
-	if _, err = c.a.Store.ChannelLink(ctx, ID, m.Source); err != nil {
-		http.Error(w, "unknown enrollment", 401)
-		return
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	state, err := c.authenticate(ctx, m)
+	var body string
+	if err == nil && state != nil {
+		_, readErr := raw.ReadFrom(reader)
+		var tooLarge *http.MaxBytesError
+		if errors.As(readErr, &tooLarge) {
+			http.Error(w, "SyncML message exceeds 1 MiB", http.StatusRequestEntityTooLarge)
+			return
+		}
+		var data packet
+		if readErr != nil || !decode(raw.Bytes(), &data) || len(data.Headers) != 1 || len(data.Bodies) != 1 {
+			http.Error(w, "invalid SyncML body", 400)
+			return
+		}
+		hash := app.HashSecret(raw.String())
+		// All nested store calls, including ClaimCommands and SetChannelState,
+		// join this transaction. Return no work until commit succeeds.
+		err = c.a.Store.WithKVLock(ctx, "windows.device", m.Source, func(ctx context.Context) error {
+			current, err := c.authenticate(ctx, m)
+			if err != nil || current == nil {
+				return err
+			}
+			body, err = c.exchange(ctx, current, m, data.Bodies[0].Ops, hash)
+			return err
+		})
 	}
-	ctx, release, ok := c.acquire(ctx, m.Source)
-	if !ok {
+	if err != nil {
+		c.a.Log.Error("Windows check-in failed", "err", err)
 		http.Error(w, "retry check-in", 503)
 		return
 	}
-	defer release()
-	link, err := c.a.Store.ChannelLink(ctx, ID, m.Source)
-	if err != nil {
-		http.Error(w, "unknown enrollment", 401)
-		return
-	}
-	body, err := c.exchange(ctx, link, m, app.HashSecret(string(raw)))
-	if err != nil {
-		c.a.Log.Error("Windows check-in failed", "device", link.DeviceID, "err", err)
-		http.Error(w, "retry check-in", 503)
-		return
+	if body == "" {
+		body = c.challengeResponse(m, c.a.PublicURL(ctx))
 	}
 	w.Header().Set("Content-Type", "application/vnd.syncml.dm+xml; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -161,73 +180,44 @@ func (c *channel) management(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, body)
 }
 
-func (c *channel) exchange(ctx context.Context, link *core.DeviceChannel, m message, hash string) (string, error) {
-	var auth identity
-	var s session
-	if err := json.Unmarshal(link.State, &auth); err != nil {
-		return "", err
-	}
-	key, err := c.a.Decrypt(auth.Verifier)
-	if err != nil {
-		return "", err
-	}
-	if len(auth.Sealed) > 0 {
-		plain, err := c.a.Decrypt(auth.Sealed)
-		if err != nil {
+func newResponse(m message, base string) *response {
+	b := &response{msg: m.MsgID}
+	fmt.Fprintf(b, `<SyncML xmlns="SYNCML:SYNCML1.2"><SyncHdr><VerDTD>1.2</VerDTD><VerProto>DM/1.2</VerProto><SessionID>%s</SessionID><MsgID>%d</MsgID><Target><LocURI>%s</LocURI></Target><Source><LocURI>%s</LocURI></Source></SyncHdr><SyncBody>`, escape(m.SessionID), m.MsgID, escape(m.Source), escape(base+managementPath))
+
+	return b
+}
+
+func (c *channel) exchange(ctx context.Context, state *authenticated, m message, ops []incoming, hash string) (string, error) {
+	link, auth, s := state.link, &state.auth, &state.session
+	if state.fresh {
+		if err := c.begin(ctx, link.DeviceID, s); err != nil {
 			return "", err
 		}
-		if err = json.Unmarshal(plain, &s); err != nil {
-			return "", err
-		}
+	} else if hash == s.RequestHash && s.Response != "" {
+		return c.retry(ctx, state)
+	} else if m.MsgID <= s.Last {
+		return "", nil
 	}
 	cfg := c.status(ctx)
-	b := &response{msg: m.MsgID}
-	fmt.Fprintf(b, `<SyncML xmlns="SYNCML:SYNCML1.2"><SyncHdr><VerDTD>1.2</VerDTD><VerProto>DM/1.2</VerProto><SessionID>%s</SessionID><MsgID>%d</MsgID><Target><LocURI>%s</LocURI></Target><Source><LocURI>%s</LocURI></Source></SyncHdr><SyncBody>`, escape(m.SessionID), m.MsgID, escape(m.Source), escape(cfg.PublicURL+managementPath))
-	// A bogus Source must not reset another PC's authenticated session.
-	// Keep the outstanding challenge separate until the client proves it.
-	// Status 200 tells Windows to continue sending Cred on every message.
-	expires := time.Now().Add(5 * time.Minute).Unix()
-	active := s.Active.accepts(m, key)
-	if active && hash == s.RequestHash && s.Response != "" {
-		return s.Response, nil
-	}
-	if s.Offered.accepts(m, key) {
-		s.Active = s.Offered
-		s.Offered = challenge{}
-		s.Last = 0
-	} else if !active || m.MsgID <= s.Last {
-		code := 407
-		if (s.Offered.current(m.SessionID) || s.Active.current(m.SessionID)) && m.Cred != nil {
-			code = 401
-		}
-		if !s.Offered.current(m.SessionID) {
-			s.Offered = challenge{m.SessionID, app.NewSecret(24), expires}
-		}
-		b.ack("0", "SyncHdr", code, `<Chal><Meta><Format xmlns="syncml:metinf">b64</Format><Type xmlns="syncml:metinf">syncml:auth-md5</Type><NextNonce xmlns="syncml:metinf">`+b64.EncodeToString([]byte(s.Offered.Nonce))+`</NextNonce></Meta></Chal>`)
-		return b.finish(), c.save(ctx, link, &auth, &s)
-	}
+	b := newResponse(m, cfg.PublicURL)
 	c.a.Seen(ctx, link.DeviceID, ID)
+	// Status 200 asks for credentials on each subsequent message.
 	b.ack("0", "SyncHdr", 200, "")
-	if s.Last == 0 {
-		if err = c.begin(ctx, &s); err != nil {
-			return "", err
-		}
-	}
-	left, err := c.process(ctx, link, &s, &auth, b, m.Body.Ops)
+	left, err := c.process(ctx, link, s, auth, b, ops)
 	if err != nil {
 		return "", err
 	}
 	if left {
 		return b.finish(), nil
 	}
-	if err = c.work(ctx, link.DeviceID, &s, &auth, b, cfg); err != nil {
+	if err = c.work(ctx, link.DeviceID, s, auth, b, cfg); err != nil {
 		return "", err
 	}
 	s.Last = m.MsgID
-	s.Active.Expires = expires
+	s.Active.Expires = time.Now().Add(5 * time.Minute).Unix()
 	s.RequestHash = hash
 	s.Response = b.finish()
-	return s.Response, c.save(ctx, link, &auth, &s)
+	return s.Response, c.save(ctx, link, auth, s)
 }
 
 func (c *channel) save(ctx context.Context, link *core.DeviceChannel, auth *identity, s *session) error {
@@ -240,9 +230,14 @@ func (c *channel) save(ctx context.Context, link *core.DeviceChannel, auth *iden
 	return c.a.Store.SetChannelState(ctx, ID, link.ExternalID, state)
 }
 
-func (c *channel) begin(ctx context.Context, s *session) error {
+func (c *channel) begin(ctx context.Context, device string, s *session) error {
 	// Never automatically repeat an Exec after an ambiguous network failure.
 	for _, id := range s.Refresh {
+		if ok, err := c.deliverable(ctx, device, id); err != nil {
+			return err
+		} else if !ok {
+			continue
+		}
 		if err := c.a.FinishCommand(ctx, id, core.CmdFailed, nil, "Windows did not return inventory. Try another refresh."); err != nil {
 			return err
 		}
@@ -251,12 +246,18 @@ func (c *channel) begin(ctx context.Context, s *session) error {
 	s.HasInventory = false
 	for _, p := range s.Pending {
 		if p.CommandID != "" {
+			if ok, err := c.deliverable(ctx, device, p.CommandID); err != nil {
+				return err
+			} else if !ok {
+				continue
+			}
 			if err := c.a.FinishCommand(ctx, p.CommandID, core.CmdFailed, nil, "Windows did not confirm this command before the session ended. Check the PC before retrying."); err != nil {
 				return err
 			}
 		}
 	}
 	s.Pending = map[string]pending{}
+	s.Withdrawn = nil
 	if s.Installed == nil {
 		s.Installed = map[string]owner{}
 	}
@@ -276,7 +277,14 @@ func (c *channel) process(ctx context.Context, link *core.DeviceChannel, s *sess
 			if name == "Results" {
 				b.ack(in.ID, name, 200, "")
 			}
-			p, ok := s.Pending[in.Ref]
+			ref := in.Ref
+			entries := s.Pending
+			p, ok := entries[ref]
+			if !ok || in.MsgRef != p.Msg {
+				ref = replyKey(in.MsgRef, in.Ref)
+				entries = s.Withdrawn
+				p, ok = entries[ref]
+			}
 			if !ok || in.MsgRef != p.Msg {
 				continue
 			}
@@ -297,7 +305,7 @@ func (c *channel) process(ctx context.Context, link *core.DeviceChannel, s *sess
 					}
 				}
 			}
-			s.Pending[in.Ref] = p
+			entries[ref] = p
 		case "Alert", "Replace":
 			b.ack(in.ID, name, 200, "")
 			for _, it := range in.Items {
@@ -319,7 +327,19 @@ func success(p pending) bool {
 	return p.Code >= 200 && p.Code < 300 || p.Kind == "Delete" && p.Code == 404
 }
 
+func answered(p pending) bool {
+	return p.Code != 0 && (p.Kind != "Get" || !success(p) || len(p.Results) > 0)
+}
+
 func (c *channel) complete(ctx context.Context, link *core.DeviceChannel, s *session, auth *identity) (bool, error) {
+	// A Get can return status and results in separate messages. Only
+	// completed late replies join normal processing, under distinct keys.
+	for ref, p := range s.Withdrawn {
+		if answered(p) {
+			s.Pending[ref] = p
+			delete(s.Withdrawn, ref)
+		}
+	}
 	// Resolve aggregate statuses before the children. A failed Atomic rolls
 	// back even children that individually returned 200.
 	waiting := map[string]bool{}
@@ -343,7 +363,7 @@ func (c *channel) complete(ctx context.Context, link *core.DeviceChannel, s *ses
 		delete(s.Pending, id)
 	}
 	for id, p := range s.Pending {
-		if waiting[id] || p.Code == 0 || p.Kind == "Get" && success(p) && len(p.Results) == 0 {
+		if waiting[id] || !answered(p) {
 			continue
 		}
 		if p.CommandID != "" {
@@ -391,6 +411,13 @@ func (c *channel) complete(ctx context.Context, link *core.DeviceChannel, s *ses
 		}
 	}
 	if len(s.Pending) == 0 && s.Attempted["inventory"] && (s.Attempted["adapters"] || len(adapters(s.Inventory[networks])) == 0) {
+		// An omitted refresh is not evidence that the PC failed it.
+		// Wait for actual inventory answers or the next session.
+		for _, p := range s.Withdrawn {
+			if p.CommandID == "" && p.Kind == "Get" {
+				return false, nil
+			}
+		}
 		if s.HasInventory {
 			s.LastInventory = time.Now().Unix()
 		}
@@ -433,6 +460,11 @@ func (c *channel) work(ctx context.Context, device string, s *session, auth *ide
 			return err
 		}
 		for _, cmd := range commands {
+			if ok, err := c.deliverable(ctx, device, cmd.ID); err != nil {
+				return err
+			} else if !ok {
+				continue
+			}
 			if err := sendCommand(s, b, cmd); err != nil {
 				if err = c.a.FinishCommand(ctx, cmd.ID, core.CmdFailed, nil, err.Error()); err != nil {
 					return err

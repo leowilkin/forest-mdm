@@ -115,7 +115,9 @@ func TestManagementLifecycle(t *testing.T) {
 	}
 	h.sync(syncML(p.source, 5, 3, cred, answer(r, nil, "")))
 	h.checkCommand(unenroll, core.CmdSucceeded, "200")
-	h.request("POST", management, syncML(p.source, 5, 4, cred, ""), 401)
+	if denied := h.sync(syncML(p.source, 5, 4, cred, "")); denied.Body.Ops[0].Data != "401" || len(denied.Body.Ops) != 2 {
+		t.Fatal("accepted unenrolled device")
+	}
 	h.api("GET", "/devices/"+p.device, nil, &d)
 	if d.Status != core.DeviceUnenrolled {
 		t.Fatal("still enrolled")

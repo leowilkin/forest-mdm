@@ -38,6 +38,7 @@ const (
 var b64 = base64.StdEncoding
 
 type harness struct {
+	a       *app.App
 	t       *testing.T
 	servers [2]http.Handler
 	current int
@@ -58,6 +59,7 @@ func boot(t *testing.T) *harness {
 		t.Cleanup(func() { a.Close() })
 		ch := windows.New()
 		a.AddChannel(ch)
+		h.a = a
 		h.servers[i] = api.New(a)
 		if err = ch.Start(t.Context(), a); err != nil {
 			t.Fatal(err)
