@@ -116,6 +116,17 @@ class AgentService : Service() {
         stopSelf()
     }
 
+    /** When a policy applied only in part, try the stored policies again later. */
+    @Volatile private var retryPoliciesAt = 0L
+
+    private fun applyPolicies(st: State, pols: JSONArray) {
+        val reports = Policies.apply(this, pols)
+        State.locked { st.pendingPolicyReports = reports }
+        st.lastFacts = 0 // the settings just changed: report them now
+        val failed = reports.keys().asSequence().any { !reports.getJSONObject(it).optBoolean("ok", true) }
+        retryPoliciesAt = if (failed) System.currentTimeMillis() + 15 * 60_000L else 0L
+    }
+
     private fun backoff(n: Int): Long = minOf(15_000L shl minOf(n, 5), 10 * 60_000L)
 
     private fun pause(ms: Long) {
@@ -143,6 +154,7 @@ class AgentService : Service() {
     /** One check-in. Returns true when the next one should follow at once. */
     private fun cycle(st: State, api: Api): Boolean {
         Apps.reconcile(this)
+        if (retryPoliciesAt in 1..System.currentTimeMillis()) applyPolicies(st, st.policies)
         val req = JSONObject().put("policy_hash", st.policyHash)
         val now = System.currentTimeMillis()
         if (now - st.lastFacts > 60 * 60_000L) {
@@ -193,9 +205,7 @@ class AgentService : Service() {
             busy = true
             st.policies = pols
             st.apps = resp.optJSONArray("apps") ?: JSONArray()
-            val reports = Policies.apply(this, pols)
-            State.locked { st.pendingPolicyReports = reports }
-            st.lastFacts = 0 // the settings just changed: report them now
+            applyPolicies(st, pols)
         }
         st.policyHash = resp.optString("policy_hash", st.policyHash)
 

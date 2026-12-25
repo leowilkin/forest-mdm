@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"strings"
 	"testing"
@@ -67,5 +68,33 @@ func TestReadAPK(t *testing.T) {
 	pkg, checksum, err := APKSignatureChecksum(bytes.NewReader(b), int64(len(b)))
 	if err != nil || pkg != "test.example.agent" || checksum != base64.RawURLEncoding.EncodeToString(sum[:]) {
 		t.Fatalf("checksum: %q %q %v", pkg, checksum, err)
+	}
+}
+
+// A string pool whose entries all point at one long string must be refused
+// rather than decoded once per entry.
+func TestStringPoolRefusesSharedEntries(t *testing.T) {
+	const count, n = 4096, 4096
+	hdr := 28
+	start := hdr + 4*count
+	c := make([]byte, start+2+2*n+2)
+	binary.LittleEndian.PutUint16(c[0:], 0x0001)
+	binary.LittleEndian.PutUint16(c[2:], uint16(hdr))
+	binary.LittleEndian.PutUint32(c[4:], uint32(len(c)))
+	binary.LittleEndian.PutUint32(c[8:], count)
+	binary.LittleEndian.PutUint32(c[20:], uint32(start))
+	// every offset is 0: the same string
+	binary.LittleEndian.PutUint16(c[start:], n)
+	for i := 0; i < n; i++ {
+		binary.LittleEndian.PutUint16(c[start+2+2*i:], 'a')
+	}
+	if _, err := stringPool(c); err == nil {
+		t.Fatal("a pool of shared entries was decoded")
+	}
+	// one entry decodes fine
+	binary.LittleEndian.PutUint32(c[8:], 1)
+	strs, err := stringPool(c)
+	if err != nil || len(strs) != 1 || len(strs[0]) != n {
+		t.Fatalf("single entry: %v %d", err, len(strs))
 	}
 }

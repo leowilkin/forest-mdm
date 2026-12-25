@@ -405,6 +405,10 @@ func stringPool(c []byte) ([]string, error) {
 	if count > 1<<20 || hdr+4*count > len(c) || start > len(c) {
 		return nil, errors.New("damaged string pool")
 	}
+	// Entries may share bytes, so a small pool could otherwise decode to far
+	// more memory than the file holds. Real pools decode to at most 1.5x
+	// their size (UTF-16 to UTF-8); allow 2x and refuse anything beyond.
+	budget := 2 * len(c)
 	out := make([]string, count)
 	for i := range out {
 		o := start + int(binary.LittleEndian.Uint32(c[hdr+4*i:]))
@@ -416,6 +420,9 @@ func stringPool(c []byte) ([]string, error) {
 			_, s = lenUTF8(s) // characters
 			n, s := lenUTF8(s)
 			if n <= len(s) {
+				if budget -= n; budget < 0 {
+					return nil, errors.New("damaged string pool")
+				}
 				out[i] = string(s[:n])
 			}
 			continue
@@ -431,6 +438,9 @@ func stringPool(c []byte) ([]string, error) {
 		}
 		if 2*n > len(s) {
 			continue
+		}
+		if budget -= 3 * n; budget < 0 {
+			return nil, errors.New("damaged string pool")
 		}
 		u := make([]uint16, n)
 		for j := range u {

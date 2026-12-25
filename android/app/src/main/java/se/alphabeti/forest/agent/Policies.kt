@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.UserManager
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -58,7 +59,9 @@ object Policies {
             } catch (e: Exception) {
                 if (policy != null) {
                     failed += policy
-                    notes.getOrPut(policy) { mutableListOf() } += "$what: ${e.message ?: e}"
+                    if (e !is PartialFailure) notes.getOrPut(policy) { mutableListOf() } += "$what: ${e.message ?: e}"
+                } else {
+                    Log.w("forest", "lifting $what failed", e)
                 }
             }
         }
@@ -121,12 +124,31 @@ object Policies {
             p.optInt("min_length") > 0 -> DevicePolicyManager.PASSWORD_QUALITY_NUMERIC
             else -> DevicePolicyManager.PASSWORD_QUALITY_SOMETHING
         }
-        dpm.setPasswordQuality(admin, quality)
-        dpm.setPasswordMinimumLength(admin, if (required) p!!.optInt("min_length") else 0)
-        if (quality == DevicePolicyManager.PASSWORD_QUALITY_COMPLEX) dpm.setPasswordMinimumSymbols(admin, 1)
-        dpm.setPasswordExpirationTimeout(admin, if (required) p!!.optInt("max_age_days") * 86_400_000L else 0L)
-        dpm.setPasswordHistoryLength(admin, if (required) p!!.optInt("history") else 0)
-        dpm.setMaximumFailedPasswordsForWipe(admin, if (required) p!!.optInt("max_failed_attempts") else 0)
+        // Each setter runs on its own so one refusal cannot skip the rest
+        // (the wipe limit, history, expiry). Every refusal is reported.
+        fun step(what: String, block: () -> Unit) {
+            try {
+                block()
+            } catch (e: Exception) {
+                val key = policy ?: "passcode"
+                notes.getOrPut(key) { mutableListOf() } += "$what: ${e.message ?: e}"
+                if (policy != null) throw PartialFailure()
+                Log.w("forest", "clearing passcode rule failed: $what", e)
+            }
+        }
+        val length = if (required) p!!.optInt("min_length") else 0
+        val numeric = quality >= DevicePolicyManager.PASSWORD_QUALITY_NUMERIC
+        var partial = false
+        fun run(what: String, block: () -> Unit) = try { step(what, block) } catch (_: PartialFailure) { partial = true }
+        // When relaxing, drop the length before the quality; Android refuses a
+        // minimum length while the quality is below numeric.
+        if (!numeric) run("minimum length") { dpm.setPasswordMinimumLength(admin, 0) }
+        run("quality") { dpm.setPasswordQuality(admin, quality) }
+        if (numeric) run("minimum length") { dpm.setPasswordMinimumLength(admin, length) }
+        if (quality == DevicePolicyManager.PASSWORD_QUALITY_COMPLEX) run("symbols") { dpm.setPasswordMinimumSymbols(admin, 1) }
+        run("expiry") { dpm.setPasswordExpirationTimeout(admin, if (required) p!!.optInt("max_age_days") * 86_400_000L else 0L) }
+        run("history") { dpm.setPasswordHistoryLength(admin, if (required) p!!.optInt("history") else 0) }
+        run("wipe after failed attempts") { dpm.setMaximumFailedPasswordsForWipe(admin, if (required) p!!.optInt("max_failed_attempts") else 0) }
         if (required && policy != null && !dpm.isActivePasswordSufficient) {
             notes.getOrPut(policy) { mutableListOf() } +=
                 "the device's screen lock does not meet the rules yet; the person using it is asked to set a new one"
@@ -134,8 +156,12 @@ object Policies {
                 context.startActivity(Intent(DevicePolicyManager.ACTION_SET_NEW_PASSWORD).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
         }
+        if (partial) throw PartialFailure()
     }
 }
+
+/** A policy applied only in part; the details are already in its notes. */
+private class PartialFailure : Exception()
 
 /**
  * Single-app and multi-app kiosk through lock task mode. The agent's
