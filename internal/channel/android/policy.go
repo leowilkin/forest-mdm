@@ -34,6 +34,27 @@ type policyPart struct {
 	Encrypt  bool     `json:"encrypt,omitempty"`  // asks for disk encryption, which is verified
 	Notes    []string `json:"notes,omitempty"`    // things that could not be expressed
 	Errors   []string `json:"errors,omitempty"`   // contradictions that made Forest refuse part of the policy
+	Waiting  []string `json:"waiting,omitempty"`  // parts held back until something happens on the device
+}
+
+// customApp is a library APK as the device's policy carries it: installed as
+// a CUSTOM app by the Forest companion app through the AMAPI SDK.
+type customApp struct {
+	AppID       string `json:"-"`
+	VersionID   string `json:"-"`
+	Package     string `json:"package"`
+	VersionCode int64  `json:"version_code"`
+	URL         string `json:"url"`
+	SHA256      string `json:"sha256"`
+	Size        int64  `json:"size"`
+	Cert        string `json:"-"` // base64 SHA-256 of the signing certificate, as Google wants it
+}
+
+// library is what compile needs to know about the device's library apps.
+type library struct {
+	Apps      map[string]customApp // by Forest app id: the Android APKs the device should have
+	Installed map[string]int64     // package -> version code of sideloaded apps on the device
+	Companion string               // package of the Forest companion app; empty when not set up
 }
 
 type compiled struct {
@@ -93,7 +114,7 @@ func apiLevel(version string) (int, bool) {
 // setting or through custom.android_policy, a lower-priority policy cannot
 // replace, by either route. Within one policy, custom.android_policy is laid
 // over that policy's own settings.
-func compile(desired []app.DesiredPolicy) compiled {
+func compile(desired []app.DesiredPolicy, lib library) compiled {
 	body := basePolicy()
 	out := compiled{Body: body}
 	taken := map[string]string{} // Forest setting key -> name of the policy that won it
@@ -102,6 +123,8 @@ func compile(desired []app.DesiredPolicy) compiled {
 	var appOrder []string
 	var networks []any
 	oncExtra := false
+	custom := map[string]customApp{} // package -> library app the companion installs
+	var companionParts []int         // parts that need the companion app
 
 	for _, dp := range desired {
 		part := policyPart{ID: dp.ID, Version: dp.Version}
@@ -160,9 +183,35 @@ func compile(desired []app.DesiredPolicy) compiled {
 			}
 			return setApp(pkg, "installType", installType, false)
 		}
+		needsCompanion := false
+		// lib reports the library app behind ref, if it is one this device gets.
+		fromLibrary := func(a core.AppRef) (customApp, bool) {
+			if a.AppID == "" {
+				return customApp{}, false
+			}
+			ca, ok := lib.Apps[a.AppID]
+			return ca, ok
+		}
 		forAndroid := func(list []core.AppRef, what string) []string {
 			var pkgs []string
 			for _, a := range list {
+				if a.AppID != "" {
+					// A library app: only APKs this device gets, through the companion app.
+					ca, ok := fromLibrary(a)
+					if !ok {
+						continue
+					}
+					if lib.Companion == "" {
+						part.Errors = append(part.Errors, fmt.Sprintf("%s app %s comes from the Forest app library, which needs the Forest companion app on the device. Publish the companion app as a private app in managed Google Play and enter its package name in Forest's Android settings.", what, ca.Package))
+						continue
+					}
+					if _, seen := custom[ca.Package]; !seen {
+						custom[ca.Package] = ca
+					}
+					needsCompanion = true
+					pkgs = append(pkgs, ca.Package)
+					continue
+				}
 				if a.Platform != "" && a.Platform != core.Android {
 					continue
 				}
@@ -188,8 +237,14 @@ func compile(desired []app.DesiredPolicy) compiled {
 			return true
 		}
 
+		installTypeFor := func(pkg string) string {
+			if _, ok := custom[pkg]; ok {
+				return "CUSTOM"
+			}
+			return "FORCE_INSTALLED"
+		}
 		var kiosk *core.KioskPolicy
-		var custom json.RawMessage
+		var customPolicy json.RawMessage
 		for _, key := range dp.Settings {
 			switch key {
 			case "passcode":
@@ -251,7 +306,7 @@ func compile(desired []app.DesiredPolicy) compiled {
 			case "apps":
 				if a := spec.Apps; a != nil {
 					for _, pkg := range forAndroid(a.Required, "required") {
-						addApp(pkg, "FORCE_INSTALLED")
+						addApp(pkg, installTypeFor(pkg))
 					}
 					for _, pkg := range forAndroid(a.Blocked, "blocked") {
 						addApp(pkg, "BLOCKED")
@@ -272,7 +327,7 @@ func compile(desired []app.DesiredPolicy) compiled {
 			case "custom.android_policy":
 				if cu := spec.Custom; cu != nil && len(cu.AndroidPolicy) > 0 {
 					part.Custom = true
-					custom = cu.AndroidPolicy
+					customPolicy = cu.AndroidPolicy
 				}
 			default:
 				r := spec.Restrictions
@@ -355,7 +410,20 @@ func compile(desired []app.DesiredPolicy) compiled {
 				// An app a higher-priority policy requires stays installed as
 				// the kiosk app, so pinning it does not go against that policy.
 				pkg := pkgs[0]
-				if a, ok := apps[pkg]; ok && a["installType"] != nil {
+				if _, ok := custom[pkg]; ok {
+					// A library app stays CUSTOM and is pinned with the KIOSK
+					// role, which Google accepts only once the app is installed.
+					if a, ok := apps[pkg]; !ok || a["installType"] == nil {
+						setApp(pkg, "installType", "CUSTOM", false)
+					} else {
+						own(pkg)
+					}
+					if _, ok := lib.Installed[pkg]; ok {
+						apps[pkg]["roles"] = []any{map[string]any{"roleType": "KIOSK"}}
+					} else {
+						part.Waiting = append(part.Waiting, "kiosk mode starts once the companion app has installed "+pkg)
+					}
+				} else if a, ok := apps[pkg]; ok && a["installType"] != nil {
 					a["installType"] = "KIOSK"
 					own(pkg)
 				} else {
@@ -368,15 +436,15 @@ func compile(desired []app.DesiredPolicy) compiled {
 					if a, ok := apps[pkg]; ok && a["installType"] != nil {
 						own(pkg) // installed already, by this or a higher-priority policy
 					} else {
-						setApp(pkg, "installType", "FORCE_INSTALLED", false)
+						setApp(pkg, "installType", installTypeFor(pkg), false)
 					}
 				}
 			}
 		}
 
-		if len(custom) > 0 {
+		if len(customPolicy) > 0 {
 			var extra map[string]any
-			if err := json.Unmarshal(custom, &extra); err != nil {
+			if err := json.Unmarshal(customPolicy, &extra); err != nil {
 				note("custom.android_policy is not a JSON object and was ignored")
 			} else {
 				delete(extra, "name")
@@ -434,6 +502,9 @@ func compile(desired []app.DesiredPolicy) compiled {
 		}
 		layer(body, frag, "", dp.Name, owner, &part)
 		part.Fields = dedupe(part.Fields)
+		if needsCompanion {
+			companionParts = append(companionParts, len(out.Parts))
+		}
 		out.Parts = append(out.Parts, part)
 	}
 
@@ -448,6 +519,32 @@ func compile(desired []app.DesiredPolicy) compiled {
 		}
 		if len(networks) > 0 {
 			onc["NetworkConfigurations"] = networks
+		}
+	}
+	// Library apps a higher-priority policy blocked, or gave as a Google Play
+	// app, are not the companion's to install.
+	var queue []customApp
+	for pkg, ca := range custom {
+		if a := apps[pkg]; a != nil && a["installType"] == "CUSTOM" {
+			a["signingKeyCerts"] = []any{map[string]any{"signingKeyCertFingerprintSha256": ca.Cert}}
+			a["customAppConfig"] = map[string]any{"userUninstallSettings": "DISALLOW_UNINSTALL_BY_USER"}
+			queue = append(queue, ca)
+		}
+	}
+	if len(queue) > 0 {
+		sort.Slice(queue, func(i, j int) bool { return queue[i].Package < queue[j].Package })
+		list, _ := json.Marshal(queue)
+		a := apps[lib.Companion]
+		if a == nil {
+			a = map[string]any{"packageName": lib.Companion}
+			apps[lib.Companion] = a
+			appOrder = append(appOrder, lib.Companion)
+		}
+		a["installType"] = "FORCE_INSTALLED"
+		a["roles"] = []any{map[string]any{"roleType": "COMPANION_APP"}}
+		a["managedConfiguration"] = map[string]any{"apps": string(list)}
+		for _, i := range companionParts {
+			out.Parts[i].Packages = append(out.Parts[i].Packages, lib.Companion)
 		}
 	}
 	if len(appOrder) > 0 {
@@ -646,7 +743,11 @@ type linkState struct {
 	PolicyVersion int64             `json:"policy_version,omitempty"` // Google's version of it
 	Assigned      bool              `json:"assigned,omitempty"`       // the device was pointed at its policy
 	Parts         []policyPart      `json:"parts,omitempty"`          // what each Forest policy contributed
-	Reported      map[string]string `json:"reported,omitempty"`       // policy id -> last result sent to the core
+	Reported      map[string]string `json:"reported,omitempty"`       // policy id (or "app:" + app id) -> last result sent to the core
+
+	// Installed holds the version code of every sideloaded app the device
+	// last reported, so library apps can be followed between reports.
+	Installed map[string]int64 `json:"installed,omitempty"`
 }
 
 func (c *Channel) loadState(ctx context.Context, externalID string) (*linkState, error) {
@@ -686,7 +787,11 @@ func (c *Channel) applyPolicy(ctx context.Context, cl *client, l *lease, deviceI
 		// policy it came with could uninstall its apps, so it is left alone.
 		return nil
 	}
-	comp := compile(desired)
+	lib, err := c.library(ctx, deviceID, st)
+	if err != nil {
+		return err
+	}
+	comp := compile(desired, lib)
 	body, err := json.Marshal(comp.Body)
 	if err != nil {
 		return err
@@ -730,6 +835,9 @@ func (c *Channel) applyPolicy(ctx context.Context, cl *client, l *lease, deviceI
 		changed = true
 	}
 	if c.evaluate(ctx, deviceID, name, st, g) {
+		changed = true
+	}
+	if c.reportApps(ctx, deviceID, lib, st, g) {
 		changed = true
 	}
 	if !changed {
@@ -817,6 +925,7 @@ func (c *Channel) evaluate(ctx context.Context, deviceID, name string, st *linkS
 		p := &st.Parts[i]
 		var failures, waiting []string
 		failures = append(failures, p.Errors...)
+		waiting = append(waiting, p.Waiting...)
 		switch {
 		case g == nil:
 			if len(failures) == 0 {

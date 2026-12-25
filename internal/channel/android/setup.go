@@ -42,6 +42,7 @@ type Status struct {
 	LastSyncAt           core.Time       `json:"last_sync_at" jsonschema:"when the device list was last read from Google"`
 	LastSyncProblem      string          `json:"last_sync_problem,omitempty"`
 	HeldDevices          []HeldDevice    `json:"held_devices" jsonschema:"devices in the enterprise that Forest neither enrolled nor removed, because its records cannot prove whether their enrollment link was valid when they enrolled; settle each with android.devices.accept or android.devices.remove"`
+	CompanionPackage     string          `json:"companion_package,omitempty" jsonschema:"package of the Forest companion app that installs library APKs; empty until set with android.companion.set"`
 }
 
 // healthMemo remembers the last live check for a short while so that polling
@@ -130,6 +131,7 @@ func (c *Channel) status(ctx context.Context) Status {
 		st.LastSyncAt, st.LastSyncProblem = ls.At, ls.Problem
 	}
 	st.HeldDevices = c.held(ctx)
+	st.CompanionPackage = c.a.Setting(ctx, setCompanion)
 	return st
 }
 
@@ -140,6 +142,29 @@ func (c *Channel) Operations(r *op.Registry) {
 		Summary:     "Show how Android management is set up",
 		Description: "Reports the Google Cloud project and service account in use, whether a live call to Google's Android Management API works with the uploaded key, which Android Enterprise is connected, and when devices were last read from Google. Start here when Android devices do not enroll or do not update."},
 		func(ctx context.Context, _ op.Empty) (Status, error) { return c.status(ctx), nil })
+
+	type companionIn struct {
+		Package string `json:"package" jsonschema:"package name of the Forest companion app as published in managed Google Play, e.g. se.alphabeti.forest.companion; empty to stop using it"`
+	}
+	op.Register(r, op.Meta{ID: "android.companion.set", Method: "PUT", Path: "/android/companion", Tag: "android", Role: op.Admin,
+		Summary:     "Set the companion app that installs library apps",
+		Description: "Google installs only Google Play apps on Android Enterprise devices. APKs from Forest's app library reach them through the Forest companion app: publish it once as a private app in managed Google Play for your enterprise, then enter its package name here. Devices whose policies list library apps then get the companion app with Android's COMPANION_APP role, and it downloads each APK from Forest and installs it as a custom app. This works on fully managed devices only, not on work profiles. Empty stops using the companion: library apps are then reported as failed."},
+		func(ctx context.Context, in companionIn) (Status, error) {
+			pkg := strings.TrimSpace(in.Package)
+			if pkg == "" {
+				if err := c.a.Store.DeleteSetting(ctx, setCompanion); err != nil {
+					return Status{}, err
+				}
+				return c.status(ctx), nil
+			}
+			if !packageName.MatchString(pkg) {
+				return Status{}, op.Invalid("package", "this is not an Android package name; it looks like se.alphabeti.forest.companion")
+			}
+			if err := c.a.SetSetting(ctx, setCompanion, pkg, false); err != nil {
+				return Status{}, err
+			}
+			return c.status(ctx), nil
+		})
 
 	type keyIn struct {
 		Key string `json:"key" jsonschema:"the whole content of the service account key file (JSON) downloaded from Google Cloud"`

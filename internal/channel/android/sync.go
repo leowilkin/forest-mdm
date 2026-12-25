@@ -677,6 +677,9 @@ func (c *Channel) report(ctx context.Context, deviceID, ext string, g *androidma
 		return false
 	}
 	st.Seen, st.Name, st.Mode = seen, g.Name, firstNonEmpty(g.ManagementMode, st.Mode)
+	if g.ApplicationReports != nil {
+		st.Installed = sideloaded(g)
+	}
 	if g.Ownership != "" && g.Ownership != "OWNERSHIP_UNSPECIFIED" {
 		st.Ownership = g.Ownership
 	}
@@ -805,6 +808,23 @@ func software(g *androidmanagement.Device) []core.Software {
 			src = "system"
 		}
 		out = append(out, core.Software{Name: firstNonEmpty(a.DisplayName, a.PackageName), Version: a.VersionName, Source: src, BundleID: a.PackageName})
+	}
+	return out
+}
+
+// sideloaded lists the installed apps that came neither from Google Play nor
+// with the system, by package, with their version codes. Library apps the
+// companion installed are among them.
+func sideloaded(g *androidmanagement.Device) map[string]int64 {
+	out := map[string]int64{}
+	for _, a := range g.ApplicationReports {
+		if a.State != "" && a.State != "INSTALLED" {
+			continue
+		}
+		if a.ApplicationSource == "INSTALLED_FROM_PLAY_STORE" || strings.HasPrefix(a.ApplicationSource, "SYSTEM_APP") {
+			continue
+		}
+		out[a.PackageName] = a.VersionCode
 	}
 	return out
 }
