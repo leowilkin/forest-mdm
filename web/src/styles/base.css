@@ -1,0 +1,246 @@
+/* Forest: tokens, reset and type.
+   Palette: mist paper, pine ink, fir for anything you can act on. Status
+   colours are named after what they mean, never used for decoration. */
+
+:root {
+  --font-ui: "Hanken Grotesk Variable", "Hanken Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-display: "Bricolage Grotesque Variable", "Bricolage Grotesque", var(--font-ui);
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "Roboto Mono", Menlo, Consolas, monospace;
+
+  --page: #f1f4f0;
+  --surface: #ffffff;
+  --raised: #ffffff;
+  --sunken: #e9eee8;
+  --ink: #15211b;
+  --ink-2: #3d4a42;
+  --muted: #56635b;
+  --line: #d8dfd7;
+  --line-strong: #bcc7bd;
+
+  --brand: #1d6a4b;
+  --brand-hover: #175a3f;
+  --brand-ink: #ffffff;
+  --brand-soft: #e2efe7;
+  --brand-text: #17603f;
+  --focus: #0f7a63;
+
+  --side: #123a2b;
+  --side-ink: #e6efe9;
+  --side-muted: #a7c0b2;
+  --side-hover: rgb(255 255 255 / 0.07);
+  --side-active: rgb(255 255 255 / 0.13);
+  --side-mark: #9be0b9;
+  --side-line: rgb(255 255 255 / 0.1);
+
+  --ok: #1f7449;
+  --ok-soft: #e0f0e6;
+  --warn: #8a5300;
+  --warn-soft: #f8ecd3;
+  --bad: #ae2c47;
+  --bad-soft: #f9e3e7;
+  --bad-solid: #b02a46;
+  --info: #23617f;
+  --info-soft: #e0eef4;
+
+  --shadow-pop: 0 1px 2px rgb(21 33 27 / 0.06), 0 12px 32px -8px rgb(21 33 27 / 0.22);
+  --radius: 10px;
+  --radius-sm: 7px;
+  --ring: 0 0 0 2px var(--surface), 0 0 0 4px var(--focus);
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --page: #0e1411;
+  --surface: #151d19;
+  --raised: #1b2520;
+  --sunken: #0b100e;
+  --ink: #e5ece6;
+  --ink-2: #c2cdc5;
+  --muted: #9aa89f;
+  --line: #27332d;
+  --line-strong: #3a4941;
+
+  --brand: #7ccaa1;
+  --brand-hover: #92d6b1;
+  --brand-ink: #0b1a12;
+  --brand-soft: #1b3027;
+  --brand-text: #8fd6b0;
+  --focus: #8fd6b0;
+
+  --side: #0a0f0d;
+  --side-ink: #dfe8e2;
+  --side-muted: #8fa097;
+  --side-hover: rgb(255 255 255 / 0.05);
+  --side-active: rgb(255 255 255 / 0.09);
+  --side-mark: #7ccaa1;
+  --side-line: rgb(255 255 255 / 0.08);
+
+  --ok: #86d3a6;
+  --ok-soft: #173024;
+  --warn: #e6b765;
+  --warn-soft: #33290f;
+  --bad: #f094a6;
+  --bad-soft: #3a1820;
+  --bad-solid: #c8425c;
+  --info: #8ac4e0;
+  --info-soft: #132a36;
+
+  --shadow-pop: 0 1px 2px rgb(0 0 0 / 0.4), 0 16px 40px -8px rgb(0 0 0 / 0.6);
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font: 400 15px/1.5 var(--font-ui);
+  font-feature-settings: "ss01", "cv11";
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+h4,
+p,
+dl,
+dd,
+ul,
+ol,
+figure,
+fieldset {
+  margin: 0;
+  padding: 0;
+}
+
+fieldset {
+  border: 0;
+  min-width: 0;
+}
+
+ul,
+ol {
+  list-style: none;
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: 1.75rem;
+}
+h2 {
+  font-size: 1.2rem;
+}
+h3 {
+  font-size: 1rem;
+  letter-spacing: -0.005em;
+}
+
+a {
+  color: var(--brand-text);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+a:hover {
+  text-decoration-thickness: 2px;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+code,
+pre,
+kbd {
+  font-family: var(--font-mono);
+  font-size: 0.87em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--brand) 28%, transparent);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip {
+  position: absolute;
+  left: 12px;
+  top: -60px;
+  z-index: 100;
+  padding: 10px 14px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+}
+.skip:focus {
+  top: 12px;
+}
+
+.icon {
+  flex: none;
+}
+
+.muted {
+  color: var(--muted);
+}
+.mono {
+  font-family: var(--font-mono);
+  font-size: 0.87em;
+}
+.nowrap {
+  white-space: nowrap;
+}
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

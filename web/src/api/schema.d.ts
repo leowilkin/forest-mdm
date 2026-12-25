@@ -125,7 +125,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Change your own password */
+        /**
+         * Change your own password
+         * @description Signs you out everywhere else.
+         */
         post: operations["auth.change_password"];
         delete?: never;
         options?: never;
@@ -295,7 +298,7 @@ export interface paths {
         put?: never;
         /**
          * Send a command to a device
-         * @description Queues the command and wakes the device where the platform allows. Returns immediately; read the command later to see the result. wipe erases the device and cannot be undone.
+         * @description Queues the command and wakes the device where the platform allows. Returns immediately; read the command later to see the result. wipe erases the device and cannot be undone. Operators may send lock, restart, shutdown, refresh, message, clear_passcode, lost mode and locate; wipe, unenroll, run_script, install_app and raw need the admin role (operators run saved scripts with scripts.run).
          */
         post: operations["devices.command"];
         delete?: never;
@@ -315,6 +318,26 @@ export interface paths {
         get: operations["devices.compliance"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/devices/{id}/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Combine two records of the same machine
+         * @description When one machine is enrolled through two channels (for example Apple MDM and the Forest agent) it first appears as two devices, because Forest does not trust a device's own word for its serial number. After checking they really are the same machine, merge them: the source's channels, software and command history move to the kept device and the source record is removed. devices.get lists likely matches in same_hardware.
+         */
+        post: operations["devices.merge"];
         delete?: never;
         options?: never;
         head?: never;
@@ -534,7 +557,7 @@ export interface paths {
         head?: never;
         /**
          * Change a policy
-         * @description Only the fields you send are changed. Changing spec bumps the version and re-applies the policy to its devices.
+         * @description Only the fields you send are changed. Changing spec bumps the version and re-applies the policy to its devices. Wi-Fi passwords are never returned when reading a policy; send a network without a password to keep the stored one.
          */
         patch: operations["policies.update"];
         trace?: never;
@@ -1673,6 +1696,8 @@ export interface operations {
                             online: boolean;
                             /** @description command types this device accepts */
                             supported_commands: null | string[];
+                            /** @description ids of other devices reporting the same serial or hardware UUID: probably this machine enrolled through another channel, which an administrator can combine with devices.merge */
+                            same_hardware?: null | string[];
                         }[];
                         /** @description number of matching items before limit and offset */
                         total: number;
@@ -1845,6 +1870,8 @@ export interface operations {
                         online: boolean;
                         /** @description command types this device accepts */
                         supported_commands: null | string[];
+                        /** @description ids of other devices reporting the same serial or hardware UUID: probably this machine enrolled through another channel, which an administrator can combine with devices.merge */
+                        same_hardware?: null | string[];
                     };
                 };
             };
@@ -2010,6 +2037,8 @@ export interface operations {
                         online: boolean;
                         /** @description command types this device accepts */
                         supported_commands: null | string[];
+                        /** @description ids of other devices reporting the same serial or hardware UUID: probably this machine enrolled through another channel, which an administrator can combine with devices.merge */
+                        same_hardware?: null | string[];
                     };
                 };
             };
@@ -2141,6 +2170,133 @@ export interface operations {
                             /** Format: date-time */
                             updated_at: null | string;
                         }[];
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "devices.merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description the device to fold into it; its record is removed */
+                    source_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        platform: string;
+                        name: string;
+                        serial?: string;
+                        hardware_uuid?: string;
+                        model?: string;
+                        manufacturer?: string;
+                        os_version?: string;
+                        /** @description pending, enrolled or unenrolled */
+                        status: string;
+                        /** @description free-form owner label, e.g. an email */
+                        assigned_user?: string;
+                        notes?: string;
+                        facts: {
+                            hostname?: string;
+                            /** @description marketing name, e.g. macOS, Ubuntu, Windows 11 Pro */
+                            os_name?: string;
+                            os_version?: string;
+                            os_build?: string;
+                            kernel?: string;
+                            arch?: string;
+                            cpu?: string;
+                            cpu_cores?: number;
+                            memory_bytes?: number;
+                            disk_total_bytes?: number;
+                            disk_free_bytes?: number;
+                            battery_percent?: null | number;
+                            /** @description FileVault, BitLocker, LUKS or device encryption */
+                            disk_encrypted?: null | boolean;
+                            firewall_enabled?: null | boolean;
+                            passcode_set?: null | boolean;
+                            /** @description screen locks automatically when idle */
+                            screen_lock?: null | boolean;
+                            /** @description Apple supervised or Android device-owner (fully managed) */
+                            supervised?: null | boolean;
+                            secure_boot?: null | boolean;
+                            auto_updates?: null | boolean;
+                            updates_pending?: null | number;
+                            /** @description jailbroken, rooted or integrity check failed */
+                            rooted?: null | boolean;
+                            last_user?: string;
+                            uptime_seconds?: number;
+                            ip_addresses?: null | string[];
+                            mac_addresses?: null | string[];
+                            public_ip?: string;
+                            imei?: string;
+                            phone_number?: string;
+                            agent_version?: string;
+                            extra?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                        /** @description the management channels this device is connected through */
+                        channels: null | {
+                            channel: string;
+                            /** @description the device's identifier inside that channel, e.g. an Apple UDID */
+                            external_id: string;
+                            /** Format: date-time */
+                            enrolled_at: null | string;
+                            /** Format: date-time */
+                            last_seen_at: null | string;
+                        }[];
+                        /** @description null while unknown; false if any assigned policy failed */
+                        compliant: null | boolean;
+                        /** Format: date-time */
+                        enrolled_at: null | string;
+                        /** Format: date-time */
+                        last_seen_at: null | string;
+                        /** Format: date-time */
+                        created_at: null | string;
+                        /** Format: date-time */
+                        updated_at: null | string;
+                        /** @description seen in the last 15 minutes */
+                        online: boolean;
+                        /** @description command types this device accepts */
+                        supported_commands: null | string[];
+                        /** @description ids of other devices reporting the same serial or hardware UUID: probably this machine enrolled through another channel, which an administrator can combine with devices.merge */
+                        same_hardware?: null | string[];
                     };
                 };
             };
@@ -3086,7 +3242,10 @@ export interface operations {
                                     ssid: string;
                                     /** @description none, wpa2, wpa3 or wpa2_enterprise */
                                     security: string;
+                                    /** @description write-only: never returned. Leave empty when updating to keep the stored password */
                                     password?: string;
+                                    /** @description read-only: a password is stored for this network */
+                                    password_set?: boolean;
                                     hidden?: boolean;
                                     auto_join?: boolean;
                                 }[];
@@ -3138,6 +3297,8 @@ export interface operations {
                                     }[];
                                     /** @description Android Management API policy JSON merged over the generated one */
                                     android_policy?: unknown;
+                                    /** @description read-only: payloads exist but only administrators can read them */
+                                    redacted?: boolean;
                                 };
                             };
                             /** @description groups this policy is assigned to */
@@ -3249,7 +3410,10 @@ export interface operations {
                             ssid: string;
                             /** @description none, wpa2, wpa3 or wpa2_enterprise */
                             security: string;
+                            /** @description write-only: never returned. Leave empty when updating to keep the stored password */
                             password?: string;
+                            /** @description read-only: a password is stored for this network */
+                            password_set?: boolean;
                             hidden?: boolean;
                             auto_join?: boolean;
                         }[];
@@ -3301,6 +3465,8 @@ export interface operations {
                             }[];
                             /** @description Android Management API policy JSON merged over the generated one */
                             android_policy?: unknown;
+                            /** @description read-only: payloads exist but only administrators can read them */
+                            redacted?: boolean;
                         };
                     };
                     /** @description groups to assign to; use ["all"] for every device */
@@ -3385,7 +3551,10 @@ export interface operations {
                                 ssid: string;
                                 /** @description none, wpa2, wpa3 or wpa2_enterprise */
                                 security: string;
+                                /** @description write-only: never returned. Leave empty when updating to keep the stored password */
                                 password?: string;
+                                /** @description read-only: a password is stored for this network */
+                                password_set?: boolean;
                                 hidden?: boolean;
                                 auto_join?: boolean;
                             }[];
@@ -3437,6 +3606,8 @@ export interface operations {
                                 }[];
                                 /** @description Android Management API policy JSON merged over the generated one */
                                 android_policy?: unknown;
+                                /** @description read-only: payloads exist but only administrators can read them */
+                                redacted?: boolean;
                             };
                         };
                         /** @description groups this policy is assigned to */
@@ -3556,7 +3727,10 @@ export interface operations {
                                 ssid: string;
                                 /** @description none, wpa2, wpa3 or wpa2_enterprise */
                                 security: string;
+                                /** @description write-only: never returned. Leave empty when updating to keep the stored password */
                                 password?: string;
+                                /** @description read-only: a password is stored for this network */
+                                password_set?: boolean;
                                 hidden?: boolean;
                                 auto_join?: boolean;
                             }[];
@@ -3608,6 +3782,8 @@ export interface operations {
                                 }[];
                                 /** @description Android Management API policy JSON merged over the generated one */
                                 android_policy?: unknown;
+                                /** @description read-only: payloads exist but only administrators can read them */
+                                redacted?: boolean;
                             };
                         };
                         /** @description groups this policy is assigned to */
@@ -3757,7 +3933,10 @@ export interface operations {
                             ssid: string;
                             /** @description none, wpa2, wpa3 or wpa2_enterprise */
                             security: string;
+                            /** @description write-only: never returned. Leave empty when updating to keep the stored password */
                             password?: string;
+                            /** @description read-only: a password is stored for this network */
+                            password_set?: boolean;
                             hidden?: boolean;
                             auto_join?: boolean;
                         }[];
@@ -3809,6 +3988,8 @@ export interface operations {
                             }[];
                             /** @description Android Management API policy JSON merged over the generated one */
                             android_policy?: unknown;
+                            /** @description read-only: payloads exist but only administrators can read them */
+                            redacted?: boolean;
                         };
                     };
                     /** @description replaces all assignments */
@@ -3893,7 +4074,10 @@ export interface operations {
                                 ssid: string;
                                 /** @description none, wpa2, wpa3 or wpa2_enterprise */
                                 security: string;
+                                /** @description write-only: never returned. Leave empty when updating to keep the stored password */
                                 password?: string;
+                                /** @description read-only: a password is stored for this network */
+                                password_set?: boolean;
                                 hidden?: boolean;
                                 auto_join?: boolean;
                             }[];
@@ -3945,6 +4129,8 @@ export interface operations {
                                 }[];
                                 /** @description Android Management API policy JSON merged over the generated one */
                                 android_policy?: unknown;
+                                /** @description read-only: payloads exist but only administrators can read them */
+                                redacted?: boolean;
                             };
                         };
                         /** @description groups this policy is assigned to */
