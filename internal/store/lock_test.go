@@ -3,14 +3,15 @@ package store
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"sync"
 	"testing"
+
+	"forestmdm/internal/testdb"
 )
 
 func TestKVLock(t *testing.T) {
 	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "shared.db")
+	path := testdb.URL(t)
 	var replicas []*Store
 	for range 2 {
 		s, err := Open(ctx, path)

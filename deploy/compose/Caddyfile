@@ -1,0 +1,16 @@
+{
+	http_port 8080
+	https_port 8443
+	skip_install_trust
+	{$TLS_MODE}
+}
+
+{$DOMAIN} {$WINDOWS_HOST} {
+	reverse_proxy forest:8080 {
+		header_up X-Forwarded-For {remote_host}
+		header_up -X-Real-IP
+		transport http {
+			response_header_timeout 120s
+		}
+	}
+}

@@ -3,15 +3,12 @@ package store
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
-	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
-	"strings"
 	"testing"
-	"time"
+
+	"forestmdm/internal/testdb"
 )
 
 // applied lists every migration that has been committed, with the SHA-256 of
@@ -51,10 +48,7 @@ func TestMigrationsAreNeverEdited(t *testing.T) {
 
 func openTest(t *testing.T) *Store {
 	t.Helper()
-	dsn := "sqlite:" + filepath.Join(t.TempDir(), "forest.db")
-	if pg := os.Getenv("FOREST_TEST_DATABASE_URL"); pg != "" {
-		dsn = pg
-	}
+	dsn := testdb.URL(t)
 	s, err := Open(context.Background(), dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -111,25 +105,7 @@ func TestOneLinkPerChannelMigration(t *testing.T) {
 // Replicas that start together against an empty database must all come up.
 func TestConcurrentMigration(t *testing.T) {
 	ctx := context.Background()
-	dsn := "sqlite:" + filepath.Join(t.TempDir(), "forest.db")
-	if pg := os.Getenv("FOREST_TEST_DATABASE_URL"); pg != "" {
-		// A fresh schema, so the database starts empty for this test.
-		admin, err := sql.Open("pgx", pg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer admin.Close()
-		schema := fmt.Sprintf("migrate_%d", time.Now().UnixNano())
-		if _, err := admin.ExecContext(ctx, `CREATE SCHEMA `+schema); err != nil {
-			t.Fatal(err)
-		}
-		defer admin.ExecContext(ctx, `DROP SCHEMA `+schema+` CASCADE`)
-		sep := "?"
-		if strings.Contains(pg, "?") {
-			sep = "&"
-		}
-		dsn = pg + sep + "search_path=" + schema
-	}
+	dsn := testdb.URL(t)
 	errs := make(chan error, 6)
 	for i := 0; i < cap(errs); i++ {
 		go func() {

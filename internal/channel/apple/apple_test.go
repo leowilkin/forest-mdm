@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"database/sql"
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
@@ -17,9 +16,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +29,7 @@ import (
 	"forestmdm/internal/api"
 	"forestmdm/internal/app"
 	"forestmdm/internal/core"
+	"forestmdm/internal/testdb"
 )
 
 const topic = "com.apple.mgmt.External.test"
@@ -63,29 +60,7 @@ func check(t *testing.T, err error) {
 func boot(t *testing.T) *harness {
 	t.Helper()
 	dir := t.TempDir()
-	dsn := "sqlite:" + filepath.Join(dir, "forest.db")
-	if pg := os.Getenv("FOREST_TEST_DATABASE_URL"); pg != "" {
-		// Isolate each simulated installation from other packages in the suite.
-		u, err := url.Parse(pg)
-		check(t, err)
-		db, err := sql.Open("pgx", pg)
-		check(t, err)
-		name := "apple_test_" + app.NewSecret(8)
-		_, err = db.ExecContext(t.Context(), "CREATE SCHEMA "+name)
-		check(t, err)
-		t.Cleanup(func() {
-			defer db.Close()
-			_, err := db.Exec("DROP SCHEMA " + name + " CASCADE")
-			if err != nil {
-				t.Error(err)
-			}
-		})
-		q := u.Query()
-		q.Set("search_path", name)
-		u.RawQuery = q.Encode()
-		dsn = u.String()
-	}
-	a, err := app.New(t.Context(), app.Config{DataDir: dir, DatabaseURL: dsn, PublicURL: "https://forest.example.test", SetupCode: "TEST-CODE", Dev: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	a, err := app.New(t.Context(), app.Config{DataDir: dir, DatabaseURL: testdb.URL(t), PublicURL: "https://forest.example.test", SetupCode: "TEST-CODE", Dev: true}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	check(t, err)
 	t.Cleanup(func() { a.Close() })
 	h := &harness{t: t, a: a, c: New().(*channel)}
