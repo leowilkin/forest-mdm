@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>forest mdm • self-hosted device management</title>
+<meta name="description" content="Manage Apple, Windows, Android and Linux devices from one self-hosted console. Explore enrollment, inventory and policy checks in Forest MDM.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="pine.svg">
+<header id="top">
+<nav><a class="brand" href="#top"><img src="pine.svg" alt="" width="35" height="35">forest mdm</a>
+<a href="#platforms">platforms</a><a href="#setup">self-hosting</a></nav>
+<div class="intro">
+<small>self-hosted device management</small>
+<h1>your fleet,<br>in <i>one place.</i></h1>
+<p>track inventory, check policies and send commands across laptops, phones and tablets from a server you run.</p>
+<a class="button" href="#platforms">explore platforms <span>↓</span></a>
+</div>
+<canvas aria-hidden="true"></canvas>
+</header>
+<main>
+<section id="platforms">
+<small>platform support</small>
+<h2>how devices connect</h2>
+<p>choose a platform to see how enrollment works. available commands and settings depend on the platform and your build.</p>
+<details open name="os"><summary>apple</summary>set up an apple push certificate, then open the enrollment link in safari and approve the profile. macs can also run the agent alongside native management on the same device record.</details>
+<details name="os"><summary>windows</summary>on windows 10 or 11 pro, enterprise or education, use management-only enrollment under access work or school. pcs poll on a schedule. use sync to check in sooner.</details>
+<details name="os"><summary>android</summary>connect android enterprise and follow the guide for a work profile or a fully managed device. google processes managed inventory and policies through the android management api.</details>
+<details name="os"><summary>linux</summary>use the install command from your enrollment link if your build includes the agent. collect inventory, check policies and run scripts. the agent cannot erase a computer.</details>
+</section>
+<section id="workflow">
+<small>day to day</small>
+<h2>from one device to a group</h2>
+<p>start with a spare machine. check its last contact and software inventory, then assign a policy. forest flags settings the device can’t enforce so you can review them before rolling out to a group.</p>
+<p>use the console for individual changes, or automate repeat work through the rest api or an mcp client. changes go into the audit log.</p>
+</section>
+<section id="setup">
+<small>self-hosting</small>
+<h2>run forest locally</h2>
+<p>you’ll need access to the forest source and docker compose v2. from the repository root, start a local server with sqlite and read the setup code from its logs.</p>
+<pre><code>docker compose -f deploy/compose/compose.yaml up --build -d --wait
+docker compose -f deploy/compose/compose.yaml logs forest</code></pre>
+<p>open <code>localhost:8080</code> and use the code to create your administrator account. keep the logs private. configure a stable https address before enrolling other devices.</p>
+</section>
+</main>
+<footer>forest mdm<a href="#top">back to top ↑</a></footer>
+<script src="landscape.js"></script>
+</html>
