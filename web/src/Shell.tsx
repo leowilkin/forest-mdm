@@ -27,6 +27,7 @@ const MAIN: NavItem[] = [
   { to: "/devices", label: "Devices", icon: "device", keywords: "computers phones fleet" },
   { to: "/groups", label: "Groups", icon: "group" },
   { to: "/policies", label: "Policies", icon: "shield", keywords: "settings compliance rules" },
+  { to: "/apps", label: "Apps", icon: "upload", keywords: "ipa library deploy kiosk install update" },
   { to: "/scripts", label: "Scripts", icon: "terminal", operator: true },
   { to: "/software", label: "Software", icon: "box", keywords: "apps packages inventory" },
   { to: "/commands", label: "Commands", icon: "list", keywords: "history actions" },

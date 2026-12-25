@@ -394,3 +394,26 @@ func (s *Store) SoftwareTitles(ctx context.Context, search string, limit, offset
 	})
 	return out, total, err
 }
+
+// UpdateSoftware replaces the inventory rows of the given bundle identifiers
+// with list, leaving the rest of the device's software alone. Channels use it
+// after asking a device about a few apps only.
+func (s *Store) UpdateSoftware(ctx context.Context, deviceID string, bundleIDs []string, list []core.Software) error {
+	return s.Tx(ctx, func(tx *Tx) error {
+		for _, id := range bundleIDs {
+			if _, err := tx.Exec(ctx, `DELETE FROM device_software WHERE device_id = ? AND bundle_id = ?`, deviceID, id); err != nil {
+				return err
+			}
+		}
+		for _, sw := range list {
+			if sw.Name == "" {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO device_software (device_id, name, version, source, bundle_id, vendor) VALUES (?, ?, ?, ?, ?, ?)`,
+				deviceID, sw.Name, sw.Version, sw.Source, sw.BundleID, sw.Vendor); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

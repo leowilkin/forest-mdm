@@ -290,6 +290,124 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the app library
+         * @description Apps uploaded to Forest, each with its newest version. Put an app on devices by listing its id under apps.required (or kiosk.apps) in a policy.
+         */
+        get: operations["apps.list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/apps/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload an app or a new version of one
+         * @description Send the file as the raw request body (filename query parameter for its name), or give source_url. Accepted today: iPhone and iPad apps (.ipa) signed for Enterprise (in-house) or Ad Hoc distribution; App Store and TestFlight builds cannot be installed by MDM and are refused. Forest reads the bundle identifier and version from the file. The first upload of an identifier creates the app; later uploads add versions, and every device whose policies list the app moves to the newest version unless a policy pins one.
+         */
+        post: operations["apps.upload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/apps/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get an app with all its versions */
+        get: operations["apps.get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete an app and all its versions
+         * @description Refused while a policy lists the app; take it out of those policies first. Devices keep the app installed: removing the app from devices is done by taking it out of their policies before deleting it here, and Forest does not uninstall iOS apps on its own.
+         */
+        delete: operations["apps.delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/apps/{id}/installs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Which devices have an app, and at which version
+         * @description One row per device Forest is installing the app on: installing (sent, waiting for the device to report it), installed (the device reports the version it should have) or failed (with the reason; Forest tries again later).
+         */
+        get: operations["apps.installs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/apps/{id}/rename": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rename an app in the library */
+        post: operations["apps.rename"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/apps/{id}/versions/{version_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete one version of an app
+         * @description Refused while a policy pins this version, and for the only version (delete the app instead). Deleting the newest version makes the previous one the newest: devices that follow the newest are sent that one, which iOS may refuse as a downgrade.
+         */
+        delete: operations["apps.versions.delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/audit": {
         parameters: {
             query?: never;
@@ -536,6 +654,26 @@ export interface paths {
         head?: never;
         /** Rename a device or change its owner label and notes */
         patch: operations["devices.update"];
+        trace?: never;
+    };
+    "/devices/{id}/apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Library apps on a device
+         * @description Where the device stands with each library app its policies give it.
+         */
+        get: operations["devices.apps"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/devices/{id}/commands": {
@@ -2101,6 +2239,653 @@ export interface operations {
             };
         };
     };
+    "apps.list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: null | (null | {
+                            id: string;
+                            /** @description file format: ipa */
+                            kind: string;
+                            /** @description bundle identifier (Apple) or package name (Android) */
+                            identifier: string;
+                            name: string;
+                            /** @description platforms the app runs on */
+                            platforms: null | string[];
+                            /** Format: date-time */
+                            created_at: null | string;
+                            /** Format: date-time */
+                            updated_at: null | string;
+                            latest?: null | {
+                                id: string;
+                                app_id: string;
+                                /** @description the version people see (CFBundleShortVersionString) */
+                                version: string;
+                                /** @description the build number (CFBundleVersion) */
+                                build?: string;
+                                /** @description version and build as devices report them, e.g. 1.2 (34) */
+                                label: string;
+                                /** @description oldest OS version the app supports */
+                                min_os?: string;
+                                file_name: string;
+                                /** @description bytes */
+                                size: number;
+                                sha256: string;
+                                signing?: null | {
+                                    /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                    distribution: string;
+                                    team?: string;
+                                    team_id?: string;
+                                    profile_name?: string;
+                                    /**
+                                     * Format: date-time
+                                     * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                     */
+                                    expires_at: null | string;
+                                    devices?: null | string[];
+                                };
+                                /** Format: date-time */
+                                created_at: null | string;
+                            };
+                            versions?: null | {
+                                id: string;
+                                app_id: string;
+                                /** @description the version people see (CFBundleShortVersionString) */
+                                version: string;
+                                /** @description the build number (CFBundleVersion) */
+                                build?: string;
+                                /** @description version and build as devices report them, e.g. 1.2 (34) */
+                                label: string;
+                                /** @description oldest OS version the app supports */
+                                min_os?: string;
+                                file_name: string;
+                                /** @description bytes */
+                                size: number;
+                                sha256: string;
+                                signing?: null | {
+                                    /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                    distribution: string;
+                                    team?: string;
+                                    team_id?: string;
+                                    profile_name?: string;
+                                    /**
+                                     * Format: date-time
+                                     * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                     */
+                                    expires_at: null | string;
+                                    devices?: null | string[];
+                                };
+                                /** Format: date-time */
+                                created_at: null | string;
+                            }[];
+                        })[];
+                        /** @description number of matching items before limit and offset */
+                        total: number;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "apps.upload": {
+        parameters: {
+            query?: {
+                source_url?: string;
+                filename?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description The file itself, as the raw request body. Name it with the filename query parameter. */
+        requestBody?: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        app: {
+                            id: string;
+                            /** @description file format: ipa */
+                            kind: string;
+                            /** @description bundle identifier (Apple) or package name (Android) */
+                            identifier: string;
+                            name: string;
+                            /** @description platforms the app runs on */
+                            platforms: null | string[];
+                            /** Format: date-time */
+                            created_at: null | string;
+                            /** Format: date-time */
+                            updated_at: null | string;
+                            latest?: null | {
+                                id: string;
+                                app_id: string;
+                                /** @description the version people see (CFBundleShortVersionString) */
+                                version: string;
+                                /** @description the build number (CFBundleVersion) */
+                                build?: string;
+                                /** @description version and build as devices report them, e.g. 1.2 (34) */
+                                label: string;
+                                /** @description oldest OS version the app supports */
+                                min_os?: string;
+                                file_name: string;
+                                /** @description bytes */
+                                size: number;
+                                sha256: string;
+                                signing?: null | {
+                                    /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                    distribution: string;
+                                    team?: string;
+                                    team_id?: string;
+                                    profile_name?: string;
+                                    /**
+                                     * Format: date-time
+                                     * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                     */
+                                    expires_at: null | string;
+                                    devices?: null | string[];
+                                };
+                                /** Format: date-time */
+                                created_at: null | string;
+                            };
+                            versions?: null | {
+                                id: string;
+                                app_id: string;
+                                /** @description the version people see (CFBundleShortVersionString) */
+                                version: string;
+                                /** @description the build number (CFBundleVersion) */
+                                build?: string;
+                                /** @description version and build as devices report them, e.g. 1.2 (34) */
+                                label: string;
+                                /** @description oldest OS version the app supports */
+                                min_os?: string;
+                                file_name: string;
+                                /** @description bytes */
+                                size: number;
+                                sha256: string;
+                                signing?: null | {
+                                    /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                    distribution: string;
+                                    team?: string;
+                                    team_id?: string;
+                                    profile_name?: string;
+                                    /**
+                                     * Format: date-time
+                                     * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                     */
+                                    expires_at: null | string;
+                                    devices?: null | string[];
+                                };
+                                /** Format: date-time */
+                                created_at: null | string;
+                            }[];
+                        };
+                        version: {
+                            id: string;
+                            app_id: string;
+                            /** @description the version people see (CFBundleShortVersionString) */
+                            version: string;
+                            /** @description the build number (CFBundleVersion) */
+                            build?: string;
+                            /** @description version and build as devices report them, e.g. 1.2 (34) */
+                            label: string;
+                            /** @description oldest OS version the app supports */
+                            min_os?: string;
+                            file_name: string;
+                            /** @description bytes */
+                            size: number;
+                            sha256: string;
+                            signing?: null | {
+                                /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                distribution: string;
+                                team?: string;
+                                team_id?: string;
+                                profile_name?: string;
+                                /**
+                                 * Format: date-time
+                                 * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                 */
+                                expires_at: null | string;
+                                devices?: null | string[];
+                            };
+                            /** Format: date-time */
+                            created_at: null | string;
+                        };
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "apps.get": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null | {
+                        id: string;
+                        /** @description file format: ipa */
+                        kind: string;
+                        /** @description bundle identifier (Apple) or package name (Android) */
+                        identifier: string;
+                        name: string;
+                        /** @description platforms the app runs on */
+                        platforms: null | string[];
+                        /** Format: date-time */
+                        created_at: null | string;
+                        /** Format: date-time */
+                        updated_at: null | string;
+                        latest?: null | {
+                            id: string;
+                            app_id: string;
+                            /** @description the version people see (CFBundleShortVersionString) */
+                            version: string;
+                            /** @description the build number (CFBundleVersion) */
+                            build?: string;
+                            /** @description version and build as devices report them, e.g. 1.2 (34) */
+                            label: string;
+                            /** @description oldest OS version the app supports */
+                            min_os?: string;
+                            file_name: string;
+                            /** @description bytes */
+                            size: number;
+                            sha256: string;
+                            signing?: null | {
+                                /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                distribution: string;
+                                team?: string;
+                                team_id?: string;
+                                profile_name?: string;
+                                /**
+                                 * Format: date-time
+                                 * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                 */
+                                expires_at: null | string;
+                                devices?: null | string[];
+                            };
+                            /** Format: date-time */
+                            created_at: null | string;
+                        };
+                        versions?: null | {
+                            id: string;
+                            app_id: string;
+                            /** @description the version people see (CFBundleShortVersionString) */
+                            version: string;
+                            /** @description the build number (CFBundleVersion) */
+                            build?: string;
+                            /** @description version and build as devices report them, e.g. 1.2 (34) */
+                            label: string;
+                            /** @description oldest OS version the app supports */
+                            min_os?: string;
+                            file_name: string;
+                            /** @description bytes */
+                            size: number;
+                            sha256: string;
+                            signing?: null | {
+                                /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                distribution: string;
+                                team?: string;
+                                team_id?: string;
+                                profile_name?: string;
+                                /**
+                                 * Format: date-time
+                                 * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                 */
+                                expires_at: null | string;
+                                devices?: null | string[];
+                            };
+                            /** Format: date-time */
+                            created_at: null | string;
+                        }[];
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "apps.delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Done */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "apps.installs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: null | {
+                            device_id: string;
+                            device_name?: string;
+                            app_id: string;
+                            /** @description the version Forest is installing or installed */
+                            version_id: string;
+                            /** @description installing, installed or failed */
+                            status: string;
+                            detail?: string;
+                            /** Format: date-time */
+                            updated_at: null | string;
+                        }[];
+                        /** @description number of matching items before limit and offset */
+                        total: number;
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "apps.rename": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description the name shown in Forest; uploads keep using the name in the file unless you change it again */
+                    name: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null | {
+                        id: string;
+                        /** @description file format: ipa */
+                        kind: string;
+                        /** @description bundle identifier (Apple) or package name (Android) */
+                        identifier: string;
+                        name: string;
+                        /** @description platforms the app runs on */
+                        platforms: null | string[];
+                        /** Format: date-time */
+                        created_at: null | string;
+                        /** Format: date-time */
+                        updated_at: null | string;
+                        latest?: null | {
+                            id: string;
+                            app_id: string;
+                            /** @description the version people see (CFBundleShortVersionString) */
+                            version: string;
+                            /** @description the build number (CFBundleVersion) */
+                            build?: string;
+                            /** @description version and build as devices report them, e.g. 1.2 (34) */
+                            label: string;
+                            /** @description oldest OS version the app supports */
+                            min_os?: string;
+                            file_name: string;
+                            /** @description bytes */
+                            size: number;
+                            sha256: string;
+                            signing?: null | {
+                                /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                distribution: string;
+                                team?: string;
+                                team_id?: string;
+                                profile_name?: string;
+                                /**
+                                 * Format: date-time
+                                 * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                 */
+                                expires_at: null | string;
+                                devices?: null | string[];
+                            };
+                            /** Format: date-time */
+                            created_at: null | string;
+                        };
+                        versions?: null | {
+                            id: string;
+                            app_id: string;
+                            /** @description the version people see (CFBundleShortVersionString) */
+                            version: string;
+                            /** @description the build number (CFBundleVersion) */
+                            build?: string;
+                            /** @description version and build as devices report them, e.g. 1.2 (34) */
+                            label: string;
+                            /** @description oldest OS version the app supports */
+                            min_os?: string;
+                            file_name: string;
+                            /** @description bytes */
+                            size: number;
+                            sha256: string;
+                            signing?: null | {
+                                /** @description enterprise (any device) or ad_hoc / development (only the devices listed in the profile) */
+                                distribution: string;
+                                team?: string;
+                                team_id?: string;
+                                profile_name?: string;
+                                /**
+                                 * Format: date-time
+                                 * @description after this the app no longer opens on devices; upload a re-signed build before then
+                                 */
+                                expires_at: null | string;
+                                devices?: null | string[];
+                            };
+                            /** Format: date-time */
+                            created_at: null | string;
+                        }[];
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "apps.versions.delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                version_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Done */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
     "audit.list": {
         parameters: {
             query?: {
@@ -3179,6 +3964,62 @@ export interface operations {
                         supported_commands: null | string[];
                         /** @description ids of other devices reporting the same serial or hardware UUID: probably this machine enrolled through another channel, which an administrator can combine with devices.merge */
                         same_hardware?: null | string[];
+                    };
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error?: {
+                            /** @description stable machine-readable code */
+                            code: string;
+                            /** @description per-field messages for invalid input */
+                            fields?: {
+                                [key: string]: string;
+                            };
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "devices.apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: null | {
+                            device_id: string;
+                            device_name?: string;
+                            app_id: string;
+                            /** @description the version Forest is installing or installed */
+                            version_id: string;
+                            /** @description installing, installed or failed */
+                            status: string;
+                            detail?: string;
+                            /** Format: date-time */
+                            updated_at: null | string;
+                        }[];
+                        /** @description number of matching items before limit and offset */
+                        total: number;
                     };
                 };
             };
@@ -4408,6 +5249,10 @@ export interface operations {
                                         id: string;
                                         name?: string;
                                         url?: string;
+                                        /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                        app_id?: string;
+                                        /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                        version_id?: string;
                                     }[];
                                     /** @description apps that must not be present or runnable */
                                     blocked?: null | {
@@ -4415,6 +5260,10 @@ export interface operations {
                                         id: string;
                                         name?: string;
                                         url?: string;
+                                        /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                        app_id?: string;
+                                        /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                        version_id?: string;
                                     }[];
                                 };
                                 kiosk?: null | {
@@ -4425,6 +5274,10 @@ export interface operations {
                                         id: string;
                                         name?: string;
                                         url?: string;
+                                        /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                        app_id?: string;
+                                        /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                        version_id?: string;
                                     }[];
                                 };
                                 scripts?: null | {
@@ -4578,6 +5431,10 @@ export interface operations {
                                 id: string;
                                 name?: string;
                                 url?: string;
+                                /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                app_id?: string;
+                                /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                version_id?: string;
                             }[];
                             /** @description apps that must not be present or runnable */
                             blocked?: null | {
@@ -4585,6 +5442,10 @@ export interface operations {
                                 id: string;
                                 name?: string;
                                 url?: string;
+                                /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                app_id?: string;
+                                /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                version_id?: string;
                             }[];
                         };
                         kiosk?: null | {
@@ -4595,6 +5456,10 @@ export interface operations {
                                 id: string;
                                 name?: string;
                                 url?: string;
+                                /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                app_id?: string;
+                                /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                version_id?: string;
                             }[];
                         };
                         scripts?: null | {
@@ -4721,6 +5586,10 @@ export interface operations {
                                     id: string;
                                     name?: string;
                                     url?: string;
+                                    /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                    app_id?: string;
+                                    /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                    version_id?: string;
                                 }[];
                                 /** @description apps that must not be present or runnable */
                                 blocked?: null | {
@@ -4728,6 +5597,10 @@ export interface operations {
                                     id: string;
                                     name?: string;
                                     url?: string;
+                                    /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                    app_id?: string;
+                                    /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                    version_id?: string;
                                 }[];
                             };
                             kiosk?: null | {
@@ -4738,6 +5611,10 @@ export interface operations {
                                     id: string;
                                     name?: string;
                                     url?: string;
+                                    /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                    app_id?: string;
+                                    /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                    version_id?: string;
                                 }[];
                             };
                             scripts?: null | {
@@ -4899,6 +5776,10 @@ export interface operations {
                                     id: string;
                                     name?: string;
                                     url?: string;
+                                    /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                    app_id?: string;
+                                    /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                    version_id?: string;
                                 }[];
                                 /** @description apps that must not be present or runnable */
                                 blocked?: null | {
@@ -4906,6 +5787,10 @@ export interface operations {
                                     id: string;
                                     name?: string;
                                     url?: string;
+                                    /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                    app_id?: string;
+                                    /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                    version_id?: string;
                                 }[];
                             };
                             kiosk?: null | {
@@ -4916,6 +5801,10 @@ export interface operations {
                                     id: string;
                                     name?: string;
                                     url?: string;
+                                    /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                    app_id?: string;
+                                    /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                    version_id?: string;
                                 }[];
                             };
                             scripts?: null | {
@@ -5107,6 +5996,10 @@ export interface operations {
                                 id: string;
                                 name?: string;
                                 url?: string;
+                                /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                app_id?: string;
+                                /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                version_id?: string;
                             }[];
                             /** @description apps that must not be present or runnable */
                             blocked?: null | {
@@ -5114,6 +6007,10 @@ export interface operations {
                                 id: string;
                                 name?: string;
                                 url?: string;
+                                /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                app_id?: string;
+                                /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                version_id?: string;
                             }[];
                         };
                         kiosk?: null | {
@@ -5124,6 +6021,10 @@ export interface operations {
                                 id: string;
                                 name?: string;
                                 url?: string;
+                                /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                app_id?: string;
+                                /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                version_id?: string;
                             }[];
                         };
                         scripts?: null | {
@@ -5250,6 +6151,10 @@ export interface operations {
                                     id: string;
                                     name?: string;
                                     url?: string;
+                                    /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                    app_id?: string;
+                                    /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                    version_id?: string;
                                 }[];
                                 /** @description apps that must not be present or runnable */
                                 blocked?: null | {
@@ -5257,6 +6162,10 @@ export interface operations {
                                     id: string;
                                     name?: string;
                                     url?: string;
+                                    /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                    app_id?: string;
+                                    /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                    version_id?: string;
                                 }[];
                             };
                             kiosk?: null | {
@@ -5267,6 +6176,10 @@ export interface operations {
                                     id: string;
                                     name?: string;
                                     url?: string;
+                                    /** @description an app from the Forest app library (apps.list); Forest installs it and pushes each new version */
+                                    app_id?: string;
+                                    /** @description pin a library app to this version (from apps.get) instead of following the newest upload */
+                                    version_id?: string;
                                 }[];
                             };
                             scripts?: null | {

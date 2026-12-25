@@ -16,6 +16,7 @@ import { PoliciesPage } from "./screens/Policies";
 import { PolicyPage } from "./screens/PolicyEditor";
 import { EnrollmentPage } from "./screens/Enrollment";
 import { ScriptsPage } from "./screens/Scripts";
+import { AppPage, AppsPage } from "./screens/Apps";
 import { AuditPage, CommandsPage, SoftwarePage } from "./screens/Lists";
 import { SettingsPage } from "./screens/Settings";
 import { NotFound } from "./screens/NotFound";
@@ -85,6 +86,8 @@ export function App() {
         <Route path="policies/:id" element={<PolicyPage />} />
         <Route path="enrollment" element={<EnrollmentPage />} />
         <Route path="scripts" element={<ScriptsPage />} />
+        <Route path="apps" element={<AppsPage />} />
+        <Route path="apps/:appId" element={<AppPage />} />
         <Route path="software" element={<SoftwarePage />} />
         <Route path="commands" element={<CommandsPage />} />
         <Route path="audit" element={<AuditPage />} />

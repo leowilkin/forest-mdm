@@ -24,6 +24,7 @@ func (*channel) Info() app.ChannelInfo {
 			"Minimum OS versions are checked in inventory. Classic update deferrals and Mac automatic updates work through OS 26. Deadlines and mobile automatic installation require declarative management.",
 			"Use a custom profile for enterprise Wi-Fi. Forest keeps custom payloads inside one system profile per policy. Acknowledgement means the device accepted a profile, not that every OS version honors each setting.",
 			"For install_app supply id (bundle identifier), itunes_store_id (number) or url (HTTPS manifest). Installation may need a license or consent. For raw supply plist (XML command dictionary).",
+			"On iPhone and iPad, apps.required installs apps from the Forest app library (uploaded .ipa files signed for Enterprise or Ad Hoc distribution) and moves devices to each new version. Supervised devices install silently; on others the person must agree. App Store apps by identifier are not installed by policy yet. Taking an app out of a policy leaves it on the device; it is removed with its data when the device leaves management. Forest needs a public URL with a certificate devices trust, because iOS downloads apps only over trusted HTTPS.",
 		}}
 	for _, p := range info.Platforms {
 		commands := []string{core.CmdRestart, core.CmdWipe, core.CmdRefresh, core.CmdUnenroll, core.CmdInstallApp, core.CmdRaw}
@@ -38,7 +39,7 @@ func (*channel) Info() app.ChannelInfo {
 		case core.TVOS:
 			settings = append(settings, "kiosk")
 		default:
-			settings = append(settings, "restrictions.usb_storage", "restrictions.cloud_backup", "kiosk")
+			settings = append(settings, "restrictions.usb_storage", "restrictions.cloud_backup", "kiosk", "apps")
 			commands = append(commands, core.CmdClearPasscode, core.CmdLostModeOn, core.CmdLostModeOff, core.CmdLocate)
 		}
 		info.Commands[p], info.Settings[p] = commands, settings

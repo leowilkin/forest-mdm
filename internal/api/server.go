@@ -62,6 +62,8 @@ func New(a *app.App) *Server {
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, op.Errorf(404, "not_found", "no such endpoint: %s %s", r.Method, r.URL.Path))
 	})
+	// Devices download library apps here; the URL carries its own credential.
+	s.mux.HandleFunc("GET /dl/apps/{version}/{token}/{file}", a.ServeAppDownload)
 	s.mux.Handle("/mcp", s.mcpHandler())
 	s.mux.Handle("/", webui.Handler())
 	return s
@@ -190,6 +192,11 @@ func (s *Server) invoke(ctx context.Context, o *op.Operation, decode func(in any
 func (s *Server) restHandler(o *op.Operation) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := op.WithHTTP(r.Context(), &op.HTTP{W: w, R: r})
+		if o.Upload != nil && op.ActorFrom(ctx).Role.Allows(o.Role) && o.Role != op.Public {
+			// A large app takes longer to send than the server's read
+			// timeout allows; only callers allowed to upload get more time.
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(2 * time.Hour))
+		}
 		out, err := s.invoke(ctx, o, func(in any) error { return bindREST(o, r, in) })
 		if err != nil {
 			writeError(w, err)
@@ -211,7 +218,12 @@ func (s *Server) restHandler(o *op.Operation) http.Handler {
 }
 
 // bindREST fills the input struct from the JSON body, then the query string, then the path.
+// An upload operation receives the raw body instead.
 func bindREST(o *op.Operation, r *http.Request, in any) error {
+	if o.Upload != nil && r.ContentLength != 0 {
+		up := &op.Upload{Name: r.URL.Query().Get("filename"), ContentType: r.Header.Get("Content-Type"), Size: r.ContentLength, Body: r.Body}
+		reflect.ValueOf(in).Elem().FieldByIndex(o.Upload).Set(reflect.ValueOf(up))
+	}
 	if o.HasBody {
 		body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, maxBodySize))
 		if err != nil {

@@ -26,7 +26,11 @@ type job struct {
 	Version                    int
 	Remove                     bool
 	Query                      string
-	Wire                       []byte
+	// AppIDs are the library apps an install (one) or a version check (any) is about.
+	AppIDs       []string
+	AppVersionID string
+	AppCheck     []string // bundle identifiers asked about in a version check
+	Wire         []byte
 }
 
 func (j *job) partialResult() json.RawMessage {
@@ -178,6 +182,11 @@ func (c *channel) next(ctx context.Context, d *core.Device, s *deviceState) (*jo
 		j := &job{Query: s.Inventory[0], CommandID: refreshID, Type: core.CmdRefresh}
 		return j, j.encode(inventoryCommand(j.Query))
 	}
+	// Apps before profiles: a kiosk profile names an app that should
+	// already be on its way to the device.
+	if j, err := c.nextApp(ctx, d, s); j != nil || err != nil {
+		return j, err
+	}
 	return c.nextPolicy(ctx, d, s)
 }
 
@@ -210,6 +219,9 @@ func (c *channel) result(ctx context.Context, d *core.Device, s *deviceState, m 
 	}
 	if j.PolicyID != "" {
 		return c.policyResult(ctx, d, s, j, failure)
+	}
+	if len(j.AppIDs) > 0 {
+		return c.appResult(ctx, d, s, j, m.Raw, failure)
 	}
 	if failure != "" {
 		return c.a.FinishCommand(ctx, j.CommandID, core.CmdFailed, j.partialResult(), failure)

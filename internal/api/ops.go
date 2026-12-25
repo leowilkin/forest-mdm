@@ -28,6 +28,7 @@ func registerCore(s *Server) {
 	registerPolicies(a, r)
 	registerEnrollment(a, r)
 	registerScripts(a, r)
+	registerApps(a, r)
 	registerAdmin(a, r)
 }
 
@@ -762,7 +763,7 @@ func registerPolicies(a *app.App, r *op.Registry) {
 		if k := spec.Kiosk; k != nil && k.Enabled && len(k.Apps) == 0 {
 			return op.Invalid("spec.kiosk.apps", "kiosk mode needs at least one app")
 		}
-		return nil
+		return a.ResolveAppRefs(ctx, spec)
 	}
 
 	type policyIn struct {

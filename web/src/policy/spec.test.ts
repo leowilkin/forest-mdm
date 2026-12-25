@@ -76,6 +76,24 @@ describe("spec to form and back", () => {
   });
 });
 
+describe("library apps", () => {
+  it("keeps a library app and its pinned version through a round trip", () => {
+    const spec = {
+      apps: { required: [{ platform: "ios", id: "test.example.kiosk", name: "Test Kiosk", app_id: "app-1", version_id: "ver-1" }] },
+      kiosk: { enabled: true, apps: [{ platform: "ios", id: "test.example.kiosk", app_id: "app-1" }] },
+    } as PolicySpec;
+    const out = formToSpec(specToForm(spec)).spec;
+    expect(out.apps?.required).toEqual([{ platform: "ios", id: "test.example.kiosk", app_id: "app-1", version_id: "ver-1" }]);
+    expect(out.kiosk?.apps).toEqual([{ platform: "ios", id: "test.example.kiosk", app_id: "app-1" }]);
+  });
+
+  it("drops a library row where no app was picked yet", () => {
+    const form = emptyForm();
+    form.apps.required = [{ platform: "library", id: "", name: "", url: "", app_id: "", version_id: "" }];
+    expect(formToSpec(form).spec.apps).toBeUndefined();
+  });
+});
+
 describe("Wi-Fi passwords", () => {
   it("never fills the password from the server, and remembers that one is stored", () => {
     const form = specToForm(FULL);

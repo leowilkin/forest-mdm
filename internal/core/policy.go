@@ -99,6 +99,11 @@ type AppRef struct {
 	Name string `json:"name,omitempty"`
 	// URL optionally points at an installer (pkg, msi, apk, deb, rpm) the device downloads.
 	URL string `json:"url,omitempty"`
+	// AppID names an app in Forest's app library. Forest fills in platform,
+	// id and name from it, installs it and keeps it on the newest version.
+	AppID string `json:"app_id,omitempty" jsonschema:"an app from the Forest app library (apps.list); Forest installs it and pushes each new version"`
+	// VersionID pins a library app to one version instead of the newest.
+	VersionID string `json:"version_id,omitempty" jsonschema:"pin a library app to this version (from apps.get) instead of following the newest upload"`
 }
 
 type AppPolicy struct {

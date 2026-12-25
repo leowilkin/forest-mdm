@@ -53,6 +53,12 @@ func (s *Server) openAPI() map[string]any {
 		if params != nil {
 			entry["parameters"] = params
 		}
+		if o.Upload != nil {
+			entry["requestBody"] = map[string]any{"description": "The file itself, as the raw request body. Name it with the filename query parameter.",
+				"content": map[string]any{"application/octet-stream": map[string]any{"schema": map[string]any{"type": "string", "format": "binary"}}}}
+			params = append(params, map[string]any{"name": "filename", "in": "query", "required": false, "schema": map[string]any{"type": "string"}})
+			entry["parameters"] = params
+		}
 		if o.HasBody {
 			entry["requestBody"] = map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{"schema": o.BodySchema()}}}
 		}

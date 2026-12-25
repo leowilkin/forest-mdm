@@ -48,6 +48,7 @@ func (c *channel) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /mdm/apple/scep", c.scep)
 	mux.HandleFunc("PUT /mdm/apple/checkin", c.signed(true))
 	mux.HandleFunc("PUT /mdm/apple/connect", c.signed(false))
+	mux.HandleFunc("GET /mdm/apple/apps/{version}/{token}/manifest.plist", c.manifest)
 }
 
 // Split NanoMDM's VerifyMdmSignature at the detached content step so we
@@ -201,6 +202,7 @@ type deviceState struct {
 	Inventory               []string
 	NextInventory, NextWake time.Time
 	Profiles                map[string]profileState
+	Apps                    map[string]appState
 }
 
 func (c *channel) encode(s *deviceState) (json.RawMessage, error) {

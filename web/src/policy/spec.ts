@@ -14,6 +14,10 @@ export interface AppForm {
   id: string;
   name: string;
   url: string;
+  /** An app from Forest's app library; the server fills platform, id and name from it. */
+  app_id: string;
+  /** Pins a library app to one version; empty follows the newest upload. */
+  version_id: string;
 }
 
 export interface WifiForm {
@@ -84,7 +88,7 @@ function flag<T extends object>(o: T, key: string, v: boolean): void {
 }
 
 export function emptyApp(platform = "macos"): AppForm {
-  return { platform, id: "", name: "", url: "" };
+  return { platform, id: "", name: "", url: "", app_id: "", version_id: "" };
 }
 export function emptyWifi(): WifiForm {
   return { ssid: "", security: "wpa2", password: "", stored: false, hidden: false, auto_join: true };
@@ -102,12 +106,16 @@ export function emptyForm(): PolicyForm {
 
 type Loose = Record<string, unknown> | null | undefined;
 
+type AppRefWire = { platform: string; id: string; name?: string; url?: string; app_id?: string; version_id?: string };
+
 function apps(list: unknown): AppForm[] {
-  return arr(list as { platform: string; id: string; name?: string; url?: string }[] | null).map((a) => ({
+  return arr(list as AppRefWire[] | null).map((a) => ({
     platform: a.platform,
     id: a.id,
     name: a.name ?? "",
     url: a.url ?? "",
+    app_id: a.app_id ?? "",
+    version_id: a.version_id ?? "",
   }));
 }
 
@@ -176,11 +184,17 @@ export function specToForm(spec: PolicySpec): PolicyForm {
   };
 }
 
-function appRefs(list: AppForm[]): { platform: string; id: string; name?: string; url?: string }[] {
+function appRefs(list: AppForm[]): AppRefWire[] {
   return list
-    .filter((a) => a.id.trim() !== "")
+    // A library row with no app picked yet ("library" placeholder platform) is dropped.
+    .filter((a) => a.app_id !== "" || (a.platform !== "library" && a.id.trim() !== ""))
     .map((a) => {
-      const out: { platform: string; id: string; name?: string; url?: string } = { platform: a.platform, id: a.id.trim() };
+      if (a.app_id) {
+        const lib: AppRefWire = { platform: a.platform, id: a.id.trim(), app_id: a.app_id };
+        if (a.version_id) lib.version_id = a.version_id;
+        return lib;
+      }
+      const out: AppRefWire = { platform: a.platform, id: a.id.trim() };
       if (a.name.trim()) out.name = a.name.trim();
       if (a.url.trim()) out.url = a.url.trim();
       return out;
