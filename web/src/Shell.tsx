@@ -26,6 +26,7 @@ interface NavItem {
 const MAIN: NavItem[] = [
   { to: "/", label: "Overview", icon: "home", end: true, keywords: "dashboard home" },
   { to: "/devices", label: "Devices", icon: "device", keywords: "computers phones fleet" },
+  { to: "/people", label: "People", icon: "user", keywords: "owners users teams staff assigned" },
   { to: "/groups", label: "Groups", icon: "group" },
   { to: "/policies", label: "Policies", icon: "shield", keywords: "settings compliance rules" },
   { to: "/scripts", label: "Scripts", icon: "terminal", operator: true },

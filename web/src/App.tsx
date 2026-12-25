@@ -12,6 +12,7 @@ import { SetupGuidePage, SetupHome } from "./screens/Setup";
 import { DevicesPage } from "./screens/Devices";
 import { DevicePage } from "./screens/Device";
 import { GroupPage, GroupsPage } from "./screens/Groups";
+import { PeoplePage, PersonPage, TeamPage, TeamsPage } from "./screens/People";
 import { PoliciesPage } from "./screens/Policies";
 import { PolicyPage } from "./screens/PolicyEditor";
 import { EnrollmentPage } from "./screens/Enrollment";
@@ -79,6 +80,10 @@ export function App() {
         <Route path="setup/:guideId" element={<SetupGuidePage />} />
         <Route path="devices" element={<DevicesPage />} />
         <Route path="devices/:id" element={<DevicePage />} />
+        <Route path="people" element={<PeoplePage />} />
+        <Route path="people/teams" element={<TeamsPage />} />
+        <Route path="people/teams/:id" element={<TeamPage />} />
+        <Route path="people/:id" element={<PersonPage />} />
         <Route path="groups" element={<GroupsPage />} />
         <Route path="groups/:id" element={<GroupPage />} />
         <Route path="policies" element={<PoliciesPage />} />

@@ -95,7 +95,7 @@ function EditDialog({ device, open, onClose }: { device: Device; open: boolean; 
         onChange={(e) => setPersonId(e.target.value)}
         error={fe.person_id}
         disabled={people.isLoading}
-        help={peopleList.length ? "The device follows this person's teams into groups and policies." : "Nobody to choose yet. Add people with people_create in the API or MCP."}
+        help={peopleList.length ? "The device follows this person's teams into groups and policies. People do not need a Forest account." : "Nobody to choose yet. Add the people who use your devices under People."}
         options={[{ value: "", label: "Nobody" }, ...peopleList.map((p) => ({ value: p.id, label: p.email ? `${p.name} (${p.email})` : p.name }))]}
       />
       {!personId && device.assigned_user ? (
@@ -307,7 +307,7 @@ function Overview({ device }: { device: Device }) {
       <Card title="Management">
         <Facts
           rows={[
-            ["Assigned to", device.person ? (device.person.email ? `${device.person.name} (${device.person.email})` : device.person.name) : device.assigned_user],
+            ["Assigned to", device.person ? <Link to={`/people/${device.person.id}`}>{device.person.email ? `${device.person.name} (${device.person.email})` : device.person.name}</Link> : device.assigned_user],
             ["Enrolled", device.enrolled_at ? formatDateTime(device.enrolled_at) : null],
             ["Last seen", device.last_seen_at ? formatDateTime(device.last_seen_at) : "Never"],
             ["First recorded", formatDateTime(device.created_at)],

@@ -101,7 +101,9 @@ function RuleBuilder({ value, onChange }: { value: RuleForm; onChange: (f: RuleF
       {teamOptions.length ? (
         <CheckGroup legend="Owner is on any of these teams" help="Leave all unticked to ignore teams. A device follows its person: when they join or leave a team, the device joins or leaves this group." values={value.team_ids} onChange={(v) => set("team_ids", v)} options={teamOptions} />
       ) : (
-        <p className="field__help">To match devices by team, first create teams and put people on them (teams_create and teams_add_people in the API or MCP).</p>
+        <p className="field__help">
+          To match devices by team, first create teams under <Link to="/people/teams">People, Teams</Link> and put people on them.
+        </p>
       )}
       <Segmented
         legend="Supervised"
