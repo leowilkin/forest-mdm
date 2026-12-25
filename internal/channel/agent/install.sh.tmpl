@@ -1,0 +1,81 @@
+#!/bin/sh
+# Forest agent installer for Linux and macOS, served by __SERVER_PLAIN__
+#
+#   curl -fsSL __SERVER_PLAIN__/agent/install.sh | sudo sh -s -- <token>
+#
+# It downloads the agent for this computer from the server above, checks the
+# download against the checksum the server publishes, and runs
+# "forest-agent install", which enrolls the computer and starts the service.
+# Running it again on an enrolled computer upgrades the agent and keeps the
+# enrollment; no token is needed then.
+set -eu
+
+SERVER=__SERVER__
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'forest: %s\n' "$*" >&2; exit 1; }
+
+fetch() { # fetch <url> <file>
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --retry 2 -o "$2" "$1"
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -O "$2" "$1"
+	else
+		die "curl or wget is needed to download the agent. Install one and run the command again."
+	fi
+}
+
+sha256() { # sha256 <file>
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | cut -d' ' -f1
+	elif command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 "$1" | cut -d' ' -f1
+	elif command -v openssl >/dev/null 2>&1; then
+		openssl dgst -sha256 -r "$1" | cut -d' ' -f1
+	else
+		die "sha256sum, shasum or openssl is needed to check the download. Install one and run the command again."
+	fi
+}
+
+main() {
+	token="${1:-${FOREST_TOKEN:-}}"
+
+	[ "$(id -u)" -eq 0 ] || die "this needs root. Run the same command with sudo in front of sh:  ... | sudo sh -s -- <token>"
+
+	case "$(uname -s)" in
+		Linux) os=linux ;;
+		Darwin) os=darwin ;;
+		*) die "the Forest agent runs on Linux, macOS and Windows; this is $(uname -s)." ;;
+	esac
+	case "$(uname -m)" in
+		x86_64 | amd64) arch=amd64 ;;
+		aarch64 | arm64) arch=arm64 ;;
+		*) die "there is no Forest agent for $(uname -m) processors (only x86-64 and 64-bit ARM)." ;;
+	esac
+	# A translated shell on an Apple silicon Mac reports x86_64.
+	if [ "$os" = darwin ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then
+		arch=arm64
+	fi
+
+	tmp="$(mktemp -d "${TMPDIR:-/tmp}/forest-agent.XXXXXX")"
+	trap 'rm -rf "$tmp"' EXIT INT TERM
+	bin="$tmp/forest-agent"
+
+	say "Downloading the Forest agent for $os/$arch from $SERVER"
+	fetch "$SERVER/agent/v1/download/$os/$arch" "$bin" ||
+		die "could not download the agent from $SERVER. Check that this computer can reach the server."
+	fetch "$SERVER/agent/v1/download/$os/$arch/sha256" "$tmp/sha256" ||
+		die "could not download the checksum from $SERVER."
+	want="$(cut -d' ' -f1 <"$tmp/sha256" | tr -d '\r\n')"
+	got="$(sha256 "$bin")"
+	[ -n "$want" ] && [ "$want" = "$got" ] ||
+		die "the download is damaged (its checksum does not match the server's). Run the command again."
+	chmod 755 "$bin"
+	"$bin" version >/dev/null 2>&1 ||
+		die "the downloaded agent does not run on this computer ($os/$arch)."
+
+	FOREST_TOKEN="$token" "$bin" install --url "$SERVER"
+}
+
+# Nothing runs until the whole script has arrived.
+main "$@"

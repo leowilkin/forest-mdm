@@ -26,7 +26,8 @@ internal/app/          the core: enrollment, inventory, commands, policy assignm
                        compliance, auth, settings, setup guides, the Channel interface
 internal/api/          HTTP server: REST binding, OpenAPI, MCP, core operations, tests
 internal/channel/      one package per channel: agent, apple, windows, android
-internal/agentd/       the agent program itself (collectors, executor, service install)
+internal/agentd/       the agent program itself (collectors, executor, service install);
+                       docs/agent.md describes what it does and its protocol
 internal/webui/        embeds the built console (web/ -> internal/webui/dist)
 web/                   the console (React + TypeScript + Vite)
 deploy/                Dockerfile, compose, Helm chart
