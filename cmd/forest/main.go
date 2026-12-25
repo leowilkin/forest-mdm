@@ -104,6 +104,8 @@ func serve() error {
 		}
 	}
 
+	go a.Maintain(ctx)
+
 	if !a.Initialized(ctx) {
 		log.Info("first run: open the console and create the first administrator", "setup_code", a.SetupCode())
 		fmt.Fprintf(os.Stderr, "\n    Forest setup code: %s\n\n", a.SetupCode())

@@ -437,9 +437,31 @@ func (s *Store) HasQueuedCommands(ctx context.Context, deviceID, channel string)
 
 // FinishCommand records the outcome of a command that is still open.
 func (s *Store) FinishCommand(ctx context.Context, id, status string, result json.RawMessage, errText string) (bool, error) {
-	n, err := s.Exec(ctx, `UPDATE commands SET status = ?, result = ?, error = ?, updated_at = ? WHERE id = ? AND status IN (?, ?)`,
-		status, s.seal(result), s.seal([]byte(errText)), nowMillis(), id, core.CmdQueued, core.CmdSent)
+	// An expired command can still be finished: a device that answers late
+	// did what it says it did, and that is worth more than "expired".
+	n, err := s.Exec(ctx, `UPDATE commands SET status = ?, result = ?, error = ?, updated_at = ? WHERE id = ? AND status IN (?, ?, ?)`,
+		status, s.seal(result), s.seal([]byte(errText)), nowMillis(), id, core.CmdQueued, core.CmdSent, core.CmdExpired)
 	return n == 1, err
+}
+
+// ExpireCommands marks every command past its expiry as expired: the ones no
+// device picked up and the ones a device took and never answered. It returns
+// how many changed. Safe to run on every replica.
+func (s *Store) ExpireCommands(ctx context.Context) (int64, error) {
+	now := nowMillis()
+	var total int64
+	for _, c := range []struct{ status, why string }{
+		{core.CmdQueued, "The device did not pick this command up before it expired."},
+		{core.CmdSent, "The device took this command and did not answer before it expired. It may or may not have run."},
+	} {
+		n, err := s.Exec(ctx, `UPDATE commands SET status = ?, error = ?, updated_at = ? WHERE status = ? AND expires_at IS NOT NULL AND expires_at < ?`,
+			core.CmdExpired, s.seal([]byte(c.why)), now, c.status, now)
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
 }
 
 // ---- enrollment tokens ----

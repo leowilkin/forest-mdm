@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -1059,5 +1060,55 @@ func TestConcurrentFirstStart(t *testing.T) {
 		if err := <-errs; err != nil {
 			t.Errorf("a replica failed to start: %v", err)
 		}
+	}
+}
+
+// A command the device took and never answered must not stay "sent" for
+// ever, and a late answer still counts.
+func TestUnansweredCommandsExpire(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	ctx := context.Background()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"name": "expiry"}, &tok)
+	ag := &agentClient{h: h, installID: "install-expiry"}
+	if code := ag.enroll(tok.Secret, core.Linux, "box"); code != 200 {
+		t.Fatalf("enroll: %d", code)
+	}
+	var taken, waiting, fresh struct{ ID string }
+	h.must("POST", "/api/v1/devices/"+ag.deviceID+"/commands", map[string]string{"type": "refresh"}, &taken)
+	if resp, _ := ag.checkin(agent.CheckinRequest{}); len(resp.Commands) != 1 || resp.Commands[0].ID != taken.ID {
+		t.Fatalf("the agent should have taken the command: %+v", resp.Commands)
+	}
+	h.must("POST", "/api/v1/devices/"+ag.deviceID+"/commands", map[string]string{"type": "refresh"}, &waiting)
+	past := time.Now().Add(-time.Hour).UnixMilli()
+	if _, err := h.app.Store.Exec(ctx, `UPDATE commands SET expires_at = ? WHERE id IN (?, ?)`, past, taken.ID, waiting.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.must("POST", "/api/v1/devices/"+ag.deviceID+"/commands", map[string]string{"type": "refresh"}, &fresh)
+
+	if n, err := h.app.Store.ExpireCommands(ctx); err != nil || n != 2 {
+		t.Fatalf("expire: changed %d commands, err %v; want 2", n, err)
+	}
+	status := func(id string) (string, string) {
+		c, err := h.app.Store.Command(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.Status, c.Error
+	}
+	if s, why := status(taken.ID); s != core.CmdExpired || !strings.Contains(why, "did not answer") {
+		t.Fatalf("taken command: %s %q", s, why)
+	}
+	if s, why := status(waiting.ID); s != core.CmdExpired || !strings.Contains(why, "did not pick") {
+		t.Fatalf("waiting command: %s %q", s, why)
+	}
+	if s, _ := status(fresh.ID); s != core.CmdQueued {
+		t.Fatalf("a command that has not expired changed to %s", s)
+	}
+	// The device answers the first one after all.
+	ag.checkin(agent.CheckinRequest{Results: []agent.CommandResult{{ID: taken.ID, OK: true}}})
+	if s, _ := status(taken.ID); s != core.CmdSucceeded {
+		t.Fatalf("late answer: want succeeded, got %s", s)
 	}
 }

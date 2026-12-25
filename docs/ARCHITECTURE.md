@@ -138,6 +138,11 @@ queued commands or its desired policies changed. Push-capable channels send a
 push; the agent's long poll is woken by the core already; cloud-API channels do
 the work inside `Notify`.
 
+A command expires seven days after it was created. Once a minute the core
+(`App.Maintain`) marks expired commands as `expired`, both the ones no device
+picked up and the ones a device took and never answered, with a sentence saying
+which. A device that answers after that still gets its result recorded.
+
 Conventions:
 
 - The channel ID prefixes everything the channel owns: operation IDs

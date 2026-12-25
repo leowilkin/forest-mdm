@@ -109,6 +109,25 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 
 func (a *App) Close() error { return a.Store.Close() }
 
+// Maintain does the server's housekeeping until ctx ends: once a minute it
+// expires commands no device answered in time. Every replica may run it.
+func (a *App) Maintain(ctx context.Context) {
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		if n, err := a.Store.ExpireCommands(ctx); err != nil && ctx.Err() == nil {
+			a.Log.Warn("expire commands", "err", err)
+		} else if n > 0 {
+			a.Log.Info("expired commands no device answered in time", "count", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
 // NewID returns a time-ordered unique id.
 func NewID() string {
 	id, err := uuid.NewV7()
