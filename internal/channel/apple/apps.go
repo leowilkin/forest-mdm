@@ -278,6 +278,10 @@ func macRefusal(x *core.App, v *core.AppVersion) string {
 		return "macOS installs a package over MDM only when it is signed with a Developer ID Installer certificate, and this one is not signed. Sign it with productsign and upload it again." + agent
 	case v.Signing.Distribution == "app_store":
 		return "This package is signed for Mac App Store submission, which Macs do not install outside the App Store. Sign it with a Developer ID Installer certificate and upload it again."
+	case v.Signing.Distribution == "untrusted":
+		return "This package is signed with a certificate Apple did not issue, so macOS refuses it over MDM. Sign it with a Developer ID Installer certificate and upload it again." + agent
+	case v.Signing.Distribution != "developer_id":
+		return "macOS installs a package over MDM only when it is signed with a Developer ID Installer certificate, and this one is signed with a different Apple certificate. Sign it with a Developer ID Installer certificate and upload it again." + agent
 	case v.Mac == nil || len(v.Mac.Apps) == 0:
 		return "This package puts no app in /Applications, so Forest cannot check over MDM whether it is installed." + agent
 	}

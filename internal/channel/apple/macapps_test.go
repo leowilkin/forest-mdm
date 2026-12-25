@@ -9,6 +9,7 @@ import (
 
 	"github.com/micromdm/plist"
 
+	"forestmdm/internal/app"
 	"forestmdm/internal/core"
 	"forestmdm/internal/testpkg"
 )
@@ -46,11 +47,17 @@ func TestMacPackagesOverMDM(t *testing.T) {
 	h := boot(t)
 
 	signer := testpkg.NewSigner("Developer ID Installer: Example Org (EXAMPLE123)", "Example Org", "EXAMPLE123")
+	t.Cleanup(app.SetPackageRootsForTest(signer.Roots()))
 	notes := testpkg.Component{ID: "test.example.notes.pkg", Version: "4.1", Location: "/Applications",
 		Apps: []testpkg.App{{ID: "test.example.notes", Path: "Notes Example.app", Short: "4.1", Version: "410"}}}
 	tools := testpkg.Component{ID: "test.example.tools.pkg", Version: "1.0", Location: "/usr/local"}
 	signed := h.upload("Notes.pkg", testpkg.Build(testpkg.Spec{Components: []testpkg.Component{notes}, Signer: signer}), 200)
 	unsigned := h.upload("Tools.pkg", testpkg.Build(testpkg.Spec{Components: []testpkg.Component{tools}}), 200)
+	// A self-signed certificate that copies a Developer ID subject.
+	fake := testpkg.NewSelfSigned("Developer ID Installer: Example Org (EXAMPLE123)", "Example Org", "EXAMPLE123")
+	other := testpkg.Component{ID: "test.example.other.pkg", Version: "1.0", Location: "/Applications",
+		Apps: []testpkg.App{{ID: "test.example.other", Path: "Other Example.app", Short: "1.0", Version: "100"}}}
+	untrusted := h.upload("Other.pkg", testpkg.Build(testpkg.Spec{Components: []testpkg.Component{other}, Signer: fake}), 200)
 	img, err := os.ReadFile("../../app/testdata/notes-hfs-zlib.dmg")
 	check(t, err)
 	image := h.upload("Notes.dmg", img, 200)
@@ -60,7 +67,7 @@ func TestMacPackagesOverMDM(t *testing.T) {
 
 	d, deviceID := h.enrolledMac("MAC-APPS")
 	h.api("POST", "/policies", dict{"name": "Mac apps", "group_ids": []string{"all"}, "spec": dict{"apps": dict{"required": []dict{
-		{"app_id": unsigned.App.ID}, {"app_id": image.App.ID}, {"app_id": signed.App.ID}}}}}, nil)
+		{"app_id": unsigned.App.ID}, {"app_id": untrusted.App.ID}, {"app_id": image.App.ID}, {"app_id": signed.App.ID}}}}}, nil)
 
 	install := d.next(wire{}, nil, "InstallEnterpriseApplication")
 	manifestURL, _ := install.Command["ManifestURL"].(string)
@@ -101,6 +108,9 @@ func TestMacPackagesOverMDM(t *testing.T) {
 	}
 	if i := got[unsigned.App.ID]; i.Status != core.AppFailed || !strings.Contains(i.Detail, "not signed") {
 		t.Fatalf("unsigned package: %+v", i)
+	}
+	if i := got[untrusted.App.ID]; i.Status != core.AppFailed || !strings.Contains(i.Detail, "Apple did not issue") {
+		t.Fatalf("self-signed package: %+v", i)
 	}
 	if i := got[image.App.ID]; i.Status != core.AppFailed || !strings.Contains(i.Detail, "disk images") {
 		t.Fatalf("disk image: %+v", i)

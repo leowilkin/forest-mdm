@@ -240,9 +240,12 @@ them, signed or not. Forest reads the Distribution file and every component's
 PackageInfo: the apps the package puts in `/Applications` (bundle identifier
 and version), the component package identifiers (the receipts `pkgutil`
 lists), the title, the oldest macOS it allows, and the signature. A signature
-is checked against the package's table of contents, so a package changed
-after signing is refused; whether the certificate is one Apple issued is left
-to the Mac, which checks that itself.
+is checked against the package's table of contents, and every file against
+the checksum the table records, so a package changed after signing is
+refused. Forest then checks that the certificate chains to an Apple root.
+Only then does it show the team that signed it and whether the certificate
+is a Developer ID Installer certificate; a certificate Apple did not issue
+is shown as such, with no team, because anyone can write any name into one.
 
 Which identifier and version the library uses:
 
@@ -280,9 +283,10 @@ against what the server sent with the policies before it runs anything.
 
 - A package: `installer -pkg ... -target /`.
 - A disk image: attached read-only and hidden (`hdiutil attach -nobrowse`),
-  the app copied with `ditto` next to the old copy and moved into place
-  (owned by root, group admin), or the package inside installed; then the
-  image is detached.
+  the app copied with `ditto` into the agent's own folder (which only root
+  can enter), given to root and the admin group, and only then moved into
+  `/Applications` in place of the old copy; or the package inside
+  installed. Then the image is detached.
 
 Afterwards it reads the `Info.plist` of every app the version puts in
 `/Applications` and compares the bundle identifier and version. A package
@@ -304,16 +308,17 @@ On a Mac without the agent, Forest sends `InstallEnterpriseApplication` with
 a manifest that names the package and its SHA-256, for packages that:
 
 - are signed with a **Developer ID Installer** certificate (macOS refuses
-  unsigned packages over MDM; packages signed for Mac App Store submission
-  never install outside the App Store);
+  unsigned packages and packages signed with any other certificate over MDM;
+  packages signed for Mac App Store submission never install outside the
+  App Store);
 - put at least one app in `/Applications`, because Forest checks the install
   by asking the Mac for that app's version (`InstalledApplicationList`).
 
 macOS accepts the command before it downloads anything and never reports why
 an install failed, so Forest asks for the app's version a few times over the
 next hours and calls the install failed if it never shows, with the most
-likely causes. Disk images, unsigned packages and packages without an app
-are marked failed with the reason; the agent can install all of them.
+likely causes. Disk images, packages without a Developer ID Installer
+signature and packages without an app are marked failed with the reason; the agent can install all of them.
 
 The package is installed as an ordinary app, not as a managed one, so it
 stays when the Mac leaves Forest. Forest needs a public HTTPS address with a

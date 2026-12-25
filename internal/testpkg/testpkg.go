@@ -12,6 +12,7 @@ import (
 	"crypto/sha1"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -20,28 +21,71 @@ import (
 	"time"
 )
 
-// Signer is a certificate and key that sign packages.
+// Signer is a certificate and key that sign packages. Root issued Cert;
+// a test that trusts Root (app.SetPackageRootsForTest) sees the package as
+// signed by Apple. Root is nil for a self-signed certificate.
 type Signer struct {
 	Cert *x509.Certificate
 	Key  *rsa.PrivateKey
+	Root *x509.Certificate
 }
 
-// NewSigner makes a self-signed certificate whose subject looks like an
-// Apple installer certificate: "Developer ID Installer: <team> (<id>)".
-func NewSigner(cn, team, teamID string) *Signer {
+// Roots is a pool holding the signer's root.
+func (s *Signer) Roots() *x509.CertPool {
+	p := x509.NewCertPool()
+	if s.Root != nil {
+		p.AddCert(s.Root)
+	}
+	return p
+}
+
+// oidDeveloperIDInstaller is the extension Apple puts in Developer ID
+// Installer certificates, marked critical as Apple does.
+var oidDeveloperIDInstaller = asn1.ObjectIdentifier{1, 2, 840, 113635, 100, 6, 1, 14}
+
+func newKey() *rsa.PrivateKey {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		panic(err)
 	}
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()),
-		Subject:   pkix.Name{CommonName: cn, Organization: []string{team}, OrganizationalUnit: []string{teamID}},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(365 * 24 * time.Hour)}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	return key
+}
+
+func mustCert(tmpl, parent *x509.Certificate, pub *rsa.PublicKey, signer *rsa.PrivateKey) *x509.Certificate {
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, pub, signer)
 	if err != nil {
 		panic(err)
 	}
-	cert, _ := x509.ParseCertificate(der)
-	return &Signer{Cert: cert, Key: key}
+	c, _ := x509.ParseCertificate(der)
+	return c
+}
+
+// NewSigner makes a test root and an installer certificate it issues, with
+// the subject and extension of an Apple installer certificate:
+// "Developer ID Installer: <team> (<id>)".
+func NewSigner(cn, team, teamID string) *Signer {
+	rootKey, key := newKey(), newKey()
+	now := time.Now()
+	rootTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Forest Test Root CA"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(365 * 24 * time.Hour), IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign}
+	root := mustCert(rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+	leaf := mustCert(&x509.Certificate{SerialNumber: big.NewInt(2),
+		Subject:   pkix.Name{CommonName: cn, Organization: []string{team}, OrganizationalUnit: []string{teamID}},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(300 * 24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtraExtensions: []pkix.Extension{{Id: oidDeveloperIDInstaller, Critical: true, Value: []byte{0x05, 0x00}}}},
+		root, &key.PublicKey, rootKey)
+	return &Signer{Cert: leaf, Key: key, Root: root}
+}
+
+// NewSelfSigned makes a certificate that only claims to be an installer
+// certificate: same subject, but nobody issued it.
+func NewSelfSigned(cn, team, teamID string) *Signer {
+	key := newKey()
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(3),
+		Subject:   pkix.Name{CommonName: cn, Organization: []string{team}, OrganizationalUnit: []string{teamID}},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(365 * 24 * time.Hour)}
+	return &Signer{Cert: mustCert(tmpl, tmpl, &key.PublicKey, key), Key: key}
 }
 
 // App is an app bundle a component installs.
@@ -67,6 +111,7 @@ type Spec struct {
 	Components   []Component
 	Signer       *Signer
 	TamperedTOC  bool // change the table of contents after signing
+	TamperedFile bool // change the files' contents after their checksums were recorded
 	PayloadBytes int  // size of each component's fake Payload
 }
 
@@ -103,8 +148,12 @@ func Build(s Spec) []byte {
 	var toc strings.Builder
 	toc.WriteString(`<?xml version="1.0" encoding="UTF-8"?><xar><toc><checksum style="sha1"><offset>0</offset><size>20</size></checksum>`)
 	if s.Signer != nil {
-		fmt.Fprintf(&toc, `<signature style="RSA"><offset>20</offset><size>%d</size><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data><X509Certificate>%s</X509Certificate></X509Data></KeyInfo></signature>`,
-			sigSize, base64.StdEncoding.EncodeToString(s.Signer.Cert.Raw))
+		certs := "<X509Certificate>" + base64.StdEncoding.EncodeToString(s.Signer.Cert.Raw) + "</X509Certificate>"
+		if s.Signer.Root != nil {
+			certs += "<X509Certificate>" + base64.StdEncoding.EncodeToString(s.Signer.Root.Raw) + "</X509Certificate>"
+		}
+		fmt.Fprintf(&toc, `<signature style="RSA"><offset>20</offset><size>%d</size><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data>%s</X509Data></KeyInfo></signature>`,
+			sigSize, certs)
 	}
 	id := 0
 	var write func(fs []*file)
@@ -121,8 +170,12 @@ func Build(s Spec) []byte {
 			zw := zlib.NewWriter(&z)
 			_, _ = zw.Write(f.data)
 			_ = zw.Close()
-			fmt.Fprintf(&toc, `<file id="%d"><name>%s</name><type>file</type><data><length>%d</length><offset>%d</offset><size>%d</size><encoding style="application/x-gzip"/></data></file>`,
-				id, f.name, z.Len(), heap.Len(), len(f.data))
+			sum := sha1.Sum(z.Bytes())
+			if s.TamperedFile {
+				sum[0] ^= 0xff
+			}
+			fmt.Fprintf(&toc, `<file id="%d"><name>%s</name><type>file</type><data><length>%d</length><offset>%d</offset><size>%d</size><encoding style="application/x-gzip"/><archived-checksum style="sha1">%x</archived-checksum></data></file>`,
+				id, f.name, z.Len(), heap.Len(), len(f.data), sum)
 			heap.Write(z.Bytes())
 		}
 	}

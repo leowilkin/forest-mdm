@@ -147,17 +147,20 @@ func (d *darwinOS) installFromImage(ctx context.Context, app wire.App, file stri
 		return fmt.Errorf("%s in the disk image is not an app", name)
 	}
 	dst := path.Join("/Applications", name)
-	staging := path.Join("/Applications", "."+name+".forest-new")
-	_, _ = d.h.Run(ctx, "/bin/rm", "-rf", staging)
+	// The copy is made and its owner set in the agent's own temporary
+	// folder, which only root can enter: /Applications is writable by every
+	// administrator, and root must not copy into or chown a path there that
+	// someone else could have prepared. Only the finished app is moved in.
+	staging := path.Join(filepath.Dir(file), "stage", name)
 	if out, err := d.h.RunAll(ctx, "/usr/bin/ditto", src, staging); err != nil {
-		_, _ = d.h.Run(context.WithoutCancel(ctx), "/bin/rm", "-rf", staging)
-		return fmt.Errorf("could not copy %s to /Applications: %s", name, firstNonEmpty(lastLine(out, 300), err.Error()))
+		return fmt.Errorf("could not copy %s out of the disk image: %s", name, firstNonEmpty(lastLine(out, 300), err.Error()))
 	}
 	// Owned by root and the admin group, as installers leave apps, so a
 	// normal user cannot change the app Forest manages.
-	_, _ = d.h.Run(ctx, "/usr/sbin/chown", "-R", "root:admin", staging)
+	if _, err := d.h.Run(ctx, "/usr/sbin/chown", "-R", "root:admin", staging); err != nil {
+		return fmt.Errorf("could not set the owner of %s: %v", name, err)
+	}
 	if _, err := d.h.Run(ctx, "/bin/rm", "-rf", dst); err != nil {
-		_, _ = d.h.Run(context.WithoutCancel(ctx), "/bin/rm", "-rf", staging)
 		return fmt.Errorf("could not remove the old %s: %v", name, err)
 	}
 	if _, err := d.h.Run(ctx, "/bin/mv", staging, dst); err != nil {

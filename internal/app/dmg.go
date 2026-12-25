@@ -109,6 +109,10 @@ func readUDIF(r io.ReaderAt, size int64) ([]udifPart, error) {
 			continue
 		}
 		p := udifPart{name: b.Name, sectors: int64(be.Uint64(d[16:])), base: dataFork + int64(be.Uint64(d[24:]))}
+		// A disk Forest reads is at most 16 TB; past that the numbers are damage.
+		if p.sectors < 0 || p.sectors > 1<<35 || dataFork < 0 || dataFork > size || p.base < 0 || p.base > size {
+			return nil, unreadable("this disk image's chunk table is damaged")
+		}
 		n := int(be.Uint32(d[200:]))
 		if n < 0 || 204+n*40 > len(d) {
 			return nil, unreadable("this disk image's chunk table is damaged")
@@ -120,7 +124,8 @@ func readUDIF(r io.ReaderAt, size int64) ([]udifPart, error) {
 			if ch.typ == 0x7ffffffe || ch.typ == 0xffffffff || ch.count == 0 {
 				continue // comments and the terminator
 			}
-			if ch.sector < 0 || ch.count < 0 || ch.off < 0 || ch.length < 0 || p.base+ch.off+ch.length > size {
+			if ch.sector < 0 || ch.count < 0 || ch.sector > p.sectors || ch.count > p.sectors-ch.sector ||
+				ch.off < 0 || ch.length < 0 || ch.off > size-p.base || ch.length > size-p.base-ch.off {
 				return nil, unreadable("this disk image's chunk table is damaged")
 			}
 			p.chunks = append(p.chunks, ch)
@@ -172,6 +177,9 @@ func (u *udifReader) ReadAt(b []byte, off int64) (int, error) {
 		start := c.sector * udifSector
 		within := pos - start
 		k := int(min(int64(len(b)-n), c.count*udifSector-within))
+		if k <= 0 {
+			return n, errors.New("damaged disk image")
+		}
 		switch c.typ {
 		case 0x00000000, 0x00000002: // zeros, free space
 			clear(b[n : n+k])
@@ -995,6 +1003,9 @@ func (v *apfsVol) entries(b []byte) ([]apfsKV, uint16, error) {
 		valEnd -= 40
 	}
 	fixed := flags&apfsNodeFixedKV != 0
+	if per := map[bool]int{true: 4, false: 8}[fixed]; n < 0 || n > (len(b)-56)/per {
+		return nil, 0, errors.New("damaged APFS node")
+	}
 	out := make([]apfsKV, 0, n)
 	for i := range n {
 		var ko, kl, vo, vl int

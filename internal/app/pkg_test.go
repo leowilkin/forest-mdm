@@ -16,6 +16,7 @@ func readSpec(t *testing.T, s testpkg.Spec) (*pkgInfo, error) {
 
 func TestReadPkg(t *testing.T) {
 	signer := testpkg.NewSigner("Developer ID Installer: Example Org (EXAMPLE123)", "Example Org", "EXAMPLE123")
+	t.Cleanup(SetPackageRootsForTest(signer.Roots()))
 	notes := testpkg.Component{ID: "test.example.notes.pkg", Version: "4.1", Location: "/Applications",
 		Apps: []testpkg.App{{ID: "test.example.notes", Path: "Notes Example.app", Short: "4.1", Version: "410"},
 			// An app nested inside the main one is not a separate app.
@@ -67,6 +68,24 @@ func TestReadPkg(t *testing.T) {
 		}
 		if info.Identifier != "test.example.tools" || info.Version != "3.3" || info.Name != "Example Tools" || len(info.Contents.Apps) != 0 {
 			t.Fatalf("info = %+v", info)
+		}
+	})
+
+	t.Run("self-signed certificate is not trusted", func(t *testing.T) {
+		fake := testpkg.NewSelfSigned("Developer ID Installer: Example Org (EXAMPLE123)", "Example Org", "EXAMPLE123")
+		info, err := readSpec(t, testpkg.Spec{Components: []testpkg.Component{notes}, Signer: fake})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s := info.Signing; s == nil || s.Distribution != "untrusted" || s.Team != "" || s.TeamID != "" {
+			t.Fatalf("signing = %+v", s)
+		}
+	})
+
+	t.Run("file changed after its checksum was recorded", func(t *testing.T) {
+		_, err := readSpec(t, testpkg.Spec{Components: []testpkg.Component{notes}, TamperedFile: true})
+		if err == nil || !strings.Contains(err.Error(), "does not match its checksum") {
+			t.Fatalf("err = %v", err)
 		}
 	})
 

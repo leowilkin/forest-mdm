@@ -103,7 +103,7 @@ func TestMacLibraryApps(t *testing.T) {
 		case strings.HasPrefix(line, "/usr/bin/hdiutil detach "), strings.HasPrefix(line, "/bin/rm -rf "),
 			strings.HasPrefix(line, "/usr/sbin/chown "), strings.HasPrefix(line, "/usr/bin/ditto "):
 			h.cmds[line] = fakeOut{}
-		case line == "/bin/mv /Applications/.Example Notes.app.forest-new /Applications/Example Notes.app":
+		case strings.HasPrefix(line, "/bin/mv ") && strings.HasSuffix(line, "/stage/Example Notes.app /Applications/Example Notes.app"):
 			installs["dmg"]++
 			h.files["/Applications/Example Notes.app/Contents/Info.plist"] = infoPlist("test.example.notes", "2.5", "250")
 			h.cmds[line] = fakeOut{}

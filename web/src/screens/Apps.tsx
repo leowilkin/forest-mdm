@@ -34,6 +34,7 @@ const DISTRIBUTION: Record<string, string> = {
   app_store: "Mac App Store submission: Macs do not install it outside the App Store",
   apple: "Apple",
   other: "A certificate that is not a Developer ID Installer certificate",
+  untrusted: "A certificate Apple did not issue: Macs refuse it over MDM",
 };
 
 /** What the administrator says about a Mac disk image Forest cannot read. */

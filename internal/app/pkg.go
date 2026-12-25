@@ -9,9 +9,11 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/pem"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -20,6 +22,8 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/smallstep/pkcs7"
 
@@ -90,6 +94,12 @@ type xarData struct {
 	Encoding struct {
 		Style string `xml:"style,attr"`
 	} `xml:"encoding"`
+	// Archived is the checksum of the stored (compressed) bytes; the table
+	// of contents, and so the signature, covers it.
+	Archived struct {
+		Style string `xml:"style,attr"`
+		Sum   string `xml:",chardata"`
+	} `xml:"archived-checksum"`
 }
 
 func openXar(r io.ReaderAt, size int64) (*xarArchive, error) {
@@ -161,6 +171,9 @@ func (x *xarArchive) read(f *xarFile, limit int64) ([]byte, error) {
 		return nil, errors.New("file out of range or too large")
 	}
 	src := io.NewSectionReader(x.r, x.heap+d.Offset, d.Length)
+	if err := checkArchived(src, d); err != nil {
+		return nil, err
+	}
 	var rd io.Reader
 	switch d.Encoding.Style {
 	case "", "application/octet-stream":
@@ -179,9 +192,115 @@ func (x *xarArchive) read(f *xarFile, limit int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(rd, limit))
 }
 
-// signer checks the archive's signature and returns the signing
-// certificate, or nil for an unsigned archive.
-func (x *xarArchive) signer() (*x509.Certificate, error) {
+// checkArchived compares a file's stored bytes with the checksum the table
+// of contents gives for them. Files Forest reads are small (Distribution,
+// PackageInfo), so reading them twice costs nothing.
+func checkArchived(src *io.SectionReader, d *xarData) error {
+	var h hash.Hash
+	switch d.Archived.Style {
+	case "":
+		return nil // no checksum recorded
+	case "sha1":
+		h = sha1.New()
+	case "sha256":
+		h = sha256.New()
+	case "md5":
+		return nil // too weak to mean anything; the signature covers the table of contents
+	default:
+		return fmt.Errorf("checksum %s, which Forest cannot check", d.Archived.Style)
+	}
+	if _, err := io.Copy(h, io.NewSectionReader(src, 0, src.Size())); err != nil {
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != strings.ToLower(strings.TrimSpace(d.Archived.Sum)) {
+		return errors.New("a file in the package does not match its checksum; the package is damaged or was changed")
+	}
+	return nil
+}
+
+// signedBy is a package's verified signature: the signing certificate, the
+// rest of the chain the package carries, and whether that chain leads to
+// Apple.
+type signedBy struct {
+	cert    *x509.Certificate
+	chain   []*x509.Certificate
+	byApple bool
+}
+
+var (
+	appleRootsOnce sync.Once
+	appleRoots     *x509.CertPool
+	packageRoots   func() *x509.CertPool = func() *x509.CertPool {
+		appleRootsOnce.Do(func() {
+			appleRoots = x509.NewCertPool()
+			rest := []byte(appleRootsPEM)
+			for {
+				var b *pem.Block
+				if b, rest = pem.Decode(rest); b == nil {
+					break
+				}
+				if c, err := x509.ParseCertificate(b.Bytes); err == nil {
+					appleRoots.AddCert(c)
+				}
+			}
+		})
+		return appleRoots
+	}
+)
+
+// SetPackageRootsForTest makes package signatures chain to pool instead of
+// Apple's roots. Tests only; it returns the function that undoes it.
+func SetPackageRootsForTest(pool *x509.CertPool) (restore func()) {
+	saved := packageRoots
+	packageRoots = func() *x509.CertPool { return pool }
+	return func() { packageRoots = saved }
+}
+
+// Apple's certificate extensions are marked critical; Forest reads the ones
+// it needs itself.
+var appleOID = asn1.ObjectIdentifier{1, 2, 840, 113635}
+
+// oidDeveloperIDInstaller marks a Developer ID Installer certificate.
+var oidDeveloperIDInstaller = asn1.ObjectIdentifier{1, 2, 840, 113635, 100, 6, 1, 14}
+
+func hasExtension(c *x509.Certificate, oid asn1.ObjectIdentifier) bool {
+	for _, e := range c.Extensions {
+		if e.Id.Equal(oid) {
+			return true
+		}
+	}
+	return false
+}
+
+// chainsToApple checks that cert was issued, through the intermediates the
+// package carries, by one of Apple's roots. It is checked at the time the
+// certificate was issued: a package stays installable after its signing
+// certificate expires.
+func chainsToApple(cert *x509.Certificate, chain []*x509.Certificate) bool {
+	strip := func(c *x509.Certificate) *x509.Certificate {
+		cc := *c
+		cc.UnhandledCriticalExtensions = nil
+		for _, oid := range c.UnhandledCriticalExtensions {
+			if len(oid) < len(appleOID) || !oid[:len(appleOID)].Equal(appleOID) {
+				cc.UnhandledCriticalExtensions = append(cc.UnhandledCriticalExtensions, oid)
+			}
+		}
+		return &cc
+	}
+	inter := x509.NewCertPool()
+	for _, c := range chain {
+		if !c.Equal(cert) {
+			inter.AddCert(strip(c))
+		}
+	}
+	_, err := strip(cert).Verify(x509.VerifyOptions{Roots: packageRoots(), Intermediates: inter,
+		CurrentTime: cert.NotBefore.Add(time.Minute), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
+	return err == nil
+}
+
+// signer checks the archive's signature and returns who signed it, or nil
+// for an unsigned archive.
+func (x *xarArchive) signer() (*signedBy, error) {
 	s := x.toc.Signature
 	if s == nil && x.toc.CMS == nil {
 		return nil, nil
@@ -193,17 +312,22 @@ func (x *xarArchive) signer() (*x509.Certificate, error) {
 	if s == nil {
 		return x.cmsSigner(sum)
 	}
-	if len(s.Certs) == 0 {
+	if len(s.Certs) == 0 || len(s.Certs) > 16 {
 		return nil, errors.New("the package's signature has no certificate")
 	}
-	der, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(s.Certs[0]), ""))
-	if err != nil {
-		return nil, errors.New("the package's signing certificate cannot be read")
+	var chain []*x509.Certificate
+	for _, enc := range s.Certs {
+		der, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(enc), ""))
+		if err != nil {
+			return nil, errors.New("the package's signing certificate cannot be read")
+		}
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			return nil, errors.New("the package's signing certificate cannot be read")
+		}
+		chain = append(chain, c)
 	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		return nil, errors.New("the package's signing certificate cannot be read")
-	}
+	cert := chain[0]
 	sig, err := x.heapBytes(s.Offset, s.Size)
 	if err != nil {
 		return nil, errors.New("the package's signature cannot be read")
@@ -215,7 +339,7 @@ func (x *xarArchive) signer() (*x509.Certificate, error) {
 	if rsa.VerifyPKCS1v15(pub, ch, sum, sig) != nil {
 		return nil, errors.New("the package's signature does not match; the file was changed after signing")
 	}
-	return cert, nil
+	return &signedBy{cert: cert, chain: chain, byApple: chainsToApple(cert, chain)}, nil
 }
 
 // checksum checks the table of contents against its stored checksum and
@@ -244,7 +368,7 @@ func (x *xarArchive) checksum() ([]byte, crypto.Hash, error) {
 	return sum, ch, nil
 }
 
-func (x *xarArchive) cmsSigner(sum []byte) (*x509.Certificate, error) {
+func (x *xarArchive) cmsSigner(sum []byte) (*signedBy, error) {
 	c := x.toc.CMS
 	if c.Offset < 0 || c.Size <= 0 || c.Size > 1<<20 || x.heap+c.Offset+c.Size > x.size {
 		return nil, errors.New("the package's signature cannot be read")
@@ -270,7 +394,7 @@ func (x *xarArchive) cmsSigner(sum []byte) (*x509.Certificate, error) {
 	if cert == nil {
 		return nil, errors.New("the package's signature has no single signer")
 	}
-	return cert, nil
+	return &signedBy{cert: cert, chain: p7.Certificates, byApple: chainsToApple(cert, p7.Certificates)}, nil
 }
 
 func (x *xarArchive) heapBytes(off, n int64) ([]byte, error) {
@@ -324,7 +448,7 @@ func readPkg(r io.ReaderAt, size int64) (*pkgInfo, error) {
 		}
 		return nil, errors.New("this is not a macOS installer package (.pkg). Build one with pkgbuild or productbuild")
 	}
-	cert, err := x.signer()
+	signed, err := x.signer()
 	if err != nil {
 		return nil, err
 	}
@@ -342,15 +466,23 @@ func readPkg(r io.ReaderAt, size int64) (*pkgInfo, error) {
 		}
 		for _, f := range x.toc.Files {
 			if f.Type == "directory" && strings.HasSuffix(f.Name, ".pkg") {
-				if pi, err := x.packageInfo(f.Name + "/PackageInfo"); err == nil {
-					infos = append(infos, *pi)
+				pi, err := x.packageInfo(f.Name + "/PackageInfo")
+				if errors.Is(err, errNoPackageInfo) {
+					continue
 				}
+				if err != nil {
+					return nil, fmt.Errorf("could not read %s/PackageInfo: %v", f.Name, err)
+				}
+				infos = append(infos, *pi)
 			}
 		}
 	} else {
 		pi, err := x.packageInfo("PackageInfo")
-		if err != nil {
+		if errors.Is(err, errNoPackageInfo) {
 			return nil, errors.New("this package has neither a Distribution nor a PackageInfo file, so Forest cannot tell what it installs")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("could not read the package's PackageInfo file: %v", err)
 		}
 		infos = append(infos, *pi)
 	}
@@ -429,20 +561,26 @@ func readPkg(r io.ReaderAt, size int64) (*pkgInfo, error) {
 	if info.Identifier == "" {
 		return nil, errors.New("this package has no identifier. Give it one with pkgbuild --identifier")
 	}
-	if cert != nil {
-		info.Signing = pkgSigning(cert)
+	if signed != nil {
+		info.Signing = pkgSigning(signed)
 	}
 	return info, nil
 }
 
+var errNoPackageInfo = errors.New("no PackageInfo file")
+
 func (x *xarArchive) packageInfo(name string) (*pkgPackageInfo, error) {
-	raw, err := x.read(x.find(name), 4<<20)
+	f := x.find(name)
+	if f == nil {
+		return nil, errNoPackageInfo
+	}
+	raw, err := x.read(f, 4<<20)
 	if err != nil {
 		return nil, err
 	}
 	var pi pkgPackageInfo
 	if err := xml.Unmarshal(raw, &pi); err != nil {
-		return nil, err
+		return nil, errors.New("it is not valid XML")
 	}
 	return &pi, nil
 }
@@ -491,13 +629,19 @@ func firstOf(s ...string) string {
 	return ""
 }
 
-func pkgSigning(cert *x509.Certificate) *core.AppSigning {
-	s := &core.AppSigning{Distribution: "other", Team: firstOf(firstOfList(cert.Subject.Organization), cert.Subject.CommonName),
-		TeamID: firstOfList(cert.Subject.OrganizationalUnit)}
+// pkgSigning describes a verified signature. Who signed is shown only for a
+// certificate Apple issued: anyone can make a certificate with any name.
+func pkgSigning(sb *signedBy) *core.AppSigning {
+	cert := sb.cert
 	sum := sha256.Sum256(cert.Raw)
-	s.CertSHA256 = hex.EncodeToString(sum[:])
+	s := &core.AppSigning{Distribution: "untrusted", CertSHA256: hex.EncodeToString(sum[:])}
+	if !sb.byApple {
+		return s
+	}
+	s.Distribution = "other"
+	s.Team, s.TeamID = firstOf(firstOfList(cert.Subject.Organization), cert.Subject.CommonName), firstOfList(cert.Subject.OrganizationalUnit)
 	switch cn := cert.Subject.CommonName; {
-	case strings.HasPrefix(cn, "Developer ID Installer:"):
+	case hasExtension(cert, oidDeveloperIDInstaller):
 		s.Distribution = "developer_id"
 	case strings.HasPrefix(cn, "3rd Party Mac Developer Installer:"), strings.HasPrefix(cn, "Mac Installer Distribution:"):
 		// Mac App Store submission certificates: Macs do not install these packages outside the App Store.

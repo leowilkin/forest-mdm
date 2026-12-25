@@ -245,6 +245,11 @@ func (a *Agent) download(ctx context.Context, app wire.App, file string) error {
 	}
 	resp, err := a.cl.http.Do(req)
 	if err != nil {
+		// Not the URL: its token is the download's credential.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return fmt.Errorf("could not download the app: %v", err)
 	}
 	defer resp.Body.Close()
