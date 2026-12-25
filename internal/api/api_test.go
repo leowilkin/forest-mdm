@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -21,6 +23,7 @@ import (
 	"forestmdm/internal/app"
 	"forestmdm/internal/channel/agent"
 	"forestmdm/internal/core"
+	"forestmdm/internal/op"
 )
 
 // harness boots a full server on a temporary database. Set
@@ -668,5 +671,186 @@ func TestPasswordChangeRacesSignIn(t *testing.T) {
 	}
 	if code := h.do("DELETE", "/api/v1/users/"+u.ID, nil, h.token, nil); code != 409 {
 		t.Fatalf("removing the last administrator: want 409, got %d", code)
+	}
+}
+
+// An enrollment link made for one device adds a channel to that device.
+func TestDeviceBoundEnrollmentLink(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	ctx := context.Background()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"name": "t"}, &tok)
+	ag := &agentClient{h: h, installID: "install-bound"}
+	if code := ag.enroll(tok.Secret, core.MacOS, "mac"); code != 200 {
+		t.Fatalf("enroll: %d", code)
+	}
+
+	var bound struct {
+		ID, Secret, DeviceID string
+		MaxUses              int       `json:"max_uses"`
+		ExpiresAt            core.Time `json:"expires_at"`
+	}
+	if code := h.do("POST", "/api/v1/enrollment-tokens", map[string]any{"device_id": "nope"}, h.token, nil); code != 422 {
+		t.Fatalf("link for a missing device: want 422, got %d", code)
+	}
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"device_id": ag.deviceID}, &bound)
+	if bound.MaxUses != 1 || bound.ExpiresAt.IsZero() {
+		t.Fatalf("a device link must be single use and expire: %+v", bound)
+	}
+	token := func() *core.EnrollmentToken {
+		tk, err := h.app.Store.EnrollmentTokenBySecret(ctx, bound.Secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	status := func(err error) int {
+		var oe *op.Error
+		if errors.As(err, &oe) {
+			return oe.Status
+		}
+		return 0
+	}
+	// Wrong platform and a channel the device already has are refused without using the link up.
+	if _, err := h.app.Enroll(ctx, app.EnrollRequest{Channel: "native", ExternalID: "ext-1", Platform: core.Windows, Token: token()}); status(err) != 409 {
+		t.Fatalf("other platform: want 409, got %v", err)
+	}
+	if _, err := h.app.Enroll(ctx, app.EnrollRequest{Channel: "agent", ExternalID: "another-install", Platform: core.MacOS, Token: token()}); status(err) != 409 {
+		t.Fatalf("channel already connected: want 409, got %v", err)
+	}
+	d, err := h.app.Enroll(ctx, app.EnrollRequest{Channel: "native", ExternalID: "ext-1", Platform: core.MacOS, Serial: "SER-0001", Token: token()})
+	if err != nil || d.ID != ag.deviceID {
+		t.Fatalf("bound enrollment should join the existing device: %v %+v", err, d)
+	}
+	links, _ := h.app.Store.DeviceChannels(ctx, ag.deviceID)
+	if len(links) != 2 {
+		t.Fatalf("want two channels on one device, got %d", len(links))
+	}
+	var list struct{ Total int }
+	h.must("GET", "/api/v1/devices", nil, &list)
+	if list.Total != 1 {
+		t.Fatalf("want one device, got %d", list.Total)
+	}
+	// The link worked once.
+	if _, err := h.app.Enroll(ctx, app.EnrollRequest{Channel: "other", ExternalID: "ext-2", Platform: core.MacOS, Token: token()}); status(err) != 403 {
+		t.Fatalf("second use: want 403, got %v", err)
+	}
+}
+
+// A channel is only sent the policy sections it enforces.
+func TestAgentOnlyReceivesWhatItEnforces(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"name": "t"}, &tok)
+	ag := &agentClient{h: h, installID: "install-scope"}
+	ag.enroll(tok.Secret, core.Linux, "box")
+	spec := map[string]any{
+		"firewall": map[string]any{"enabled": true},
+		"wifi":     []map[string]any{{"ssid": "Office", "security": "wpa2", "password": "hunter2-wifi"}},
+		"custom": map[string]any{"windows_csp": []map[string]any{{"loc_uri": "./Vendor/Example", "data": "vpn-shared-secret"}},
+			"apple_mobileconfig": []string{"<plist>mobileconfig-secret</plist>"}},
+	}
+	h.must("POST", "/api/v1/policies", map[string]any{"name": "Net", "group_ids": []string{"all"}, "spec": spec}, nil)
+	resp, code := ag.checkin(agent.CheckinRequest{})
+	if code != 200 || resp.Policies == nil || len(*resp.Policies) != 1 {
+		t.Fatalf("checkin: %d %+v", code, resp)
+	}
+	b, _ := json.Marshal(resp)
+	for _, secret := range []string{"hunter2-wifi", "vpn-shared-secret", "mobileconfig-secret", "Office"} {
+		if strings.Contains(string(b), secret) {
+			t.Fatalf("the agent was sent %q, which it does not enforce: %s", secret, b)
+		}
+	}
+	if (*resp.Policies)[0].Spec.Firewall == nil {
+		t.Fatalf("the agent must still get the firewall section: %s", b)
+	}
+}
+
+func TestSetupCodeIsThrottled(t *testing.T) {
+	h := newHarness(t)
+	bad := map[string]string{"setup_code": "guess", "email": "admin@example.test", "password": "correct horse battery"}
+	last := 0
+	for i := 0; i < 11; i++ {
+		last = h.do("POST", "/api/v1/setup/admin", bad, "", nil)
+	}
+	if last != 429 {
+		t.Fatalf("eleventh wrong setup code: want 429, got %d", last)
+	}
+	// Generated codes carry 80 bits.
+	dir := t.TempDir()
+	a, err := app.New(context.Background(), app.Config{DataDir: dir, DatabaseURL: "sqlite:" + filepath.Join(dir, "forest.db")}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if code := strings.ReplaceAll(a.SetupCode(), "-", ""); len(code) != 20 {
+		t.Fatalf("generated setup code has %d hex digits, want 20", len(code))
+	}
+}
+
+func TestDeviceLinkSecretsAreForAdmins(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"name": "shared"}, &tok)
+	ag := &agentClient{h: h, installID: "install-links"}
+	ag.enroll(tok.Secret, core.Linux, "box")
+	var bound struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"device_id": ag.deviceID}, &bound)
+	var operator struct{ Token string }
+	h.must("POST", "/api/v1/api-tokens", map[string]any{"name": "op", "role": "operator"}, &operator)
+	var raw json.RawMessage
+	if code := h.do("GET", "/api/v1/enrollment-tokens", nil, operator.Token, &raw); code != 200 {
+		t.Fatalf("operator list: %d", code)
+	}
+	if strings.Contains(string(raw), bound.Secret) {
+		t.Fatal("an operator can read the secret of a link made for one device")
+	}
+	if !strings.Contains(string(raw), tok.Secret) {
+		t.Fatal("operators should still see ordinary enrollment links")
+	}
+	h.must("GET", "/api/v1/enrollment-tokens", nil, &raw)
+	if !strings.Contains(string(raw), bound.Secret) {
+		t.Fatal("administrators should see the device link")
+	}
+}
+
+// Enrollments racing for one install id produce one device.
+func TestConcurrentEnrollmentOfOneID(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"name": "t"}, &tok)
+	var wg sync.WaitGroup
+	var ok, conflict, other atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := &agentClient{h: h, installID: "install-race"}
+			switch c.enroll(tok.Secret, core.Linux, "box") {
+			case 200:
+				ok.Add(1)
+			case 409:
+				conflict.Add(1)
+			default:
+				other.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	var list struct{ Total int }
+	h.must("GET", "/api/v1/devices", nil, &list)
+	if ok.Load() != 1 || other.Load() != 0 || list.Total != 1 {
+		t.Fatalf("want exactly one winner and one device: ok=%d conflict=%d other=%d devices=%d", ok.Load(), conflict.Load(), other.Load(), list.Total)
+	}
+	var tk struct {
+		Items []struct{ Uses int }
+	}
+	h.must("GET", "/api/v1/enrollment-tokens", nil, &tk)
+	if tk.Items[0].Uses != 1 {
+		t.Fatalf("losing enrollments must not use the link up: uses=%d", tk.Items[0].Uses)
 	}
 }

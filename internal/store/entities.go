@@ -393,11 +393,11 @@ func (s *Store) FinishCommand(ctx context.Context, id, status string, result jso
 
 // ---- enrollment tokens ----
 
-const tokenCols = `id, name, secret, group_id, max_uses, uses, revoked, expires_at, created_by, created_at`
+const tokenCols = `id, name, secret, group_id, device_id, max_uses, uses, revoked, expires_at, created_by, created_at`
 
 func scanToken(sc scanner) (*core.EnrollmentToken, error) {
 	var t core.EnrollmentToken
-	return &t, sc.Scan(&t.ID, &t.Name, &t.Secret, &t.GroupID, &t.MaxUses, &t.Uses, &t.Revoked, &t.ExpiresAt, &t.CreatedBy, &t.CreatedAt)
+	return &t, sc.Scan(&t.ID, &t.Name, &t.Secret, &t.GroupID, &t.DeviceID, &t.MaxUses, &t.Uses, &t.Revoked, &t.ExpiresAt, &t.CreatedBy, &t.CreatedAt)
 }
 
 func (s *Store) EnrollmentTokens(ctx context.Context) ([]*core.EnrollmentToken, error) {
@@ -416,8 +416,8 @@ func (s *Store) EnrollmentTokenBySecret(ctx context.Context, secret string) (*co
 }
 
 func (s *Store) InsertEnrollmentToken(ctx context.Context, t *core.EnrollmentToken) error {
-	_, err := s.Exec(ctx, `INSERT INTO enrollment_tokens (`+tokenCols+`) VALUES (`+placeholders(10)+`)`,
-		t.ID, t.Name, t.Secret, t.GroupID, t.MaxUses, t.Uses, t.Revoked, t.ExpiresAt, t.CreatedBy, t.CreatedAt)
+	_, err := s.Exec(ctx, `INSERT INTO enrollment_tokens (`+tokenCols+`) VALUES (`+placeholders(11)+`)`,
+		t.ID, t.Name, t.Secret, t.GroupID, t.DeviceID, t.MaxUses, t.Uses, t.Revoked, t.ExpiresAt, t.CreatedBy, t.CreatedAt)
 	return err
 }
 
@@ -432,8 +432,8 @@ func (s *Store) DeleteEnrollmentToken(ctx context.Context, id string) error {
 }
 
 // UseEnrollmentToken counts one use, failing if the token ran out meanwhile.
-func (s *Store) UseEnrollmentToken(ctx context.Context, id string) (bool, error) {
-	n, err := s.Exec(ctx, `UPDATE enrollment_tokens SET uses = uses + 1 WHERE id = ? AND revoked = FALSE AND (max_uses = 0 OR uses < max_uses)`, id)
+func (s *Store) UseEnrollmentToken(ctx context.Context, q Q, id string) (bool, error) {
+	n, err := q.Exec(ctx, `UPDATE enrollment_tokens SET uses = uses + 1 WHERE id = ? AND revoked = FALSE AND (max_uses = 0 OR uses < max_uses)`, id)
 	return n == 1, err
 }
 

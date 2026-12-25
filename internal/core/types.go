@@ -290,6 +290,7 @@ type EnrollmentToken struct {
 	Name      string `json:"name"`
 	Secret    string `json:"secret" jsonschema:"the value devices present when enrolling"`
 	GroupID   string `json:"group_id,omitempty" jsonschema:"static group new devices are added to"`
+	DeviceID  string `json:"device_id,omitempty" jsonschema:"when set, the link connects one more channel to this existing device instead of creating a new one"`
 	MaxUses   int    `json:"max_uses" jsonschema:"0 means unlimited"`
 	Uses      int    `json:"uses"`
 	Revoked   bool   `json:"revoked"`
