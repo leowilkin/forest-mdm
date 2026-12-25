@@ -1,0 +1,15 @@
+services:
+  forest:
+    image: ${IMAGE:-forest:local}
+    build: ../..
+    ports:
+      - "127.0.0.1:${PORT:-8080}:8080"
+    volumes:
+      - data:/data
+    restart: unless-stopped
+    stop_grace_period: 90s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  data:

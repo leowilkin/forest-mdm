@@ -10,7 +10,6 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -23,6 +22,7 @@ import (
 	"forestmdm/internal/app"
 	"forestmdm/internal/channel/android"
 	"forestmdm/internal/core"
+	"forestmdm/internal/testdb"
 )
 
 // harness boots the real server with the Android channel pointed at a fake
@@ -40,10 +40,7 @@ type harness struct {
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	dir := t.TempDir()
-	cfg := app.Config{DataDir: dir, DatabaseURL: "sqlite:" + filepath.Join(dir, "forest.db"), SetupCode: "TEST-CODE", AgentDir: filepath.Join(dir, "agents"), Dev: true}
-	if pg := os.Getenv("FOREST_TEST_DATABASE_URL"); pg != "" {
-		cfg.DatabaseURL = pg
-	}
+	cfg := app.Config{DataDir: dir, DatabaseURL: testdb.URL(t), SetupCode: "TEST-CODE", AgentDir: filepath.Join(dir, "agents"), Dev: true}
 	a, err := app.New(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)

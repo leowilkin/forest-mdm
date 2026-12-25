@@ -1,0 +1,130 @@
+---
+# Source: forest/templates/networkpolicy.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: forest
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: forest
+      app.kubernetes.io/instance: forest
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{port: 8080}]
+      from:
+        - podSelector: {}
+        - podSelector:
+            matchLabels:
+              forest-test: forest
+---
+# Source: forest/templates/service.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: forest
+automountServiceAccountToken: false
+---
+# Source: forest/templates/storage.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: forest
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+# Source: forest/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: forest
+  labels:
+    app.kubernetes.io/name: forest
+    app.kubernetes.io/instance: forest
+spec:
+  selector:
+    app.kubernetes.io/name: forest
+    app.kubernetes.io/instance: forest
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Source: forest/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: forest
+  labels:
+    app.kubernetes.io/name: forest
+    app.kubernetes.io/instance: forest
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: forest
+      app.kubernetes.io/instance: forest
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: forest
+        app.kubernetes.io/instance: forest
+      annotations:
+        checksum/secret: 799c55d702efedb7750db18b36386fc3a3f4be7dddcfb649adeb41a3ed0da228
+    spec:
+      serviceAccountName: forest
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: forest
+          image: "forest:local"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          env:
+            - name: FOREST_LOG_FORMAT
+              value: json
+          ports:
+            - name: http
+              containerPort: 8080
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            failureThreshold: 60
+            periodSeconds: 5
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: forest

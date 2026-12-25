@@ -56,6 +56,15 @@ func (s *Store) InsertGroup(ctx context.Context, g *core.Group) error {
 	return err
 }
 
+// EnsureGroup inserts a built-in group unless it already exists. Replicas
+// starting together all call it; only one insert lands.
+func (s *Store) EnsureGroup(ctx context.Context, g *core.Group) error {
+	_, err := s.Exec(ctx, `INSERT INTO device_groups (id, name, description, dynamic, rule, builtin, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (id) DO NOTHING`,
+		g.ID, g.Name, g.Description, g.Dynamic, ruleJSON(g.Rule), g.Builtin, g.CreatedAt)
+	return err
+}
+
 func (s *Store) UpdateGroup(ctx context.Context, g *core.Group) error {
 	_, err := s.Exec(ctx, `UPDATE device_groups SET name = ?, description = ?, dynamic = ?, rule = ? WHERE id = ?`,
 		g.Name, g.Description, g.Dynamic, ruleJSON(g.Rule), g.ID)
@@ -302,8 +311,8 @@ func (s *Store) unseal(v string) ([]byte, error) {
 	return s.Open(strings.TrimPrefix(v, sealedPrefix))
 }
 
-// Command payloads and results are sealed at rest: payloads carry new
-// passcodes and scripts, results carry script output.
+// Command payloads, results and error text are sealed at rest: payloads carry
+// new passcodes and scripts, results and errors carry script output.
 func (s *Store) scanCommand(sc scanner) (*core.Command, error) {
 	var c core.Command
 	var payload, result string
@@ -324,12 +333,19 @@ func (s *Store) scanCommand(sc scanner) (*core.Command, error) {
 		}
 		*f.dst = json.RawMessage(b)
 	}
+	if c.Error != "" {
+		b, err := s.unseal(c.Error)
+		if err != nil {
+			return nil, fmt.Errorf("command %s: cannot decrypt; was FOREST_SECRET_KEY changed? %w", c.ID, err)
+		}
+		c.Error = string(b)
+	}
 	return &c, nil
 }
 
 func (s *Store) InsertCommand(ctx context.Context, c *core.Command) error {
 	_, err := s.Exec(ctx, `INSERT INTO commands (`+commandCols+`) VALUES (`+placeholders(12)+`)`,
-		c.ID, c.DeviceID, c.Channel, c.Type, s.seal(c.Payload), c.Status, s.seal(c.Result), c.Error, c.CreatedBy,
+		c.ID, c.DeviceID, c.Channel, c.Type, s.seal(c.Payload), c.Status, s.seal(c.Result), s.seal([]byte(c.Error)), c.CreatedBy,
 		c.CreatedAt, c.UpdatedAt, c.ExpiresAt)
 	return err
 }
@@ -422,7 +438,7 @@ func (s *Store) HasQueuedCommands(ctx context.Context, deviceID, channel string)
 // FinishCommand records the outcome of a command that is still open.
 func (s *Store) FinishCommand(ctx context.Context, id, status string, result json.RawMessage, errText string) (bool, error) {
 	n, err := s.Exec(ctx, `UPDATE commands SET status = ?, result = ?, error = ?, updated_at = ? WHERE id = ? AND status IN (?, ?)`,
-		status, s.seal(result), errText, nowMillis(), id, core.CmdQueued, core.CmdSent)
+		status, s.seal(result), s.seal([]byte(errText)), nowMillis(), id, core.CmdQueued, core.CmdSent)
 	return n == 1, err
 }
 

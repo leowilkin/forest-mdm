@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"forestmdm/internal/app"
+	"forestmdm/internal/metrics"
 	"forestmdm/internal/op"
 	"forestmdm/internal/store"
 	"forestmdm/internal/webui"
@@ -33,6 +34,7 @@ const (
 type Server struct {
 	App      *app.App
 	Registry *op.Registry
+	Metrics  *metrics.Collector
 	mux      *http.ServeMux
 }
 
@@ -73,6 +75,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rec.Header().Set("X-Frame-Options", "DENY")
 	r = r.WithContext(op.WithActor(r.Context(), s.actor(r)))
 	s.mux.ServeHTTP(rec, r)
+	if s.Metrics != nil {
+		s.Metrics.Observe(r.Pattern, rec.status, time.Since(start))
+	}
 	if r.URL.Path != "/healthz" && r.URL.Path != "/readyz" {
 		s.App.Log.Debug("http", "method", r.Method, "path", r.URL.Path, "status", rec.status, "ms", time.Since(start).Milliseconds())
 	}

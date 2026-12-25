@@ -18,6 +18,7 @@ import (
 	"forestmdm/internal/channel/android"
 	"forestmdm/internal/channel/apple"
 	"forestmdm/internal/channel/windows"
+	"forestmdm/internal/metrics"
 )
 
 const usage = `forest - self-hosted device management
@@ -109,21 +110,31 @@ func serve() error {
 	}
 
 	httpSrv := &http.Server{Addr: cfg.Addr, Handler: srv, ReadHeaderTimeout: 10 * time.Second}
-	errc := make(chan error, 1)
-	go func() {
-		log.Info("forest is listening", "addr", cfg.Addr, "version", app.Version, "database", a.Store.Driver())
-		errc <- httpSrv.ListenAndServe()
-	}()
+	servers := []*http.Server{httpSrv}
+	if addr := os.Getenv("FOREST_METRICS_ADDR"); addr != "" {
+		srv.Metrics = metrics.New(a)
+		servers = append(servers, &http.Server{Addr: addr, Handler: srv.Metrics, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second})
+	}
+	errc := make(chan error, len(servers))
+	for _, server := range servers {
+		go func() {
+			log.Info("forest is listening", "addr", server.Addr, "metrics", server != httpSrv, "version", app.Version, "database", a.Store.Driver())
+			errc <- server.ListenAndServe()
+		}()
+	}
 	select {
-	case err := <-errc:
-		return err
+	case err = <-errc:
+		stop()
 	case <-ctx.Done():
 	}
+	// Keep request contexts and the database alive for 50-second agent polls.
 	log.Info("shutting down")
-	sctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	sctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
-	if err := httpSrv.Shutdown(sctx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		return err
+	for _, server := range servers {
+		if shutdownErr := server.Shutdown(sctx); shutdownErr != nil {
+			err = errors.Join(err, shutdownErr, server.Close())
+		}
 	}
-	return nil
+	return err
 }

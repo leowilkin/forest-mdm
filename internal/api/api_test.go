@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,7 +22,9 @@ import (
 	"forestmdm/internal/app"
 	"forestmdm/internal/channel/agent"
 	"forestmdm/internal/core"
+	"forestmdm/internal/metrics"
 	"forestmdm/internal/op"
+	"forestmdm/internal/testdb"
 )
 
 // harness boots a full server on a temporary database. Set
@@ -39,16 +40,14 @@ type harness struct {
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	dir := t.TempDir()
-	cfg := app.Config{DataDir: dir, DatabaseURL: "sqlite:" + filepath.Join(dir, "forest.db"), SetupCode: "TEST-CODE", AgentDir: filepath.Join(dir, "agents"), Dev: true}
-	if pg := os.Getenv("FOREST_TEST_DATABASE_URL"); pg != "" {
-		cfg.DatabaseURL = pg
-	}
+	cfg := app.Config{DataDir: dir, DatabaseURL: testdb.URL(t), SetupCode: "TEST-CODE", AgentDir: filepath.Join(dir, "agents"), Dev: true}
 	a, err := app.New(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	a.AddChannel(agent.New())
 	s := api.New(a)
+	s.Metrics = metrics.New(a)
 	for _, c := range a.Channels() {
 		if err := c.Start(context.Background(), a); err != nil {
 			t.Fatal(err)
@@ -116,6 +115,48 @@ func (h *harness) setup() {
 	}
 	h.token = tok.Token
 	h.must("PATCH", "/api/v1/settings", map[string]string{"org_name": "Test Org", "public_url": h.srv.URL}, nil)
+}
+
+func TestPrivateMetrics(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]string{"name": "test"}, &tok)
+	h.must("GET", "/api/v1/enroll/"+tok.Secret, nil, nil)
+	ag := &agentClient{h: h, installID: "test-install"}
+	if ag.enroll(tok.Secret, core.Linux, "box") != 200 {
+		t.Fatal("enroll failed")
+	}
+	h.must("POST", "/api/v1/devices/"+ag.deviceID+"/commands", map[string]string{"type": "refresh"}, nil)
+	h.do("GET", "/api/v1/devices", nil, "", nil)
+	scrape := func(handler http.Handler) string {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+		return rec.Body.String()
+	}
+	s := h.srv.Config.Handler.(*api.Server)
+	if strings.Contains(scrape(s), "forest_database_up") {
+		t.Fatal("metrics exposed on public mux")
+	}
+	body := scrape(s.Metrics)
+	if strings.Contains(body, tok.Secret) || strings.Contains(body, ag.deviceID) {
+		t.Fatal("raw path in metrics")
+	}
+	for _, want := range []string{
+		"forest_database_up 1", "forest_build_info{version=",
+		`forest_devices{platform="linux",status="enrolled"} 1`,
+		`forest_commands{status="queued"} 1`,
+		`forest_http_requests_total{route="GET /api/v1/devices",status="401"} 1`,
+		`forest_http_request_duration_seconds_count{route="GET /api/v1/enroll/{secret}",status="200"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %s in %s", want, body)
+		}
+	}
+	h.app.Close()
+	if !strings.Contains(scrape(s.Metrics), "forest_database_up 0") {
+		t.Fatal("unavailable store reported healthy")
+	}
 }
 
 func TestSetupAndAuth(t *testing.T) {
@@ -780,7 +821,7 @@ func TestSetupCodeIsThrottled(t *testing.T) {
 	}
 	// Generated codes carry 80 bits.
 	dir := t.TempDir()
-	a, err := app.New(context.Background(), app.Config{DataDir: dir, DatabaseURL: "sqlite:" + filepath.Join(dir, "forest.db")}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	a, err := app.New(context.Background(), app.Config{DataDir: dir, DatabaseURL: testdb.URL(t)}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -908,6 +949,24 @@ func TestCommandSecrets(t *testing.T) {
 	if got := read(viewer.Token); strings.Contains(got, "deploy-key-123") || strings.Contains(got, "output-secret-456") || !strings.Contains(got, `"result_hidden":true`) {
 		t.Fatalf("viewers should see neither: %s", got)
 	}
+	// A failed script's error text is output too.
+	var failed core.Command
+	h.must("POST", "/api/v1/devices/"+ag.deviceID+"/commands", map[string]any{"type": "run_script", "payload": map[string]any{"script": "false"}}, &failed)
+	ag.checkin(agent.CheckinRequest{})
+	ag.checkin(agent.CheckinRequest{Results: []agent.CommandResult{{ID: failed.ID, OK: false, ExitCode: 1, Error: "stderr-secret-000"}}})
+	var storedErr string
+	if err := h.app.Store.QueryRow(ctx, `SELECT error FROM commands WHERE id = ?`, failed.ID).Scan(&storedErr); err != nil || storedErr == "" || strings.Contains(storedErr, "stderr-secret-000") {
+		t.Fatalf("command error text is not encrypted at rest: %q %v", storedErr, err)
+	}
+	var one json.RawMessage
+	h.do("GET", "/api/v1/commands/"+failed.ID, nil, viewer.Token, &one)
+	if strings.Contains(string(one), "stderr-secret-000") || !strings.Contains(string(one), `"result_hidden":true`) || !strings.Contains(string(one), `"status":"failed"`) {
+		t.Fatalf("viewers must see that it failed but not the error text: %s", one)
+	}
+	h.do("GET", "/api/v1/commands/"+failed.ID, nil, operator.Token, &one)
+	if !strings.Contains(string(one), "stderr-secret-000") {
+		t.Fatalf("operators should read the error text: %s", one)
+	}
 	if code := h.do("GET", "/api/v1/scripts", nil, viewer.Token, nil); code != 403 {
 		t.Fatalf("viewer listing saved scripts: want 403, got %d", code)
 	}
@@ -932,6 +991,33 @@ func TestCommandSecrets(t *testing.T) {
 		t.Fatal("the channel must still be able to read the passcode")
 	}
 
+	// A PIN in a result is for the people who could have sent the command.
+	lock, wipe := *c, *c
+	lock.ID, lock.Type, lock.Payload = app.NewID(), core.CmdLock, nil
+	wipe.ID, wipe.Type, wipe.Payload = app.NewID(), core.CmdWipe, nil
+	for _, x := range []*core.Command{&lock, &wipe} {
+		if err := h.app.Store.InsertCommand(ctx, x); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.app.Store.FinishCommand(ctx, x.ID, core.CmdSucceeded, json.RawMessage(`{"pin":"246802","note":"locked"}`), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sees := func(token, id string) bool {
+		var one json.RawMessage
+		h.do("GET", "/api/v1/commands/"+id, nil, token, &one)
+		if !strings.Contains(string(one), "locked") {
+			t.Fatalf("the rest of the result should stay readable: %s", one)
+		}
+		return strings.Contains(string(one), "246802")
+	}
+	if sees(viewer.Token, lock.ID) || !sees(operator.Token, lock.ID) || !sees(h.token, lock.ID) {
+		t.Fatal("a lock PIN is for operators and administrators")
+	}
+	if sees(viewer.Token, wipe.ID) || sees(operator.Token, wipe.ID) || !sees(h.token, wipe.ID) {
+		t.Fatal("an erase PIN is for administrators")
+	}
+
 	// Policy scripts are for administrators to read.
 	var pol core.Policy
 	h.must("POST", "/api/v1/policies", map[string]any{"name": "S", "group_ids": []string{"all"},
@@ -943,5 +1029,26 @@ func TestCommandSecrets(t *testing.T) {
 	h.must("GET", "/api/v1/policies/"+pol.ID, nil, &raw)
 	if !strings.Contains(string(raw), "policy-secret-789") {
 		t.Fatalf("administrators should read policy script text: %s", raw)
+	}
+}
+
+// Replicas that start together on an empty database must all come up.
+func TestConcurrentFirstStart(t *testing.T) {
+	dir := t.TempDir()
+	cfg := app.Config{DataDir: dir, DatabaseURL: testdb.URL(t), SecretKey: "test-key", SetupCode: "TEST-CODE"}
+	errs := make(chan error, 6)
+	for i := 0; i < cap(errs); i++ {
+		go func() {
+			a, err := app.New(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if err == nil {
+				err = a.Close()
+			}
+			errs <- err
+		}()
+	}
+	for i := 0; i < cap(errs); i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("a replica failed to start: %v", err)
+		}
 	}
 }

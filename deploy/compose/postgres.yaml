@@ -1,0 +1,32 @@
+# Overlay for production.yaml. Enable with --profile postgres.
+services:
+  forest:
+    environment:
+      FOREST_DATABASE_URL: postgres://forest:${POSTGRES_PASSWORD}@postgres/forest?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+  postgres:
+    profiles: [postgres]
+    image: postgres:17-alpine
+    user: "70:70"
+    environment:
+      POSTGRES_DB: forest
+      POSTGRES_USER: forest
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "forest", "-d", "forest", "-h", "127.0.0.1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    tmpfs:
+      - /var/run/postgresql:uid=70,gid=70
+      - /tmp
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  postgres_data:
