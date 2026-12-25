@@ -60,8 +60,9 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 			}
 		}
 		q := url.Values{}
-		q.Add("_pragma", "journal_mode(WAL)")
+		// busy_timeout first, so the other pragmas wait for a lock instead of failing.
 		q.Add("_pragma", "busy_timeout(10000)")
+		q.Add("_pragma", "journal_mode(WAL)")
 		q.Add("_pragma", "foreign_keys(1)")
 		q.Add("_pragma", "synchronous(NORMAL)")
 		q.Set("_txlock", "immediate")
@@ -95,8 +96,27 @@ func (s *Store) Driver() string {
 	return "sqlite"
 }
 
+// migrate applies pending migrations. Several processes may start against
+// one database at the same moment (replicas of a deployment), so each step
+// runs in a transaction only one of them can be in: an advisory lock on
+// PostgreSQL, the write lock of an immediate transaction on SQLite. Whoever
+// comes second finds the migration recorded and skips it.
 func (s *Store) migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)`); err != nil {
+	locked := func(fn func(tx *Tx) error) error {
+		return s.Tx(ctx, func(tx *Tx) error {
+			if s.postgres {
+				if _, err := tx.tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7203366115)`); err != nil {
+					return err
+				}
+			}
+			return fn(tx)
+		})
+	}
+	err := locked(func(tx *Tx) error {
+		_, err := tx.tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)`)
+		return err
+	})
+	if err != nil {
 		return err
 	}
 	names, err := fs.Glob(migrations, "migrations/*.sql")
@@ -106,13 +126,6 @@ func (s *Store) migrate(ctx context.Context) error {
 	sort.Strings(names)
 	for _, name := range names {
 		base := filepath.Base(name)
-		var n int
-		if err := s.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE name = ?`, base).Scan(&n); err != nil {
-			return err
-		}
-		if n > 0 {
-			continue
-		}
 		body, err := migrations.ReadFile(name)
 		if err != nil {
 			return err
@@ -121,7 +134,14 @@ func (s *Store) migrate(ctx context.Context) error {
 		if s.postgres {
 			sqlText = strings.ReplaceAll(sqlText, " BLOB", " BYTEA")
 		}
-		err = s.Tx(ctx, func(tx *Tx) error {
+		err = locked(func(tx *Tx) error {
+			var n int
+			if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE name = ?`, base).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				return nil
+			}
 			for _, stmt := range splitStatements(sqlText) {
 				if _, err := tx.tx.ExecContext(ctx, stmt); err != nil {
 					return fmt.Errorf("%s: %w\n%s", base, err, stmt)

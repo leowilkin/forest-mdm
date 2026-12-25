@@ -3,11 +3,15 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // applied lists every migration that has been committed, with the SHA-256 of
@@ -101,5 +105,53 @@ func TestOneLinkPerChannelMigration(t *testing.T) {
 	}
 	if _, err := s.Exec(ctx, link, "agent", "again", "dev-1", 300); err == nil {
 		t.Fatal("the index should refuse a second link on one channel")
+	}
+}
+
+// Replicas that start together against an empty database must all come up.
+func TestConcurrentMigration(t *testing.T) {
+	ctx := context.Background()
+	dsn := "sqlite:" + filepath.Join(t.TempDir(), "forest.db")
+	if pg := os.Getenv("FOREST_TEST_DATABASE_URL"); pg != "" {
+		// A fresh schema, so the database starts empty for this test.
+		admin, err := sql.Open("pgx", pg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer admin.Close()
+		schema := fmt.Sprintf("migrate_%d", time.Now().UnixNano())
+		if _, err := admin.ExecContext(ctx, `CREATE SCHEMA `+schema); err != nil {
+			t.Fatal(err)
+		}
+		defer admin.ExecContext(ctx, `DROP SCHEMA `+schema+` CASCADE`)
+		sep := "?"
+		if strings.Contains(pg, "?") {
+			sep = "&"
+		}
+		dsn = pg + sep + "search_path=" + schema
+	}
+	errs := make(chan error, 6)
+	for i := 0; i < cap(errs); i++ {
+		go func() {
+			s, err := Open(ctx, dsn)
+			if err == nil {
+				err = s.Close()
+			}
+			errs <- err
+		}()
+	}
+	for i := 0; i < cap(errs); i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("a replica failed to start: %v", err)
+		}
+	}
+	s, err := Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var n int
+	if err := s.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&n); err != nil || n != len(applied) {
+		t.Fatalf("want %d migrations recorded once each, got %d (%v)", len(applied), n, err)
 	}
 }
