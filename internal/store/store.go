@@ -30,6 +30,11 @@ var ErrNotFound = errors.New("not found")
 type Store struct {
 	db       *sql.DB
 	postgres bool
+
+	// Seal and Open, when set, encrypt policy specs at rest. Specs can carry
+	// Wi-Fi passwords and custom payloads with credentials in them.
+	Seal func(plain []byte) string
+	Open func(sealed string) ([]byte, error)
 }
 
 // Open connects to the database named by dsn and applies pending migrations.

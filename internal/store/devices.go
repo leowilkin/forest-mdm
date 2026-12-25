@@ -228,26 +228,20 @@ func (s *Store) TouchDevice(ctx context.Context, deviceID, channel string) error
 	return err
 }
 
-// FindDeviceByHardware finds a device by serial or hardware UUID, for merging
-// the same machine arriving through a second channel.
-func (s *Store) FindDeviceByHardware(ctx context.Context, serial, hardwareUUID string) (*core.Device, error) {
-	if hardwareUUID != "" {
-		d, err := scanDevice(s.QueryRow(ctx, `SELECT `+deviceCols+` FROM devices WHERE hardware_uuid = ? ORDER BY created_at LIMIT 1`, hardwareUUID))
-		if err == nil {
-			return d, nil
-		} else if notFound(err) != ErrNotFound {
-			return nil, err
-		}
+// SameHardware returns other devices of the same platform that report the
+// same serial number or hardware UUID as d: likely the same machine enrolled
+// through another channel. Self-reported, so a hint for people, never proof.
+func (s *Store) SameHardware(ctx context.Context, d *core.Device) ([]string, error) {
+	if d.Serial == "" && d.HardwareUUID == "" {
+		return []string{}, nil
 	}
-	if serial != "" {
-		d, err := scanDevice(s.QueryRow(ctx, `SELECT `+deviceCols+` FROM devices WHERE serial = ? ORDER BY created_at LIMIT 1`, serial))
-		if err == nil {
-			return d, nil
-		} else if notFound(err) != ErrNotFound {
-			return nil, err
-		}
-	}
-	return nil, ErrNotFound
+	rows, err := s.Query(ctx, `SELECT id FROM devices WHERE id <> ? AND platform = ?
+		AND ((serial <> '' AND serial = ?) OR (hardware_uuid <> '' AND hardware_uuid = ?)) ORDER BY created_at`,
+		d.ID, d.Platform, d.Serial, d.HardwareUUID)
+	return collect(rows, err, func(sc scanner) (string, error) {
+		var id string
+		return id, sc.Scan(&id)
+	})
 }
 
 func (s *Store) DeleteDevice(ctx context.Context, id string) error {
