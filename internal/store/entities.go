@@ -283,31 +283,66 @@ func (s *Store) DeletePolicyStatusExcept(ctx context.Context, deviceID string, k
 
 const commandCols = `id, device_id, channel, type, payload, status, result, error, created_by, created_at, updated_at, expires_at`
 
-func scanCommand(sc scanner) (*core.Command, error) {
+// seal encrypts a value for storage when the store has a key.
+func (s *Store) seal(v []byte) string {
+	if s.Seal == nil || len(v) == 0 {
+		return string(v)
+	}
+	return sealedPrefix + s.Seal(v)
+}
+
+// unseal reverses seal; values stored before sealing existed pass through.
+func (s *Store) unseal(v string) ([]byte, error) {
+	if !strings.HasPrefix(v, sealedPrefix) {
+		return []byte(v), nil
+	}
+	if s.Open == nil {
+		return nil, errors.New("value is encrypted but the store has no key")
+	}
+	return s.Open(strings.TrimPrefix(v, sealedPrefix))
+}
+
+// Command payloads and results are sealed at rest: payloads carry new
+// passcodes and scripts, results carry script output.
+func (s *Store) scanCommand(sc scanner) (*core.Command, error) {
 	var c core.Command
 	var payload, result string
 	if err := sc.Scan(&c.ID, &c.DeviceID, &c.Channel, &c.Type, &payload, &c.Status, &result, &c.Error, &c.CreatedBy,
 		&c.CreatedAt, &c.UpdatedAt, &c.ExpiresAt); err != nil {
 		return nil, err
 	}
-	if payload != "" {
-		c.Payload = json.RawMessage(payload)
-	}
-	if result != "" {
-		c.Result = json.RawMessage(result)
+	for _, f := range []struct {
+		raw string
+		dst *json.RawMessage
+	}{{payload, &c.Payload}, {result, &c.Result}} {
+		if f.raw == "" {
+			continue
+		}
+		b, err := s.unseal(f.raw)
+		if err != nil {
+			return nil, fmt.Errorf("command %s: cannot decrypt; was FOREST_SECRET_KEY changed? %w", c.ID, err)
+		}
+		*f.dst = json.RawMessage(b)
 	}
 	return &c, nil
 }
 
 func (s *Store) InsertCommand(ctx context.Context, c *core.Command) error {
 	_, err := s.Exec(ctx, `INSERT INTO commands (`+commandCols+`) VALUES (`+placeholders(12)+`)`,
-		c.ID, c.DeviceID, c.Channel, c.Type, string(c.Payload), c.Status, string(c.Result), c.Error, c.CreatedBy,
+		c.ID, c.DeviceID, c.Channel, c.Type, s.seal(c.Payload), c.Status, s.seal(c.Result), c.Error, c.CreatedBy,
 		c.CreatedAt, c.UpdatedAt, c.ExpiresAt)
 	return err
 }
 
+// SetCommandPayload replaces a command's stored payload, for example to drop
+// a secret once the channel has delivered it.
+func (s *Store) SetCommandPayload(ctx context.Context, id string, payload json.RawMessage) error {
+	_, err := s.Exec(ctx, `UPDATE commands SET payload = ? WHERE id = ?`, s.seal(payload), id)
+	return err
+}
+
 func (s *Store) Command(ctx context.Context, id string) (*core.Command, error) {
-	c, err := scanCommand(s.QueryRow(ctx, `SELECT `+commandCols+` FROM commands WHERE id = ?`, id))
+	c, err := s.scanCommand(s.QueryRow(ctx, `SELECT `+commandCols+` FROM commands WHERE id = ?`, id))
 	return c, notFound(err)
 }
 
@@ -342,7 +377,7 @@ func (s *Store) Commands(ctx context.Context, f CommandFilter) ([]*core.Command,
 	}
 	rows, err := s.Query(ctx, `SELECT `+commandCols+` FROM commands`+where+` ORDER BY created_at DESC, id LIMIT ? OFFSET ?`,
 		append(args, f.Limit, f.Offset)...)
-	out, err := collect(rows, err, scanCommand)
+	out, err := collect(rows, err, s.scanCommand)
 	return out, total, err
 }
 
@@ -358,7 +393,7 @@ func (s *Store) ClaimCommands(ctx context.Context, deviceID, channel string, max
 		}
 		rows, err := tx.Query(ctx, `SELECT `+commandCols+` FROM commands WHERE device_id = ? AND channel = ? AND status = ? ORDER BY created_at, id LIMIT ?`,
 			deviceID, channel, core.CmdQueued, max)
-		cmds, err := collect(rows, err, scanCommand)
+		cmds, err := collect(rows, err, s.scanCommand)
 		if err != nil {
 			return err
 		}
@@ -387,7 +422,7 @@ func (s *Store) HasQueuedCommands(ctx context.Context, deviceID, channel string)
 // FinishCommand records the outcome of a command that is still open.
 func (s *Store) FinishCommand(ctx context.Context, id, status string, result json.RawMessage, errText string) (bool, error) {
 	n, err := s.Exec(ctx, `UPDATE commands SET status = ?, result = ?, error = ?, updated_at = ? WHERE id = ? AND status IN (?, ?)`,
-		status, string(result), errText, nowMillis(), id, core.CmdQueued, core.CmdSent)
+		status, s.seal(result), errText, nowMillis(), id, core.CmdQueued, core.CmdSent)
 	return n == 1, err
 }
 

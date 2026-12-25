@@ -854,3 +854,94 @@ func TestConcurrentEnrollmentOfOneID(t *testing.T) {
 		t.Fatalf("losing enrollments must not use the link up: uses=%d", tk.Items[0].Uses)
 	}
 }
+
+// Secrets in commands are sealed at rest and hidden from people who could not have sent them.
+func TestCommandSecrets(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	ctx := context.Background()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"name": "t"}, &tok)
+	ag := &agentClient{h: h, installID: "install-cmd"}
+	ag.enroll(tok.Secret, core.Linux, "box")
+	var viewer, operator struct{ Token string }
+	h.must("POST", "/api/v1/api-tokens", map[string]any{"name": "ro", "role": "viewer"}, &viewer)
+	h.must("POST", "/api/v1/api-tokens", map[string]any{"name": "op", "role": "operator"}, &operator)
+
+	var created json.RawMessage
+	var cmd core.Command
+	h.must("POST", "/api/v1/devices/"+ag.deviceID+"/commands", map[string]any{"type": "run_script", "payload": map[string]any{"script": "echo deploy-key-123"}}, &created)
+	_ = json.Unmarshal(created, &cmd)
+
+	var stored, storedResult string
+	if err := h.app.Store.QueryRow(ctx, `SELECT payload FROM commands WHERE id = ?`, cmd.ID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stored, "deploy-key-123") || !strings.HasPrefix(stored, "sealed:") {
+		t.Fatalf("command payload is not encrypted at rest: %.40s", stored)
+	}
+	// The device still gets the real script, and its output is sealed too.
+	resp, _ := ag.checkin(agent.CheckinRequest{})
+	if len(resp.Commands) != 1 || !strings.Contains(string(resp.Commands[0].Payload), "deploy-key-123") {
+		t.Fatalf("the agent did not get the script: %+v", resp.Commands)
+	}
+	ag.checkin(agent.CheckinRequest{Results: []agent.CommandResult{{ID: cmd.ID, OK: true, Output: "output-secret-456"}}})
+	if err := h.app.Store.QueryRow(ctx, `SELECT result FROM commands WHERE id = ?`, cmd.ID).Scan(&storedResult); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(storedResult, "output-secret-456") {
+		t.Fatal("command result is not encrypted at rest")
+	}
+
+	read := func(token string) string {
+		var one, list json.RawMessage
+		h.do("GET", "/api/v1/commands/"+cmd.ID, nil, token, &one)
+		h.do("GET", "/api/v1/commands?device_id="+ag.deviceID, nil, token, &list)
+		return string(one) + string(list)
+	}
+	if got := read(h.token); !strings.Contains(got, "deploy-key-123") || !strings.Contains(got, "output-secret-456") {
+		t.Fatalf("administrators should read the script and its output: %s", got)
+	}
+	if got := read(operator.Token); strings.Contains(got, "deploy-key-123") || !strings.Contains(got, `"payload_hidden":true`) || !strings.Contains(got, "output-secret-456") {
+		t.Fatalf("operators should see the output but not a script they could not have sent: %s", got)
+	}
+	if got := read(viewer.Token); strings.Contains(got, "deploy-key-123") || strings.Contains(got, "output-secret-456") || !strings.Contains(got, `"result_hidden":true`) {
+		t.Fatalf("viewers should see neither: %s", got)
+	}
+	if code := h.do("GET", "/api/v1/scripts", nil, viewer.Token, nil); code != 403 {
+		t.Fatalf("viewer listing saved scripts: want 403, got %d", code)
+	}
+
+	// A passcode is never echoed, not even to the person who sent it.
+	var raw json.RawMessage
+	payload, _ := json.Marshal(map[string]any{"new_passcode": "135790", "text": "hello"})
+	c, err := h.app.Store.Command(ctx, cmd.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ID, c.Type, c.Payload, c.Result, c.Status = app.NewID(), core.CmdClearPasscode, payload, nil, core.CmdQueued
+	if err := h.app.Store.InsertCommand(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	h.must("GET", "/api/v1/commands/"+c.ID, nil, &raw)
+	if strings.Contains(string(raw), "135790") || !strings.Contains(string(raw), "hello") {
+		t.Fatalf("a new passcode must not be returned: %s", raw)
+	}
+	back, _ := h.app.Store.Command(ctx, c.ID)
+	if !strings.Contains(string(back.Payload), "135790") {
+		t.Fatal("the channel must still be able to read the passcode")
+	}
+
+	// Policy scripts are for administrators to read.
+	var pol core.Policy
+	h.must("POST", "/api/v1/policies", map[string]any{"name": "S", "group_ids": []string{"all"},
+		"spec": map[string]any{"scripts": []map[string]any{{"name": "join", "run": "join-domain --password policy-secret-789"}}}}, &pol)
+	h.do("GET", "/api/v1/policies/"+pol.ID, nil, operator.Token, &raw)
+	if strings.Contains(string(raw), "policy-secret-789") || !strings.Contains(string(raw), `"hidden":true`) {
+		t.Fatalf("operators must not read policy script text: %s", raw)
+	}
+	h.must("GET", "/api/v1/policies/"+pol.ID, nil, &raw)
+	if !strings.Contains(string(raw), "policy-secret-789") {
+		t.Fatalf("administrators should read policy script text: %s", raw)
+	}
+}

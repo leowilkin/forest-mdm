@@ -189,6 +189,13 @@ Run the suite on PostgreSQL with `FOREST_TEST_DATABASE_URL=postgres://...`.
   device; both are database keys, and enrollment is one transaction, so racing
   enrollments cannot both win.
 - A device is sent only the policy sections its channel enforces.
+- Command payloads and results are sealed at rest like policy specs. On read,
+  secret-looking payload fields (a new passcode) are hidden from everyone, a
+  payload is shown only to roles that could send that command type, and the
+  output of scripts and native commands is shown to operators and up. Saved
+  scripts are readable by operators and up; script text inside policies by
+  administrators only. A channel that has delivered a secret may drop it with
+  `a.Store.SetCommandPayload`.
 - The secret of an enrollment link made for one device is shown to
   administrators only.
 - Devices authenticate per channel (agent secret, MDM client certificate ...).
