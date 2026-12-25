@@ -98,7 +98,7 @@ func (c *channel) pending(ctx context.Context, id string) (pending, *core.Enroll
 
 func (c *channel) profile(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	tok, err := c.a.Store.EnrollmentTokenBySecret(ctx, r.PathValue("token"))
+	tok, err := c.a.Store.EnrollmentTokenBySecret(ctx, r.URL.Query().Get("token"))
 	if err != nil || !tok.Usable() || !c.Ready(ctx) {
 		http.Error(w, "Use a current enrollment link.", 403)
 		return

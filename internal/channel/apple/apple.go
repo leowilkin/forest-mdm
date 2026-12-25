@@ -41,7 +41,7 @@ func (c *channel) Start(ctx context.Context, a *app.App) error {
 }
 
 func (c *channel) Routes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /mdm/apple/enroll/{token}/forest.mobileconfig", c.profile)
+	mux.HandleFunc("GET /mdm/apple/enroll/forest.mobileconfig", c.profile)
 	mux.HandleFunc("GET /mdm/apple/scep", c.scep)
 	mux.HandleFunc("POST /mdm/apple/scep", c.scep)
 	mux.HandleFunc("PUT /mdm/apple/checkin", c.signed(true))
@@ -212,6 +212,9 @@ func (c *channel) Authenticate(r *mdm.Request, m *mdm.Authenticate) error {
 	if err != nil || !valid(push.Leaf) || m.Topic != topic {
 		return denied
 	}
+	if _, _, err = c.active(r, m.UDID); !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
 	id := r.Certificate.Subject.CommonName
 	return c.a.Store.WithKVLock(ctx, pendingBucket, id, func(ctx context.Context) error {
 		p, _, err := c.pending(ctx, id)
@@ -244,7 +247,7 @@ func (c *channel) TokenUpdate(r *mdm.Request, m *mdm.TokenUpdate) error {
 		}
 		return c.persist(ctx, m.UDID, s)
 	}
-	if !errors.Is(err, store.ErrNotFound) && !errors.Is(err, denied) {
+	if !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
 	id := r.Certificate.Subject.CommonName
@@ -255,9 +258,6 @@ func (c *channel) TokenUpdate(r *mdm.Request, m *mdm.TokenUpdate) error {
 	i := p.Auth
 	if i == nil || i.UDID != m.UDID || !bytes.Equal(p.Certificate, r.Certificate.Raw) {
 		return denied
-	}
-	if err = c.finishDeparture(ctx, m.UDID); err != nil {
-		return err
 	}
 	s = &deviceState{Fingerprint: fingerprint(r.Certificate), Push: m.Push, UnlockToken: m.UnlockToken, Profiles: map[string]profileState{}}
 	s.refresh()

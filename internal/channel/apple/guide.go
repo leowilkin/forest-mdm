@@ -59,7 +59,7 @@ func (c *channel) Guide(ctx context.Context) (*app.Guide, error) {
 		{ID: "certificate", Title: "Get and install a push certificate", State: done(s.Valid), Blocks: request},
 		{ID: "verify", Title: "Check the push certificate", State: done(s.Valid), Blocks: checks},
 		{ID: "enroll", Title: "Enroll a first device", State: done(count > 0), Blocks: []app.Block{
-			app.Text("Under Enrollment, create a limited-use enrollment link. Open it in Safari on the device and choose Apple management. Download and install the profile. Check Devices for inventory. Keep the link private because it authorizes a new device identity."),
+			app.Text("Under Enrollment, create a limited-use enrollment link. Open it in Safari on the device and choose Apple management. Download and install the profile. Check Devices for inventory. Before reinstalling, remove management while the device is online and wait for check-out. If it cannot check out, an administrator must verify the device and remove the old record first. A fresh profile cannot take over a linked device. Keep the link private because it authorizes a new device identity."),
 			app.Status("Apple devices enrolled", count > 0, fmt.Sprint(count)), app.Wait("Waiting for an Apple device")}},
 	}}
 	return g.Finish(), nil
@@ -69,7 +69,7 @@ func (c *channel) Enrollment(ctx context.Context, t *core.EnrollmentToken) ([]ap
 	if !c.Ready(ctx) || !t.Usable() {
 		return nil, nil
 	}
-	link := app.Download("Download enrollment profile", c.a.PublicURL(ctx)+"/mdm/apple/enroll/"+url.PathEscape(t.Secret)+"/forest.mobileconfig", "forest.mobileconfig")
+	link := app.Download("Download enrollment profile", c.a.PublicURL(ctx)+"/mdm/apple/enroll/forest.mobileconfig?token="+url.QueryEscape(t.Secret), "forest.mobileconfig")
 	warning := app.Note("warning", "Install only from your organization’s trusted Forest address. The profile is unsigned. Management allows inventory, configuration, remote lock and erase. Download a fresh copy for each device.")
 	return []app.EnrollmentMethod{
 		{ID: "apple-macos", Channel: ID, Platforms: []core.Platform{core.MacOS}, Title: "Apple management for Mac", Blocks: []app.Block{warning, link,
