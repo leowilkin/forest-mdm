@@ -305,8 +305,9 @@ func (a *App) SetupCode() string {
 	if a.setupCode == "" {
 		a.setupCode = a.Config.SetupCode
 		if a.setupCode == "" {
-			s := strings.ToUpper(NewSecret(4))
-			a.setupCode = s[:4] + "-" + s[4:]
+			// 80 random bits, shown in groups of five so it can be read off a log.
+			s := strings.ToUpper(NewSecret(10))
+			a.setupCode = s[:5] + "-" + s[5:10] + "-" + s[10:15] + "-" + s[15:]
 		}
 	}
 	return a.setupCode

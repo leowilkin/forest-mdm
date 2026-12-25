@@ -432,8 +432,8 @@ func (s *Store) DeleteEnrollmentToken(ctx context.Context, id string) error {
 }
 
 // UseEnrollmentToken counts one use, failing if the token ran out meanwhile.
-func (s *Store) UseEnrollmentToken(ctx context.Context, id string) (bool, error) {
-	n, err := s.Exec(ctx, `UPDATE enrollment_tokens SET uses = uses + 1 WHERE id = ? AND revoked = FALSE AND (max_uses = 0 OR uses < max_uses)`, id)
+func (s *Store) UseEnrollmentToken(ctx context.Context, q Q, id string) (bool, error) {
+	n, err := q.Exec(ctx, `UPDATE enrollment_tokens SET uses = uses + 1 WHERE id = ? AND revoked = FALSE AND (max_uses = 0 OR uses < max_uses)`, id)
 	return n == 1, err
 }
 

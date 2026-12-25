@@ -835,9 +835,16 @@ func registerEnrollment(a *app.App, r *op.Registry) {
 		Summary: "List enrollment links"},
 		func(ctx context.Context, _ op.Empty) (op.Page[tokenOut], error) {
 			ts, err := a.Store.EnrollmentTokens(ctx)
+			admin := op.ActorFrom(ctx).Role.Allows(op.Admin)
 			out := make([]tokenOut, len(ts))
 			for i, t := range ts {
 				out[i] = wrap(ctx, t)
+				if t.DeviceID != "" && !admin {
+					// A link for one device lets its holder become that device: administrators only.
+					hidden := *t
+					hidden.Secret = ""
+					out[i] = tokenOut{EnrollmentToken: &hidden}
+				}
 			}
 			return op.Page[tokenOut]{Items: out, Total: len(out)}, err
 		})
