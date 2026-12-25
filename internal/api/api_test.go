@@ -22,6 +22,7 @@ import (
 	"forestmdm/internal/app"
 	"forestmdm/internal/channel/agent"
 	"forestmdm/internal/core"
+	"forestmdm/internal/metrics"
 )
 
 // harness boots a full server on a temporary database. Set
@@ -75,6 +76,7 @@ func newHarness(t *testing.T) *harness {
 	}
 	a.AddChannel(agent.New())
 	s := api.New(a)
+	s.Metrics = metrics.New(a)
 	for _, c := range a.Channels() {
 		if err := c.Start(context.Background(), a); err != nil {
 			t.Fatal(err)
@@ -646,5 +648,47 @@ func TestEnrollmentDoesNotTrustClaimedIdentity(t *testing.T) {
 	code := h.do("POST", "/agent/v1/enroll", agent.EnrollRequest{Token: tok.Secret, InstallID: "install-victim", Platform: core.Linux, Hostname: "victim", PreviousSecret: victim.secret}, "", &resp)
 	if code != 200 || resp.DeviceID != victim.deviceID {
 		t.Fatalf("re-enroll with proof: %d %+v", code, resp)
+	}
+}
+
+func TestPrivateMetrics(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]string{"name": "test"}, &tok)
+	h.must("GET", "/api/v1/enroll/"+tok.Secret, nil, nil)
+	ag := &agentClient{h: h, installID: "test-install"}
+	if ag.enroll(tok.Secret, core.Linux, "box") != 200 {
+		t.Fatal("enroll failed")
+	}
+	h.must("POST", "/api/v1/devices/"+ag.deviceID+"/commands", map[string]string{"type": "refresh"}, nil)
+	h.do("GET", "/api/v1/devices", nil, "", nil)
+	scrape := func(handler http.Handler) string {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+		return rec.Body.String()
+	}
+	s := h.srv.Config.Handler.(*api.Server)
+	if strings.Contains(scrape(s), "forest_database_up") {
+		t.Fatal("metrics exposed on public mux")
+	}
+	body := scrape(s.Metrics)
+	if strings.Contains(body, tok.Secret) || strings.Contains(body, ag.deviceID) {
+		t.Fatal("raw path in metrics")
+	}
+	for _, want := range []string{
+		"forest_database_up 1", "forest_build_info{version=",
+		`forest_devices{platform="linux",status="enrolled"} 1`,
+		`forest_commands{status="queued"} 1`,
+		`forest_http_requests_total{route="GET /api/v1/devices",status="401"} 1`,
+		`forest_http_request_duration_seconds_count{route="GET /api/v1/enroll/{secret}",status="200"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %s in %s", want, body)
+		}
+	}
+	h.app.Close()
+	if !strings.Contains(scrape(s.Metrics), "forest_database_up 0") {
+		t.Fatal("unavailable store reported healthy")
 	}
 }
