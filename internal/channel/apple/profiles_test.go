@@ -29,7 +29,7 @@ func TestProfilePayloads(t *testing.T) {
 	for _, platform := range []core.Platform{core.IOS, core.IPadOS, core.MacOS, core.TVOS} {
 		t.Run(string(platform), func(t *testing.T) {
 			d := &core.Device{Platform: platform, OSVersion: "26", Facts: core.Facts{Supervised: &yes}}
-			policy := &core.Policy{ID: "demo", Name: "Baseline", Spec: spec}
+			policy := &core.Policy{ID: "demo", Name: "Baseline", Spec: spec.Only(New().Info().Settings[platform])}
 			raw, err := compile(policy, d)
 			check(t, err)
 			policy.Version++

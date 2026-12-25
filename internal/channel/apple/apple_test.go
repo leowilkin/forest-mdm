@@ -198,7 +198,12 @@ func (h *harness) deviceFor(udid, target string) *simulator {
 	if m["SignMessage"] != true || m["IdentityCertificateUUID"] != profile.PayloadContent[0]["PayloadUUID"] || m["Topic"] != topic || bytes.Contains(raw, []byte(d.token.Secret)) {
 		t.Fatal("incorrect profile")
 	}
-	path := s["URL"].(string)
+	d.requestIdentity(s["URL"].(string), s["Challenge"].(string), scep.SUCCESS)
+	return d
+}
+
+func (d *simulator) requestIdentity(path, challenge string, want scep.PKIStatus) {
+	h, t := d.harness, d.t
 	ca, err := x509.ParseCertificate(h.request("GET", path+"?operation=GetCACert", nil, "", 200))
 	check(t, err)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -209,7 +214,7 @@ func (h *harness) deviceFor(udid, target string) *simulator {
 	check(t, err)
 	signer, err := x509.ParseCertificate(der)
 	check(t, err)
-	csrDER, err := x509util.CreateCertificateRequest(rand.Reader, &x509util.CertificateRequest{CertificateRequest: x509.CertificateRequest{Subject: template.Subject}, ChallengePassword: s["Challenge"].(string)}, key)
+	csrDER, err := x509util.CreateCertificateRequest(rand.Reader, &x509util.CertificateRequest{CertificateRequest: x509.CertificateRequest{Subject: template.Subject}, ChallengePassword: challenge}, key)
 	check(t, err)
 	csr, err := x509.ParseCertificateRequest(csrDER)
 	check(t, err)
@@ -217,13 +222,15 @@ func (h *harness) deviceFor(udid, target string) *simulator {
 	check(t, err)
 	reply, err := scep.ParsePKIMessage(h.request("POST", path+"?operation=PKIOperation", msg.Raw, "", 200), scep.WithCACerts([]*x509.Certificate{ca}))
 	check(t, err)
-	if reply.PKIStatus != scep.SUCCESS {
-		t.Fatal("failed SCEP")
+	if reply.PKIStatus != want {
+		t.Fatalf("SCEP status %s want %s", reply.PKIStatus, want)
+	}
+	if want != scep.SUCCESS {
+		return
 	}
 	check(t, reply.DecryptPKIEnvelope(signer, key))
 	d.cert = reply.Certificate
 	check(t, d.cert.CheckSignatureFrom(ca))
-	return d
 }
 
 func (d *simulator) sign(raw []byte) string {
@@ -452,6 +459,11 @@ func TestMacAndReplica(t *testing.T) {
 		t.Fatal("unencrypted state")
 	}
 	path := "/devices/" + link.DeviceID
+	d.send(dict{"MessageType": "UserAuthenticate", "UserID": "USER-A"}, 410)
+	d.send(dict{"MessageType": "TokenUpdate", "UserID": "USER-A", "PushMagic": "user-only", "Token": []byte{4}}, 200)
+	if body := d.send(dict{"Status": "Idle", "UserID": "USER-A"}, 200); len(body) != 0 {
+		t.Fatal("user channel received device commands")
+	}
 	cmd := d.next(wire{}, nil, deviceInfo)
 	cmd = d.next(cmd, dict{"QueryResponses": dict{"ProductName": "Mac17,1", "OSVersion": "26.0"}}, securityInfo)
 	cmd = d.next(cmd, dict{"SecurityInfo": dict{"FDE_Enabled": true, "FirewallSettings": dict{"FirewallEnabled": false}}}, appList)
@@ -557,4 +569,25 @@ func TestDeviceBoundLink(t *testing.T) {
 	duplicate.auth(200)
 	duplicate.update(409)
 	duplicate.uses(0)
+}
+
+func TestSCEPChallenge(t *testing.T) {
+	h := boot(t)
+	d := &simulator{harness: h, udid: "TEST-SCEP"}
+	h.api("POST", "/enrollment-tokens", dict{"name": "test", "max_uses": 1}, &d.token)
+	raw := h.request("GET", "/mdm/apple/enroll/forest.mobileconfig?token="+d.token.Secret, nil, "", 200)
+	var profile struct{ PayloadContent []dict }
+	check(t, plist.Unmarshal(raw, &profile))
+	fields := profile.PayloadContent[0]["PayloadContent"].(dict)
+	challenge := fields["Challenge"].(string)
+	path := fields["URL"].(string)
+	d.requestIdentity(path, challenge+"x", scep.FAILURE)
+	d.requestIdentity(path, challenge, scep.SUCCESS)
+	other := &simulator{harness: h}
+	other.requestIdentity(path, challenge, scep.FAILURE)
+	d.uses(0)
+	d.auth(200)
+	d.update(200)
+	d.uses(1)
+	other.requestIdentity(path, challenge, scep.FAILURE)
 }

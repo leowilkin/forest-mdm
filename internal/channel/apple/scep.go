@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/micromdm/plist"
+	"github.com/smallstep/pkcs7"
 	"github.com/smallstep/scep"
 
 	"forestmdm/internal/app"
@@ -27,6 +28,15 @@ import (
 
 const pendingBucket = "apple.pending"
 const enrollmentID = "org.forestmdm.enrollment"
+
+// smallstep/scep uses package-wide PKCS#7 defaults when constructing a
+// CertRep. Configure them once before any clients run so they match GetCACaps.
+func init() {
+	pkcs7.ContentEncryptionAlgorithm = pkcs7.EncryptionAlgorithmAES128CBC
+	if err := pkcs7.SetDefaultDigestAlgorithm(pkcs7.OIDDigestAlgorithmSHA256); err != nil {
+		panic(err)
+	}
+}
 
 func fingerprint(cert *x509.Certificate) string { return fmt.Sprintf("%x", sha256.Sum256(cert.Raw)) }
 

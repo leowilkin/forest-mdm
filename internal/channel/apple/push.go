@@ -13,6 +13,7 @@ import (
 	"github.com/micromdm/nanomdm/push"
 	"github.com/micromdm/nanomdm/push/buford"
 
+	"forestmdm/internal/app"
 	"forestmdm/internal/core"
 	"forestmdm/internal/store"
 )
@@ -106,7 +107,14 @@ func (c *channel) background(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			if err := c.sweep(ctx, now); err != nil {
+			// Staggered replica starts should not trigger a full scan on every
+			// server. Let this lease expire. Per-device transitions are still
+			// transactional if a slow scan outlives it.
+			ok, err := c.a.Store.KVAcquire(ctx, "apple.jobs", "inventory", app.NewID(), 4*time.Minute)
+			if ok && err == nil {
+				err = c.sweep(ctx, now)
+			}
+			if err != nil {
 				c.a.Log.Error("Apple inventory scheduling", "err", err)
 			}
 		}

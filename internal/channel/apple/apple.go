@@ -89,8 +89,13 @@ func (c *channel) signed(checkin bool) http.HandlerFunc {
 			if envelope.UserID != "" || envelope.EnrollmentUserID != "" || envelope.UserShortName != "" {
 				// Macs also open per-user connections. Never route device work or
 				// replace the device's push credentials on a user connection.
-				_, _, err := c.active(req, envelope.UDID)
-				return err
+				if _, _, err := c.active(req, envelope.UDID); err != nil {
+					return err
+				}
+				if checkin && envelope.MessageType == "UserAuthenticate" {
+					return service.NewHTTPStatusError(http.StatusGone, errors.New("only the device channel is managed"))
+				}
+				return nil
 			}
 			var err error
 			if checkin {
@@ -320,9 +325,20 @@ func (c *channel) CheckOut(r *mdm.Request, m *mdm.CheckOut) error {
 func (c *channel) depart(ctx context.Context, link *core.DeviceChannel) error {
 	// A later, device-bound enrollment must never inherit queued work from
 	// the previous identity, especially a lock or erase.
-	if _, err := c.a.Store.Exec(ctx, `UPDATE commands SET status = ?, updated_at = ?, error = ?
- WHERE device_id = ? AND channel = ? AND status = ?`, core.CmdCanceled, core.Now(), "Management ended before delivery.", link.DeviceID, ID, core.CmdQueued); err != nil {
-		return err
+	const batchSize = 100
+	for {
+		commands, err := c.a.ClaimCommands(ctx, link.DeviceID, ID, batchSize)
+		if err != nil {
+			return err
+		}
+		for _, command := range commands {
+			if err := c.a.FinishCommand(ctx, command.ID, core.CmdCanceled, nil, "Management ended before delivery."); err != nil {
+				return err
+			}
+		}
+		if len(commands) < batchSize {
+			break
+		}
 	}
 	return c.a.Unenrolled(ctx, ID, link.ExternalID)
 }
