@@ -40,13 +40,13 @@ func activeSessions() ([]uint32, error) {
 
 // lockSessions disconnects every active session. A disconnected session
 // stays signed in with its programs running, and the screen shows the lock
-// screen. This works from the service on every edition of Windows.
-func lockSessions() (int, error) {
+// screen. It returns how many of the active sessions it disconnected; err
+// describes the last one that failed.
+func lockSessions() (done, total int, err error) {
 	ids, err := activeSessions()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	done := 0
 	var last error
 	for _, id := range ids {
 		if r, _, e := procWTSDisconnect.Call(uintptr(currentServer), uintptr(id), 0); r == 0 {
@@ -55,27 +55,24 @@ func lockSessions() (int, error) {
 			done++
 		}
 	}
-	if done == 0 && last != nil {
-		return 0, last
-	}
-	return done, nil
+	return done, len(ids), last
 }
 
-// messageSessions shows a message box in every active session.
-func messageSessions(title, text string) (int, error) {
+// messageSessions shows a message box in every active session and returns in
+// how many of them it could.
+func messageSessions(title, text string) (done, total int, err error) {
 	ids, err := activeSessions()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	t, err := windows.UTF16FromString(title)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	m, err := windows.UTF16FromString(text)
 	if err != nil {
-		return 0, fmt.Errorf("the message contains characters Windows cannot show")
+		return 0, 0, fmt.Errorf("the message contains characters Windows cannot show")
 	}
-	done := 0
 	var last error
 	for _, id := range ids {
 		var response uint32
@@ -90,8 +87,5 @@ func messageSessions(title, text string) (int, error) {
 			done++
 		}
 	}
-	if done == 0 && last != nil {
-		return 0, last
-	}
-	return done, nil
+	return done, len(ids), last
 }

@@ -93,6 +93,7 @@ func linuxFixture() *fakeHost {
 	h.cmd("apt-get -s -o Debug::NoLocking=true upgrade", "Reading package lists...\nInst example-editor [1.2.3] (1.2.4 Example:42/stable [amd64])\nInst example-lib [2.0] (2.1 Example:42/stable [amd64])\nConf example-editor (1.2.4 Example:42/stable [amd64])\nConf example-lib (2.1 Example:42/stable [amd64])\n")
 	h.cmd("unattended-upgrade --version", "")
 	h.cmd("apt-config dump", "APT \"\";\nAPT::Periodic \"\";\nAPT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n")
+	h.file("/etc/cron.daily/apt-compat", "#!/bin/sh\n")
 	h.cmd("systemd-detect-virt", "none\n")
 	return h
 }
@@ -218,7 +219,10 @@ func TestLinuxSoftware(t *testing.T) {
 	h.file("/lib/apk/db/installed", "C:Q1examplechecksum=\nP:example-base\nV:3.1-r0\nA:x86_64\nm:Example Packager <packager@example.test>\n\nP:example-ssl\nV:1.1-r2\n")
 	h.cmd("snap list", "Name     Version  Rev   Tracking       Publisher     Notes\nexample  1.0      12    latest/stable  examplecorp✓  -\ncore99   2024     7     latest/stable  canonical**   base\n")
 	h.cmd("flatpak list --app --columns=application,name,version,origin", "test.example.Notes\tExample Notes\t4.2\texamplehub\ntest.example.Bare\t\t\t\n")
-	got := (&linuxOS{h: h}).Software(context.Background())
+	got, err := (&linuxOS{h: h}).Software(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := []core.Software{
 		{Name: "example-editor", Version: "1.2.3-1", Source: "deb", Vendor: "Example Maintainers"},
 		{Name: "example-lib", Version: "2.0", Source: "deb"},
@@ -237,134 +241,24 @@ func TestLinuxSoftware(t *testing.T) {
 	}
 }
 
-// Turning the firewall on must keep SSH and running services reachable, in
-// that order: the ports are allowed before the firewall is enabled.
-func TestLinuxFirewallKeepsServicesReachable(t *testing.T) {
-	h := newFakeHost()
-	on := false
-	h.cmd("ufw status", "Status: inactive\n")
-	h.cmd("sshd -T", "port 2222\naddressfamily any\n")
-	h.cmd("ss -H -ltnu", fxSS)
-	for _, p := range []string{"2222/tcp", "443/tcp", "5353/udp"} {
-		h.cmd("ufw allow "+p+" comment Forest: open when the firewall was turned on", "Rules updated\n")
-	}
-	h.cmd("ufw --force enable", "Firewall is active and enabled on system startup\n")
-	h.onRun = func(h *fakeHost, cmd string) {
-		if cmd == "ufw --force enable" {
-			on = true
-			h.mu.Lock()
-			h.cmds["ufw status"] = fakeOut{out: "Status: active\n"}
-			h.mu.Unlock()
-		}
-	}
-	l := &linuxOS{h: h}
-	ctx := context.Background()
-	detail, ok := l.Apply(ctx, setFirewall, &core.PolicySpec{Firewall: &core.FirewallPolicy{Enabled: true}}, memory{})
-	if !ok || !on || !strings.Contains(detail, "kept open: 443/tcp, 2222/tcp, 5353/udp") {
-		t.Fatalf("apply: %v %q", ok, detail)
-	}
-	ufw := h.ran("ufw ")
-	if len(ufw) < 5 || ufw[len(ufw)-2] != "ufw --force enable" {
-		t.Fatalf("order of ufw calls: %v", ufw)
-	}
-	for _, c := range ufw[:len(ufw)-2] {
-		if c != "ufw status" && !strings.HasPrefix(c, "ufw allow ") {
-			t.Fatalf("unexpected call before enabling: %q", c)
-		}
-	}
-	// A second pass changes nothing.
-	before := len(h.ran("ufw allow"))
-	if detail, ok := l.Apply(ctx, setFirewall, &core.PolicySpec{Firewall: &core.FirewallPolicy{Enabled: true}}, memory{}); !ok || detail != "ufw is on" || len(h.ran("ufw allow")) != before {
-		t.Fatalf("second pass: %v %q", ok, detail)
-	}
-	// Removing the policy never turns the firewall off.
-	l.Revert(ctx, setFirewall, memory{})
-	if off := h.ranWhere(func(c string) bool { return strings.Contains(c, "disable") || strings.Contains(c, "reset") }); len(off) > 0 {
-		t.Fatalf("revert lowered protection: %v", off)
-	}
-
-	// If the listening services cannot be listed, the firewall stays off rather than risk a lockout.
-	h2 := newFakeHost()
-	h2.cmd("ufw status", "Status: inactive\n")
-	h2.cmd("sshd -T", "port 22\n")
-	h2.cmdFail("ss -H -ltnu", "ss: cannot open netlink socket\n", 1)
-	if detail, ok := (&linuxOS{h: h2}).Apply(ctx, setFirewall, &core.PolicySpec{Firewall: &core.FirewallPolicy{Enabled: true}}, memory{}); ok || len(h2.ran("ufw --force")) != 0 || !strings.Contains(detail, "did not turn the firewall on") {
-		t.Fatalf("blind enable: %v %q", ok, detail)
-	}
-	// Without root the agent reports instead of trying.
-	h3 := newFakeHost()
-	h3.admin, h3.uid = false, 1001
-	h3.cmd("ufw status", "Status: inactive\n")
-	if detail, ok := (&linuxOS{h: h3}).Apply(ctx, setFirewall, &core.PolicySpec{Firewall: &core.FirewallPolicy{Enabled: true}}, memory{}); ok || !strings.Contains(detail, "not running as root") || len(h3.ran("ufw allow")) != 0 {
-		t.Fatalf("without root: %v %q", ok, detail)
-	}
-	// Only kernel rules, no front end the agent drives: verified, and said plainly.
-	h4 := newFakeHost()
-	h4.cmd("nft list ruleset", "")
-	if detail, ok := (&linuxOS{h: h4}).Apply(ctx, setFirewall, &core.PolicySpec{Firewall: &core.FirewallPolicy{Enabled: true}}, memory{}); ok || !strings.Contains(detail, "neither ufw nor firewalld") {
-		t.Fatalf("no front end: %v %q", ok, detail)
-	}
-}
-
-func TestLinuxAutoUpdatesApplyAndRevert(t *testing.T) {
-	h := newFakeHost()
-	h.cmd("apt-get -s -o Debug::NoLocking=true upgrade", "")
-	h.cmd("unattended-upgrade --version", "")
-	h.cmd("apt-config dump", "APT::Periodic::Update-Package-Lists \"0\";\n")
-	h.onRun = func(h *fakeHost, cmd string) {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if _, written := h.files[aptForestConf]; written && cmd == "apt-config dump" {
-			h.cmds[cmd] = fakeOut{out: "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n"}
-		}
-	}
-	l := &linuxOS{h: h}
-	ctx := context.Background()
-	mem := memory{}
-	spec := &core.PolicySpec{OSUpdates: &core.OSUpdatePolicy{AutoInstall: true}}
-	detail, ok := l.Apply(ctx, setOSUpdates, spec, mem)
-	if !ok || !strings.Contains(h.files[aptForestConf], `APT::Periodic::Unattended-Upgrade "1";`) || mem["file"] != aptForestConf {
-		t.Fatalf("apply: %v %q %v", ok, detail, mem)
-	}
-	l.Revert(ctx, setOSUpdates, mem)
-	if _, still := h.files[aptForestConf]; still {
-		t.Fatal("revert must remove the file the agent wrote")
-	}
-	// A computer where updates were already on is left alone, and so is its configuration on revert.
-	h2 := newFakeHost()
-	h2.cmd("apt-get -s -o Debug::NoLocking=true upgrade", "")
-	h2.cmd("unattended-upgrade --version", "")
-	h2.cmd("apt-config dump", "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n")
-	mem2 := memory{}
-	if _, ok := (&linuxOS{h: h2}).Apply(ctx, setOSUpdates, spec, mem2); !ok || len(mem2) != 0 || len(h2.ran("write ")) != 0 {
-		t.Fatalf("already on: %v %v", ok, mem2)
-	}
-	// The tool is missing: the agent says what to install and installs nothing itself.
-	h3 := newFakeHost()
-	h3.cmd("apt-get -s -o Debug::NoLocking=true upgrade", "")
-	if detail, ok := (&linuxOS{h: h3}).Apply(ctx, setOSUpdates, spec, memory{}); ok || !strings.Contains(detail, "apt install unattended-upgrades") {
-		t.Fatalf("missing tool: %v %q", ok, detail)
-	}
-}
-
 func TestLinuxVerifyOnlySettings(t *testing.T) {
 	ctx := context.Background()
 	h := linuxFixture()
 	l := &linuxOS{h: h}
-	if detail, ok := l.Apply(ctx, setDiskEncryption, &core.PolicySpec{DiskEncryption: &core.DiskEncryptionPolicy{Required: true}}, memory{}); !ok || !strings.Contains(detail, "LUKS") {
+	if detail, ok := l.Apply(ctx, setDiskEncryption, &core.PolicySpec{DiskEncryption: &core.DiskEncryptionPolicy{Required: true}}, rbOf(memory{})); !ok || !strings.Contains(detail, "LUKS") {
 		t.Fatalf("encrypted disk: %v %q", ok, detail)
 	}
 	h.cmd("lsblk -J -o NAME,TYPE,FSTYPE,MOUNTPOINT", fxLsblkPlain)
-	if detail, ok := l.Apply(ctx, setDiskEncryption, &core.PolicySpec{DiskEncryption: &core.DiskEncryptionPolicy{Required: true}}, memory{}); ok || !strings.Contains(detail, "does not encrypt disks") {
+	if detail, ok := l.Apply(ctx, setDiskEncryption, &core.PolicySpec{DiskEncryption: &core.DiskEncryptionPolicy{Required: true}}, rbOf(memory{})); ok || !strings.Contains(detail, "does not encrypt disks") {
 		t.Fatalf("plain disk: %v %q", ok, detail)
 	}
 	h.file("/etc/security/pwquality.conf", "minlen = 8\n").file("/etc/login.defs", "PASS_MAX_DAYS 99999\n")
-	detail, ok := l.Apply(ctx, setPasscode, &core.PolicySpec{Passcode: &core.PasscodePolicy{Required: true, MinLength: 12, MaxAgeDays: 90, History: 5}}, memory{})
+	detail, ok := l.Apply(ctx, setPasscode, &core.PolicySpec{Passcode: &core.PasscodePolicy{Required: true, MinLength: 12, MaxAgeDays: 90, History: 5}}, rbOf(memory{}))
 	if ok || !strings.Contains(detail, "minimum password length is 8") || !strings.Contains(detail, "never expire") || !strings.Contains(detail, "not checked by the agent on Linux: history") {
 		t.Fatalf("password rules: %v %q", ok, detail)
 	}
 	h.file("/etc/security/pwquality.conf", "minlen = 14\n").file("/etc/login.defs", "PASS_MAX_DAYS 60\n")
-	if detail, ok := l.Apply(ctx, setPasscode, &core.PolicySpec{Passcode: &core.PasscodePolicy{Required: true, MinLength: 12, MaxAgeDays: 90}}, memory{}); !ok {
+	if detail, ok := l.Apply(ctx, setPasscode, &core.PolicySpec{Passcode: &core.PasscodePolicy{Required: true, MinLength: 12, MaxAgeDays: 90}}, rbOf(memory{})); !ok {
 		t.Fatalf("password rules met: %q", detail)
 	}
 	if changed := h.ranWhere(func(c string) bool { return strings.HasPrefix(c, "write ") || strings.HasPrefix(c, "remove ") }); len(changed) > 0 {

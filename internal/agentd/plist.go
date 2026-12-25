@@ -193,7 +193,21 @@ type bplist struct {
 	data      []byte
 	offsets   []uint64
 	refSize   int
-	remaining int // object budget, so a hostile file cannot make the parser loop
+	remaining int    // object budget, so a hostile file cannot make the parser loop
+	budget    uint64 // bytes the decoded values may take; see spend
+}
+
+// plistBudget bounds what one property list may decode to. Objects in a
+// binary list are shared by reference, so without it a small file that names
+// one long string a million times would decode to gigabytes.
+const plistBudget = 16 << 20
+
+func (p *bplist) spend(n uint64) error {
+	if n > p.budget {
+		return errors.New("bplist: decodes to more than the agent reads")
+	}
+	p.budget -= n
+	return nil
 }
 
 func beUint(b []byte) uint64 {
@@ -217,7 +231,7 @@ func parseBinaryPlist(data []byte) (any, error) {
 		tableOff > uint64(len(data)) || tableOff+numObjects*uint64(offSize) > uint64(len(data)-32) || top >= numObjects {
 		return nil, errors.New("bplist: bad trailer")
 	}
-	p := &bplist{data: data, refSize: refSize, offsets: make([]uint64, numObjects), remaining: 1 << 20}
+	p := &bplist{data: data, refSize: refSize, offsets: make([]uint64, numObjects), remaining: 1 << 20, budget: plistBudget}
 	for i := range p.offsets {
 		start := tableOff + uint64(i*offSize)
 		p.offsets[i] = beUint(data[start : start+uint64(offSize)])
@@ -327,6 +341,9 @@ func (p *bplist) object(index uint64, depth int) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := p.spend(n * 2); err != nil {
+			return nil, err
+		}
 		if high == 0x6 {
 			b, err := p.slice(next, n*2)
 			if err != nil {
@@ -357,6 +374,9 @@ func (p *bplist) object(index uint64, depth int) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := p.spend(n * 24); err != nil {
+			return nil, err
+		}
 		refs, err := p.refs(next, n)
 		if err != nil {
 			return nil, err
@@ -373,6 +393,9 @@ func (p *bplist) object(index uint64, depth int) (any, error) {
 	case 0xD: // dictionary
 		n, next, err := p.sized(off, low)
 		if err != nil {
+			return nil, err
+		}
+		if err := p.spend(n * 64); err != nil {
 			return nil, err
 		}
 		refs, err := p.refs(next, n*2)

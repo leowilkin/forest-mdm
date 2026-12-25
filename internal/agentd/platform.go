@@ -2,6 +2,7 @@ package agentd
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"runtime"
@@ -24,13 +25,67 @@ type Identity struct {
 // can put things back when the policy goes away.
 type memory map[string]string
 
+// rollback is the memory of one setting, handed to the platform when it
+// applies or undoes that setting. The rule it enforces: what there is to put
+// back is written to disk before the change it describes is made, and it is
+// forgotten only when putting it back is known to have worked.
+type rollback struct {
+	mem  memory
+	save func() error // nil: memory only (tests)
+}
+
+func (r *rollback) persist() error {
+	if r.save == nil {
+		return nil
+	}
+	return r.save()
+}
+
+func (r *rollback) get(key string) string { return r.mem[key] }
+
+func (r *rollback) has(key string) bool { _, ok := r.mem[key]; return ok }
+
+// remember notes what a setting was before the agent changes it and stores
+// the note. Only when it returns nil may the caller make the change. A note
+// that already exists is kept: the first value is the one to go back to.
+func (r *rollback) remember(key, value string) error {
+	if r.has(key) {
+		return nil
+	}
+	r.mem[key] = value
+	if err := r.persist(); err != nil {
+		delete(r.mem, key)
+		return fmt.Errorf("could not save what to put back later (%v), so nothing was changed", err)
+	}
+	return nil
+}
+
+// forget drops notes whose settings are back as they were.
+func (r *rollback) forget(keys ...string) {
+	for _, k := range keys {
+		delete(r.mem, k)
+	}
+	_ = r.persist() // a stale note only means the same thing is put back once more
+}
+
+func keysOf(m memory) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
 // platform is one operating system: how to read its inventory, carry out
 // commands and keep policy settings in place.
 type platform interface {
 	OS() core.Platform
 	Identity(ctx context.Context) Identity
 	Facts(ctx context.Context) core.Facts
-	Software(ctx context.Context) []core.Software
+	// Software lists what is installed. An error means the list could not be
+	// collected and nothing must be concluded from it; an empty list without
+	// an error means the computer has no software the agent can see.
+	Software(ctx context.Context) ([]core.Software, error)
 
 	// Power restarts or shuts down the computer after a short delay and
 	// returns what was scheduled.
@@ -42,9 +97,12 @@ type platform interface {
 	Settings() []string
 	// Apply enforces or verifies one setting. ok is false when the computer
 	// does not meet the policy; detail says what was done or what is wrong.
-	Apply(ctx context.Context, key string, spec *core.PolicySpec, mem memory) (detail string, ok bool)
-	// Revert undoes what Apply changed, as far as that is safe.
-	Revert(ctx context.Context, key string, mem memory)
+	// Before it changes anything it notes in rb what was there.
+	Apply(ctx context.Context, key string, spec *core.PolicySpec, rb *rollback) (detail string, ok bool)
+	// Revert undoes what Apply changed, as far as that is safe. It forgets
+	// each note once that part is back as it was, and returns an error when
+	// something could not be put back; that note then stays in rb.
+	Revert(ctx context.Context, key string, rb *rollback) error
 }
 
 // newPlatform returns the platform the agent is running on.

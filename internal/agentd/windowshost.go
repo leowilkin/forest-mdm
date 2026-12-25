@@ -2,7 +2,9 @@ package agentd
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -39,6 +41,8 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $r = @{}
 function Part($name, $block) { try { $r[$name] = & $block } catch { $r[$name] = $null } }
+# A list must stay a list: without @() PowerShell turns no item into $null and one item into that item.
+function List($name, $block) { try { $r[$name] = @(& $block) } catch { $r[$name] = $null } }
 Part 'cs' { $c = Get-CimInstance Win32_ComputerSystem; @{ Manufacturer = [string]$c.Manufacturer; Model = [string]$c.Model; Memory = [int64]$c.TotalPhysicalMemory; User = [string]$c.UserName; Cores = [int]$c.NumberOfLogicalProcessors } }
 Part 'serial' { [string](Get-CimInstance Win32_BIOS).SerialNumber }
 Part 'uuid' { [string](Get-CimInstance Win32_ComputerSystemProduct).UUID }
@@ -49,15 +53,16 @@ Part 'disk' { $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:Sys
 Part 'battery' { $b = Get-CimInstance Win32_Battery | Select-Object -First 1; if ($b) { [int]$b.EstimatedChargeRemaining } else { $null } }
 Part 'last_user' { [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI').LastLoggedOnUser }
 Part 'bitlocker' { $v = Get-CimInstance -Namespace 'root/CIMV2/Security/MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter "DriveLetter='$env:SystemDrive'"; if ($v) { [int]$v.ProtectionStatus } else { $null } }
-Part 'firewall' { @(Get-NetFirewallProfile | ForEach-Object { @{ Name = [string]$_.Name; Enabled = ([string]$_.Enabled -eq 'True'); Inbound = [string]$_.DefaultInboundAction } }) }
+List 'firewall' { Get-NetFirewallProfile | ForEach-Object { @{ Name = [string]$_.Name; Enabled = ([string]$_.Enabled -eq 'True'); Inbound = [string]$_.DefaultInboundAction } } }
 Part 'secure_boot' { try { [bool](Confirm-SecureBootUEFI) } catch [System.PlatformNotSupportedException] { $false } }
 Part 'au' { $p = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue; $s = Get-CimInstance Win32_Service -Filter "Name='wuauserv'"; @{ NoAutoUpdate = $p.NoAutoUpdate; AUOptions = $p.AUOptions; StartMode = [string]$s.StartMode } }
 Part 'inactivity' { (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction SilentlyContinue).InactivityTimeoutSecs }
 Part 'pending' { $s = New-Object -ComObject Microsoft.Update.Session; $q = $s.CreateUpdateSearcher(); $q.Online = $false; [int]$q.Search('IsInstalled=0 and IsHidden=0').Updates.Count }
-Part 'software' {
+List 'software' {
+  if (-not (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')) { throw 'the list of installed programs is missing' }
   $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-  @(Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and -not $_.SystemComponent -and -not $_.ParentKeyName } | ForEach-Object {
-    @{ Name = [string]$_.DisplayName; Version = [string]$_.DisplayVersion; Publisher = [string]$_.Publisher; Msi = ($_.WindowsInstaller -eq 1) } })
+  Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and -not $_.SystemComponent -and -not $_.ParentKeyName } | ForEach-Object {
+    @{ Name = [string]$_.DisplayName; Version = [string]$_.DisplayVersion; Publisher = [string]$_.Publisher; Msi = ($_.WindowsInstaller -eq 1) } }
 }
 ConvertTo-Json -InputObject $r -Depth 5 -Compress
 `
@@ -82,26 +87,53 @@ type winInventory struct {
 	Disk *struct {
 		Size, Free int64
 	} `json:"disk"`
-	Battery   *int    `json:"battery"`
-	LastUser  *string `json:"last_user"`
-	BitLocker *int    `json:"bitlocker"`
-	Firewall  []struct {
-		Name    string
-		Enabled bool
-		Inbound string
-	} `json:"firewall"`
-	SecureBoot *bool `json:"secure_boot"`
+	Battery    *int                        `json:"battery"`
+	LastUser   *string                     `json:"last_user"`
+	BitLocker  *int                        `json:"bitlocker"`
+	Firewall   winList[winFirewallProfile] `json:"firewall"`
+	SecureBoot *bool                       `json:"secure_boot"`
 	AU         *struct {
 		NoAutoUpdate *int
 		AUOptions    *int
 		StartMode    string
 	} `json:"au"`
-	Inactivity *int `json:"inactivity"`
-	Pending    *int `json:"pending"`
-	Software   []struct {
-		Name, Version, Publisher string
-		Msi                      bool
-	} `json:"software"`
+	Inactivity *int                `json:"inactivity"`
+	Pending    *int                `json:"pending"`
+	Software   winList[winProgram] `json:"software"`
+}
+
+type winProgram struct {
+	Name, Version, Publisher string
+	Msi                      bool
+}
+
+// winList is a list as PowerShell may print it. Windows PowerShell 5.1 turns
+// a list with one item into that item and an empty one into null unless the
+// script forces an array, so all three shapes are read. known is false when
+// the part is missing or null: it could not be collected.
+type winList[T any] struct {
+	known bool
+	items []T
+}
+
+func (l *winList[T]) UnmarshalJSON(b []byte) error {
+	*l = winList[T]{}
+	switch t := strings.TrimSpace(string(b)); {
+	case t == "null" || t == "":
+		return nil
+	case strings.HasPrefix(t, "["):
+		if err := json.Unmarshal(b, &l.items); err != nil {
+			return err
+		}
+	default:
+		var one T
+		if err := json.Unmarshal(b, &one); err != nil {
+			return err
+		}
+		l.items = []T{one}
+	}
+	l.known = true
+	return nil
 }
 
 func parseWinInventory(out string) (*winInventory, error) {
@@ -200,18 +232,16 @@ func winFacts(inv *winInventory, now time.Time) core.Facts {
 	if inv.BitLocker != nil && *inv.BitLocker != 2 { // 2 means "unknown" (locked volume)
 		f.DiskEncrypted = ptr(*inv.BitLocker == 1)
 	}
-	if len(inv.Firewall) > 0 {
+	if len(inv.Firewall.items) > 0 {
 		all := true
-		for _, p := range inv.Firewall {
+		for _, p := range inv.Firewall.items {
 			all = all && p.Enabled
 		}
 		f.FirewallEnabled = ptr(all) // on only when every profile (domain, private, public) is on
 	}
 	f.SecureBoot = inv.SecureBoot
 	if inv.AU != nil {
-		// Windows 10 and 11 install updates on their own unless a policy or a
-		// disabled update service says otherwise.
-		off := (inv.AU.NoAutoUpdate != nil && *inv.AU.NoAutoUpdate == 1) || strings.EqualFold(inv.AU.StartMode, "Disabled")
+		off, _ := winAutoUpdatesOff(inv.AU.NoAutoUpdate, inv.AU.AUOptions, strings.EqualFold(inv.AU.StartMode, "Disabled"))
 		f.AutoUpdates = ptr(!off)
 	}
 	if inv.Inactivity != nil && *inv.Inactivity > 0 {
@@ -224,13 +254,35 @@ func winFacts(inv *winInventory, now time.Time) core.Facts {
 	return f
 }
 
-func (w *windowsOS) Software(ctx context.Context) []core.Software {
-	return winSoftware(w.inventory(ctx))
+// winAutoUpdatesOff is the one place that decides whether something stops
+// Windows from installing updates by itself. The inventory and the policy
+// both use it. Windows 10 and 11 install updates on their own unless a policy
+// turns that off or only notifies, or the update service is disabled.
+func winAutoUpdatesOff(noAutoUpdate, auOptions *int, serviceDisabled bool) (off bool, why string) {
+	switch {
+	case serviceDisabled:
+		return true, "the Windows Update service is disabled"
+	case noAutoUpdate != nil && *noAutoUpdate == 1:
+		return true, "a Windows Update policy turns automatic updates off (NoAutoUpdate)"
+	case auOptions != nil && *auOptions < 4:
+		return true, "a Windows Update policy only notifies about updates instead of installing them (AUOptions)"
+	}
+	return false, ""
+}
+
+// Software lists the programs registered for the whole computer. A list that
+// could not be collected is an error, never an empty list.
+func (w *windowsOS) Software(ctx context.Context) ([]core.Software, error) {
+	inv := w.inventory(ctx)
+	if !inv.Software.known {
+		return nil, errors.New("the list of installed programs could not be read")
+	}
+	return winSoftware(inv), nil
 }
 
 func winSoftware(inv *winInventory) []core.Software {
-	out := make([]core.Software, 0, len(inv.Software))
-	for _, s := range inv.Software {
+	out := make([]core.Software, 0, len(inv.Software.items))
+	for _, s := range inv.Software.items {
 		src := "exe"
 		if s.Msi {
 			src = "msi"
@@ -263,14 +315,14 @@ func (w *windowsOS) regGet(ctx context.Context, key, name string) (int, bool) {
 	return parseRegDword(out, name)
 }
 
-// regSet writes a DWORD and remembers what was there before, once.
-func (w *windowsOS) regSet(ctx context.Context, key, name string, value int, mem memory) error {
-	if _, known := mem[name]; !known {
-		if old, ok := w.regGet(ctx, key, name); ok {
-			mem[name] = strconv.Itoa(old)
-		} else {
-			mem[name] = "unset"
-		}
+// regSet writes a DWORD. What was there before is noted, and stored, first.
+func (w *windowsOS) regSet(ctx context.Context, key, name string, value int, rb *rollback) error {
+	was := "unset"
+	if old, ok := w.regGet(ctx, key, name); ok {
+		was = strconv.Itoa(old)
+	}
+	if err := rb.remember(name, was); err != nil {
+		return err
 	}
 	if out, err := w.h.RunAll(ctx, "reg", "add", key, "/v", name, "/t", "REG_DWORD", "/d", strconv.Itoa(value), "/f"); err != nil {
 		return fmt.Errorf("%s", lastLine(out, 200))
@@ -278,19 +330,37 @@ func (w *windowsOS) regSet(ctx context.Context, key, name string, value int, mem
 	return nil
 }
 
-func (w *windowsOS) regRestore(ctx context.Context, key, name string, mem memory) {
-	switch old := mem[name]; old {
-	case "":
-	case "unset":
-		_, _ = w.h.RunAll(ctx, "reg", "delete", key, "/v", name, "/f")
-	default:
-		_, _ = w.h.RunAll(ctx, "reg", "add", key, "/v", name, "/t", "REG_DWORD", "/d", old, "/f")
+// regRestore puts a value back and forgets the note only after reading the
+// registry again shows it is back.
+func (w *windowsOS) regRestore(ctx context.Context, key, name string, rb *rollback) error {
+	old, noted := rb.mem[name]
+	if !noted {
+		return nil
 	}
+	if old == "unset" {
+		_, _ = w.h.RunAll(ctx, "reg", "delete", key, "/v", name, "/f")
+		if _, still := w.regGet(ctx, key, name); still {
+			return fmt.Errorf("could not remove the registry value %s", name)
+		}
+	} else {
+		want, err := strconv.Atoi(old)
+		if err != nil {
+			rb.forget(name) // not a note the agent writes
+			return nil
+		}
+		_, _ = w.h.RunAll(ctx, "reg", "add", key, "/v", name, "/t", "REG_DWORD", "/d", old, "/f")
+		if cur, ok := w.regGet(ctx, key, name); !ok || cur != want {
+			return fmt.Errorf("could not set the registry value %s back to %s", name, old)
+		}
+	}
+	rb.forget(name)
+	return nil
 }
 
 const (
 	regAU     = `HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU`
 	regSystem = `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
+	regWU     = `HKLM\SYSTEM\CurrentControlSet\Services\wuauserv`
 )
 
 // ---- policy ----
@@ -301,7 +371,8 @@ type winFirewallProfile struct {
 	Inbound string
 }
 
-const winFirewallQuery = `[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+const winFirewallQuery = `$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 ConvertTo-Json -Compress -InputObject @(Get-NetFirewallProfile | ForEach-Object { @{ Name = [string]$_.Name; Enabled = ([string]$_.Enabled -eq 'True'); Inbound = [string]$_.DefaultInboundAction } })`
 
 func (w *windowsOS) firewallProfiles(ctx context.Context) ([]winFirewallProfile, error) {
@@ -309,11 +380,11 @@ func (w *windowsOS) firewallProfiles(ctx context.Context) ([]winFirewallProfile,
 	if err != nil {
 		return nil, err
 	}
-	var list []winFirewallProfile
-	if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(out), "\ufeff"))), &list); err != nil {
+	var list winList[winFirewallProfile]
+	if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(out), "\ufeff"))), &list); err != nil || !list.known {
 		return nil, fmt.Errorf("could not read the firewall profiles")
 	}
-	return list, nil
+	return list.items, nil
 }
 
 func winFirewallMeets(list []winFirewallProfile, block bool) (ok bool, problem string) {
@@ -375,30 +446,46 @@ func (w *windowsOS) applyFirewall(ctx context.Context, fw *core.FirewallPolicy) 
 	return okText + " (the agent turned it on)", true
 }
 
-func (w *windowsOS) applyOSUpdates(ctx context.Context, u *core.OSUpdatePolicy, mem memory) (string, bool) {
+// autoUpdatesOff reads what the decision needs straight from the registry.
+func (w *windowsOS) autoUpdatesOff(ctx context.Context) (bool, string) {
+	var noAuto, opt *int
+	if v, ok := w.regGet(ctx, regAU, "NoAutoUpdate"); ok {
+		noAuto = &v
+	}
+	if v, ok := w.regGet(ctx, regAU, "AUOptions"); ok {
+		opt = &v
+	}
+	start, ok := w.regGet(ctx, regWU, "Start")
+	return winAutoUpdatesOff(noAuto, opt, ok && start == 4)
+}
+
+func (w *windowsOS) applyOSUpdates(ctx context.Context, u *core.OSUpdatePolicy, rb *rollback) (string, bool) {
 	if !u.AutoInstall {
 		return "the policy does not ask for automatic updates", true
 	}
-	noAuto, noAutoSet := w.regGet(ctx, regAU, "NoAutoUpdate")
-	opt, optSet := w.regGet(ctx, regAU, "AUOptions")
-	// Without any policy Windows installs updates by itself. A policy that
-	// turns updates off, or only notifies, is what has to be corrected.
-	if (!noAutoSet || noAuto == 0) && (!optSet || opt >= 4) {
+	off, why := w.autoUpdatesOff(ctx)
+	if !off {
 		return "Windows installs updates automatically", true
 	}
+	if start, ok := w.regGet(ctx, regWU, "Start"); ok && start == 4 {
+		return "the Windows Update service is disabled, so no updates are installed. The agent does not re-enable a service somebody disabled: run `sc config wuauserv start= demand` as an administrator.", false
+	}
 	if !w.h.Admin() {
-		return "a Windows Update policy on this computer stops automatic installation; the agent is not running as an administrator, so it cannot change it", false
+		return why + "; the agent is not running as an administrator, so it cannot change it", false
 	}
-	if err := w.regSet(ctx, regAU, "NoAutoUpdate", 0, mem); err != nil {
+	if err := w.regSet(ctx, regAU, "NoAutoUpdate", 0, rb); err != nil {
 		return "could not change the Windows Update policy: " + err.Error(), false
 	}
-	if err := w.regSet(ctx, regAU, "AUOptions", 4, mem); err != nil {
+	if err := w.regSet(ctx, regAU, "AUOptions", 4, rb); err != nil {
 		return "could not change the Windows Update policy: " + err.Error(), false
+	}
+	if off, why := w.autoUpdatesOff(ctx); off {
+		return "changed the Windows Update policy, but it did not hold: " + why + ". A group policy from a domain may be writing it back.", false
 	}
 	return "set the Windows Update policy to download and install updates automatically", true
 }
 
-func (w *windowsOS) applyScreenLock(ctx context.Context, s *core.ScreenLockPolicy, mem memory) (string, bool) {
+func (w *windowsOS) applyScreenLock(ctx context.Context, s *core.ScreenLockPolicy, rb *rollback) (string, bool) {
 	if s.MaxIdleMinutes <= 0 {
 		return "the policy sets no idle time", true
 	}
@@ -409,8 +496,11 @@ func (w *windowsOS) applyScreenLock(ctx context.Context, s *core.ScreenLockPolic
 	if !w.h.Admin() {
 		return "the machine inactivity limit is not set; the agent is not running as an administrator, so it cannot set it", false
 	}
-	if err := w.regSet(ctx, regSystem, "InactivityTimeoutSecs", want, mem); err != nil {
+	if err := w.regSet(ctx, regSystem, "InactivityTimeoutSecs", want, rb); err != nil {
 		return "could not set the machine inactivity limit: " + err.Error(), false
+	}
+	if cur, ok := w.regGet(ctx, regSystem, "InactivityTimeoutSecs"); !ok || cur != want {
+		return "set the machine inactivity limit, but reading it back shows it did not hold", false
 	}
 	return fmt.Sprintf("set Windows to lock the session after %d idle minutes (takes effect after the next restart)", s.MaxIdleMinutes), true
 }
@@ -510,14 +600,14 @@ func winPasscodeMeets(pol map[string]int, p *core.PasscodePolicy) (string, bool)
 	return "the local password policy meets the rules", true
 }
 
-func (w *windowsOS) Apply(ctx context.Context, key string, spec *core.PolicySpec, mem memory) (string, bool) {
+func (w *windowsOS) Apply(ctx context.Context, key string, spec *core.PolicySpec, rb *rollback) (string, bool) {
 	switch key {
 	case setFirewall:
 		return w.applyFirewall(ctx, spec.Firewall)
 	case setOSUpdates:
-		return w.applyOSUpdates(ctx, spec.OSUpdates, mem)
+		return w.applyOSUpdates(ctx, spec.OSUpdates, rb)
 	case setScreenLock:
-		return w.applyScreenLock(ctx, spec.ScreenLock, mem)
+		return w.applyScreenLock(ctx, spec.ScreenLock, rb)
 	case setDiskEncryption:
 		return w.applyDiskEncryption(ctx, spec.DiskEncryption)
 	case setPasscode:
@@ -527,14 +617,15 @@ func (w *windowsOS) Apply(ctx context.Context, key string, spec *core.PolicySpec
 }
 
 // Revert restores the registry values the agent changed. The firewall stays on.
-func (w *windowsOS) Revert(ctx context.Context, key string, mem memory) {
+func (w *windowsOS) Revert(ctx context.Context, key string, rb *rollback) error {
 	switch key {
 	case setOSUpdates:
-		w.regRestore(ctx, regAU, "NoAutoUpdate", mem)
-		w.regRestore(ctx, regAU, "AUOptions", mem)
+		return errors.Join(w.regRestore(ctx, regAU, "NoAutoUpdate", rb), w.regRestore(ctx, regAU, "AUOptions", rb))
 	case setScreenLock:
-		w.regRestore(ctx, regSystem, "InactivityTimeoutSecs", mem)
+		return w.regRestore(ctx, regSystem, "InactivityTimeoutSecs", rb)
 	}
+	rb.forget(keysOf(rb.mem)...)
+	return nil
 }
 
 // ---- commands ----
@@ -551,23 +642,48 @@ func (w *windowsOS) Power(ctx context.Context, restart bool) (string, error) {
 }
 
 func (w *windowsOS) Lock(ctx context.Context) (string, error) {
-	n, err := lockSessions()
-	if err != nil {
+	done, total, err := lockSessions()
+	switch {
+	case total == 0 && err != nil:
 		return "", err
-	}
-	if n == 0 {
+	case total == 0:
 		return "nobody is signed in, so there is nothing to lock", nil
+	case done < total:
+		return "", fmt.Errorf("locked %d of %d signed-in sessions; the rest are still open: %v", done, total, err)
 	}
-	return fmt.Sprintf("disconnected %d signed-in session(s); Windows shows the lock screen and asks for the password", n), nil
+	return fmt.Sprintf("disconnected %d signed-in session(s); Windows shows the lock screen and asks for the password", done), nil
 }
 
 func (w *windowsOS) Message(ctx context.Context, text string) (string, error) {
-	n, err := messageSessions("Message from your administrator", text)
-	if err != nil {
+	done, total, err := messageSessions("Message from your administrator", text)
+	switch {
+	case total == 0 && err != nil:
 		return "", err
-	}
-	if n == 0 {
+	case total == 0:
 		return "", fmt.Errorf("nobody is signed in to show the message to")
+	case done < total:
+		return "", fmt.Errorf("shown in %d of %d signed-in sessions; not in the rest: %v", done, total, err)
 	}
-	return fmt.Sprintf("shown as a message box in %d signed-in session(s)", n), nil
+	return fmt.Sprintf("shown as a message box in %d signed-in session(s)", done), nil
+}
+
+// winRemoveScript is the PowerShell a helper runs to delete the program file
+// once the program itself has ended. It keeps trying for half a minute.
+func winRemoveScript(path string) string {
+	return "$p = '" + strings.ReplaceAll(path, "'", "''") + "'\n" +
+		"for ($i = 0; $i -lt 30; $i++) {\n" +
+		"  Start-Sleep -Seconds 1\n" +
+		"  try { Remove-Item -LiteralPath $p -Force -ErrorAction Stop; break } catch { if (-not (Test-Path -LiteralPath $p)) { break } }\n" +
+		"}\n"
+}
+
+// psEncoded turns a script into the value of PowerShell's -EncodedCommand:
+// base64 of UTF-16LE. Nothing in it needs quoting on a command line.
+func psEncoded(script string) string {
+	u := utf16.Encode([]rune(script))
+	b := make([]byte, 0, len(u)*2)
+	for _, c := range u {
+		b = append(b, byte(c), byte(c>>8))
+	}
+	return base64.StdEncoding.EncodeToString(b)
 }

@@ -2,6 +2,9 @@ package agentd
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -199,146 +202,12 @@ func (l *linuxOS) firewallState(ctx context.Context) fwState {
 			}
 		}
 	}
-	if answered || (!l.h.Has("nft") && !l.h.Has("iptables")) {
+	if answered {
 		return fwState{known: true}
 	}
+	// Nothing that can see the kernel's rules answered (not root, or neither
+	// nft nor iptables is installed): the state is unknown, not "off".
 	return fwState{}
-}
-
-// sshPorts returns the ports the SSH server listens on, or nil when there is
-// no SSH server. When in doubt it includes 22.
-func (l *linuxOS) sshPorts(ctx context.Context) []int {
-	if !l.h.Has("sshd") && !l.h.Exists("/etc/ssh/sshd_config") {
-		return nil
-	}
-	var ports []int
-	if out, err := l.h.Run(ctx, "sshd", "-T"); err == nil {
-		ports = parseSSHPorts(out)
-	}
-	if len(ports) == 0 {
-		conf := l.readTrim("/etc/ssh/sshd_config")
-		for _, f := range l.h.Glob("/etc/ssh/sshd_config.d/*.conf") {
-			conf += "\n" + l.readTrim(f)
-		}
-		ports = parseSSHPorts(conf)
-	}
-	if len(ports) == 0 {
-		ports = []int{22}
-	}
-	return ports
-}
-
-func (l *linuxOS) applyFirewall(ctx context.Context, fw *core.FirewallPolicy) (string, bool) {
-	if !fw.Enabled {
-		return "the policy does not ask for the firewall to be on", true
-	}
-	st := l.firewallState(ctx)
-	if st.enabled {
-		if fw.BlockIncoming {
-			return l.verifyBlockIncoming(ctx, st.backend)
-		}
-		return st.backend + " is on", true
-	}
-	if !l.h.Admin() {
-		if !st.known {
-			return "cannot tell whether a firewall is on: the agent is not running as root", false
-		}
-		return "the firewall is off and the agent is not running as root, so it cannot turn it on", false
-	}
-	const noFrontEnd = "no firewall is on, and neither ufw nor firewalld is installed. Install one (for example `apt install ufw`) and the agent turns it on."
-	if !l.h.Has("ufw") && !(l.h.Has("firewall-offline-cmd") && l.h.Has("systemctl")) {
-		return noFrontEnd, false
-	}
-	// Turning a firewall on must not cut anyone off. SSH always stays
-	// reachable; unless the policy asks to block incoming connections, every
-	// service that is listening right now stays reachable too.
-	keep := map[string]bool{}
-	for _, p := range l.sshPorts(ctx) {
-		keep[fmt.Sprintf("%d/tcp", p)] = true
-	}
-	if !fw.BlockIncoming {
-		out, err := l.h.Run(ctx, "ss", "-H", "-ltnu")
-		if err != nil {
-			return "did not turn the firewall on: could not list the services that are listening (" + err.Error() + "), and turning it on blind could cut them off", false
-		}
-		for _, p := range parseListeningPorts(out) {
-			keep[p] = true
-		}
-	}
-	ports := make([]string, 0, len(keep))
-	for p := range keep {
-		ports = append(ports, p)
-	}
-	sort.Slice(ports, func(i, j int) bool {
-		a, _ := strconv.Atoi(strings.Split(ports[i], "/")[0])
-		b, _ := strconv.Atoi(strings.Split(ports[j], "/")[0])
-		if a != b {
-			return a < b
-		}
-		return ports[i] < ports[j]
-	})
-	kept := "nothing was listening"
-	if len(ports) > 0 {
-		kept = "kept open: " + strings.Join(ports, ", ")
-	}
-	switch {
-	case l.h.Has("ufw"):
-		for _, p := range ports {
-			if out, err := l.h.RunAll(ctx, "ufw", "allow", p, "comment", "Forest: open when the firewall was turned on"); err != nil {
-				return "did not turn ufw on: could not keep " + p + " open: " + lastLine(out, 200), false
-			}
-		}
-		if out, err := l.h.RunAll(ctx, "ufw", "--force", "enable"); err != nil {
-			return "could not turn ufw on: " + lastLine(out, 200), false
-		}
-		if now := l.firewallState(ctx); !now.enabled {
-			return "ufw was asked to turn on but reports that it is off", false
-		}
-		return "turned on ufw (" + kept + ")", true
-	case l.h.Has("firewall-offline-cmd") && l.h.Has("systemctl"):
-		for _, p := range ports {
-			if out, err := l.h.RunAll(ctx, "firewall-offline-cmd", "--add-port="+p); err != nil {
-				return "did not turn firewalld on: could not keep " + p + " open: " + lastLine(out, 200), false
-			}
-		}
-		if out, err := l.h.RunAll(ctx, "systemctl", "enable", "--now", "firewalld.service"); err != nil {
-			return "could not turn firewalld on: " + lastLine(out, 200), false
-		}
-		if now := l.firewallState(ctx); !now.enabled {
-			return "firewalld was started but reports that it is not running", false
-		}
-		return "turned on firewalld (" + kept + ")", true
-	}
-	return noFrontEnd, false
-}
-
-// verifyBlockIncoming checks that an active firewall refuses incoming
-// connections by default. The agent does not rewrite rules somebody else set up.
-func (l *linuxOS) verifyBlockIncoming(ctx context.Context, backend string) (string, bool) {
-	switch backend {
-	case "ufw":
-		out, err := l.h.RunAll(ctx, "ufw", "status", "verbose")
-		if err != nil {
-			return "ufw is on; could not read its default for incoming connections", false
-		}
-		if ufwDeniesIncoming(out) {
-			return "ufw is on and refuses incoming connections by default", true
-		}
-		return "ufw is on but allows incoming connections by default; run `ufw default deny incoming`", false
-	case "firewalld":
-		return "firewalld is on and refuses incoming connections that its zone does not allow", true
-	case "nftables":
-		if out, err := l.h.Run(ctx, "nft", "list", "ruleset"); err == nil && nftInputPolicyDrop(out) {
-			return "nftables is on and drops incoming connections by default", true
-		}
-		return "nftables rules are loaded but incoming connections are accepted by default", false
-	case "iptables":
-		if out, err := l.h.Run(ctx, "iptables", "-S", "INPUT"); err == nil && strings.Contains(out, "-P INPUT DROP") {
-			return "iptables is on and drops incoming connections by default", true
-		}
-		return "iptables rules are loaded but incoming connections are accepted by default", false
-	}
-	return "a firewall is on", true
 }
 
 // ---- automatic updates ----
@@ -347,11 +216,13 @@ type autoUpdateState struct {
 	on        *bool
 	manager   string // apt, dnf, pacman, apk, zypper
 	installed bool   // the tool that installs updates unattended is present
+	why       string // when off: what is missing
 }
 
 const (
 	aptForestConf = "/etc/apt/apt.conf.d/99forest-auto-upgrades"
 	dnfAutoConf   = "/etc/dnf/automatic.conf"
+	aptTimer      = "apt-daily-upgrade.timer"
 )
 
 func (l *linuxOS) packageManager() string {
@@ -381,22 +252,54 @@ func (l *linuxOS) timerEnabled(ctx context.Context, name string) bool {
 	return strings.TrimSpace(out) == "enabled"
 }
 
+func (l *linuxOS) timerActive(ctx context.Context, name string) bool {
+	out, _ := l.h.RunAll(ctx, "systemctl", "is-active", name)
+	return strings.TrimSpace(out) == "active"
+}
+
+// timerRuns reports whether a systemd timer will fire: enabled for the next
+// boot and active now.
+func (l *linuxOS) timerRuns(ctx context.Context, name string) bool {
+	return l.timerEnabled(ctx, name) && l.timerActive(ctx, name)
+}
+
+// autoUpdates is the one place that decides whether updates install by
+// themselves. The inventory and the policy both use it, so they cannot
+// disagree. "On" means the whole chain is in place: the setting, and the
+// scheduler that acts on it.
 func (l *linuxOS) autoUpdates(ctx context.Context) autoUpdateState {
 	st := autoUpdateState{manager: l.packageManager()}
+	off := func(why string) autoUpdateState { st.on, st.why = ptr(false), why; return st }
 	switch st.manager {
 	case "apt":
 		st.installed = l.h.Has("unattended-upgrade") || l.h.Has("unattended-upgrades")
 		if !st.installed {
-			st.on = ptr(false)
-			return st
+			return off("unattended-upgrades is not installed")
 		}
 		out, err := l.h.Run(ctx, "apt-config", "dump")
 		if err != nil {
 			return st
 		}
 		cfg := parseAptConfig(out)
-		on := func(k string) bool { v := cfg[k]; return v != "" && v != "0" }
-		st.on = ptr(on("APT::Periodic::Unattended-Upgrade") && on("APT::Periodic::Update-Package-Lists"))
+		set := func(k string) bool { v := cfg[k]; return v != "" && v != "0" }
+		switch {
+		case cfg["APT::Periodic::Enable"] == "0":
+			return off("APT::Periodic::Enable is 0, which switches off all of apt's periodic work")
+		case !set("APT::Periodic::Update-Package-Lists"):
+			return off("APT::Periodic::Update-Package-Lists is off")
+		case !set("APT::Periodic::Unattended-Upgrade"):
+			return off("APT::Periodic::Unattended-Upgrade is off")
+		}
+		// On systemd the daily upgrade is started by a timer; without it the
+		// settings above do nothing. Elsewhere cron's daily job starts it.
+		if l.h.Has("systemctl") && l.h.Exists("/run/systemd/system") {
+			if !l.timerRuns(ctx, aptTimer) {
+				return off(aptTimer + " is not enabled and running; turn it on with `systemctl enable --now " + aptTimer + "`")
+			}
+		} else if !l.h.Exists("/etc/cron.daily/apt-compat") {
+			return off("nothing starts apt's daily job: there is neither a systemd timer nor /etc/cron.daily/apt-compat")
+		}
+		st.on = ptr(true)
 	case "dnf":
 		if !l.h.Has("systemctl") {
 			return st
@@ -404,12 +307,19 @@ func (l *linuxOS) autoUpdates(ctx context.Context) autoUpdateState {
 		install, plain := l.dnfTimers(ctx)
 		st.installed = install != "" || plain != ""
 		if !st.installed {
-			st.on = ptr(false)
-			return st
+			return off("dnf-automatic is not installed")
 		}
-		applies := iniValue(l.readTrim(dnfAutoConf), "commands", "apply_updates")
-		st.on = ptr((install != "" && l.timerEnabled(ctx, install)) ||
-			(plain != "" && l.timerEnabled(ctx, plain) && isYes(applies)))
+		applies := isYes(iniValue(l.readTrim(dnfAutoConf), "commands", "apply_updates"))
+		switch {
+		case install != "" && l.timerRuns(ctx, install):
+			st.on = ptr(true)
+		case plain != "" && l.timerRuns(ctx, plain) && applies:
+			st.on = ptr(true)
+		case plain != "" && l.timerRuns(ctx, plain):
+			return off("updates are only downloaded: `apply_updates` is not `yes` under [commands] in " + dnfAutoConf)
+		default:
+			return off("the dnf-automatic timer is not enabled and running")
+		}
 	}
 	return st
 }
@@ -447,20 +357,20 @@ func (l *linuxOS) updatesPending(ctx context.Context, manager string) *int {
 			return ptr(countLines(out))
 		}
 	case "pacman":
-		if l.h.Has("checkupdates") { // from pacman-contrib; works on a copy of the database
-			out, err := l.h.Run(ctx, "checkupdates")
-			if err == nil {
-				return ptr(countLines(out))
-			}
-			if exitCode(err) == 2 { // "no updates"
-				return ptr(0)
-			}
+		// -Qu compares what is installed with the package lists already on
+		// disk, without the network. It exits 1 when nothing is newer.
+		out, err := l.h.Run(ctx, "pacman", "-Qu")
+		if err == nil {
+			return ptr(countLines(out))
+		}
+		if exitCode(err) == 1 && strings.TrimSpace(out) == "" {
+			return ptr(0)
 		}
 	}
 	return nil
 }
 
-func (l *linuxOS) applyOSUpdates(ctx context.Context, u *core.OSUpdatePolicy, mem memory) (string, bool) {
+func (l *linuxOS) applyOSUpdates(ctx context.Context, u *core.OSUpdatePolicy, rb *rollback) (string, bool) {
 	if !u.AutoInstall {
 		return "the policy does not ask for automatic updates", true
 	}
@@ -469,22 +379,36 @@ func (l *linuxOS) applyOSUpdates(ctx context.Context, u *core.OSUpdatePolicy, me
 		return "automatic updates are on (" + st.manager + ")", true
 	}
 	root := l.h.Admin()
+	const notRoot = "automatic updates are off and the agent is not running as root, so it cannot turn them on"
 	switch st.manager {
 	case "apt":
 		if !st.installed {
 			return "automatic updates are off: unattended-upgrades is not installed. Install it with `apt install unattended-upgrades` and the agent turns it on.", false
 		}
+		if st.on == nil {
+			return "cannot tell whether automatic updates are on: `apt-config dump` failed", false
+		}
 		if !root {
-			return "automatic updates are off and the agent is not running as root, so it cannot turn them on", false
+			return notRoot + " (" + st.why + ")", false
 		}
 		conf := "// Written by the Forest agent because a policy asks for automatic updates.\n// It is removed when the policy goes away.\n" +
-			"APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n"
-		if err := l.h.WriteFile(aptForestConf, []byte(conf), 0o644); err != nil {
-			return "could not turn automatic updates on: " + err.Error(), false
+			"APT::Periodic::Enable \"1\";\nAPT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n"
+		if l.readTrim(aptForestConf) != strings.TrimSpace(conf) {
+			if err := rb.remember("file", aptForestConf); err != nil {
+				return "automatic updates are off; " + err.Error(), false
+			}
+			if err := l.h.WriteFile(aptForestConf, []byte(conf), 0o644); err != nil {
+				return "could not turn automatic updates on: " + err.Error(), false
+			}
 		}
-		mem["file"] = aptForestConf
-		if now := l.autoUpdates(ctx); now.on == nil || !*now.on {
-			return "wrote " + aptForestConf + " but apt still reports automatic updates as off; another file in /etc/apt/apt.conf.d overrides it", false
+		// Check the result with the same test the inventory uses.
+		now := l.autoUpdates(ctx)
+		if now.on == nil || !*now.on {
+			why := now.why
+			if why == "" {
+				why = "apt could not be asked"
+			}
+			return "wrote " + aptForestConf + ", but automatic updates are still off: " + why + ". The agent changes apt's settings only through that file.", false
 		}
 		return "turned on unattended-upgrades (" + aptForestConf + ")", true
 	case "dnf":
@@ -492,7 +416,7 @@ func (l *linuxOS) applyOSUpdates(ctx context.Context, u *core.OSUpdatePolicy, me
 			return "automatic updates are off: dnf-automatic is not installed. Install it with `dnf install dnf-automatic` and the agent turns it on.", false
 		}
 		if !root {
-			return "automatic updates are off and the agent is not running as root, so it cannot turn them on", false
+			return notRoot + " (" + st.why + ")", false
 		}
 		install, plain := l.dnfTimers(ctx)
 		timer := install
@@ -502,22 +426,86 @@ func (l *linuxOS) applyOSUpdates(ctx context.Context, u *core.OSUpdatePolicy, me
 				if l.h.Exists(dnfAutoConf) {
 					return "automatic updates only download: set `apply_updates = yes` under [commands] in " + dnfAutoConf, false
 				}
+				if err := rb.remember("file", dnfAutoConf); err != nil {
+					return "automatic updates are off; " + err.Error(), false
+				}
 				conf := "# Written by the Forest agent because a policy asks for automatic updates.\n[commands]\napply_updates = yes\n"
 				if err := l.h.WriteFile(dnfAutoConf, []byte(conf), 0o644); err != nil {
 					return "could not turn automatic updates on: " + err.Error(), false
 				}
-				mem["file"] = dnfAutoConf
 			}
+		}
+		// Note how the timer was, so that removing the policy puts back
+		// exactly that and never switches off a timer somebody else enabled.
+		if err := rb.remember("timer", timer); err != nil {
+			return "automatic updates are off; " + err.Error(), false
+		}
+		if err := rb.remember("timer_enabled", yesNo(l.timerEnabled(ctx, timer))); err != nil {
+			return "automatic updates are off; " + err.Error(), false
+		}
+		if err := rb.remember("timer_active", yesNo(l.timerActive(ctx, timer))); err != nil {
+			return "automatic updates are off; " + err.Error(), false
 		}
 		if out, err := l.h.RunAll(ctx, "systemctl", "enable", "--now", timer); err != nil {
 			return "could not turn on " + timer + ": " + lastLine(out, 200), false
 		}
-		mem["timer"] = timer
+		if now := l.autoUpdates(ctx); now.on == nil || !*now.on {
+			return "enabled " + timer + ", but automatic updates are still off: " + now.why, false
+		}
 		return "turned on automatic updates (" + timer + ")", true
 	case "":
 		return "automatic updates: no package manager the agent knows was found", false
 	}
 	return "the agent cannot check or turn on automatic updates with " + st.manager + "; set them up on this computer yourself", false
+}
+
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
+}
+
+// revertOSUpdates removes the file the agent wrote and puts the timer back
+// the way it was found.
+func (l *linuxOS) revertOSUpdates(ctx context.Context, rb *rollback) error {
+	var problems []string
+	if f := rb.get("file"); f == aptForestConf || f == dnfAutoConf {
+		_ = l.h.Remove(f)
+		if l.h.Exists(f) {
+			problems = append(problems, "could not remove "+f)
+		} else {
+			rb.forget("file")
+		}
+	} else if f != "" {
+		rb.forget("file") // not a file the agent writes: nothing to remove
+	}
+	if t := rb.get("timer"); t != "" {
+		// A note from before the agent recorded the timer's state says only
+		// that the agent enabled it.
+		wasEnabled, wasActive := rb.get("timer_enabled") == "yes", rb.get("timer_active") == "yes"
+		if !wasActive {
+			if out, err := l.h.RunAll(ctx, "systemctl", "stop", t); err != nil {
+				problems = append(problems, "could not stop "+t+": "+lastLine(out, 200))
+			}
+		}
+		if !wasEnabled {
+			if out, err := l.h.RunAll(ctx, "systemctl", "disable", t); err != nil {
+				problems = append(problems, "could not disable "+t+": "+lastLine(out, 200))
+			}
+		}
+		if (wasEnabled || !l.timerEnabled(ctx, t)) && (wasActive || !l.timerActive(ctx, t)) {
+			rb.forget("timer", "timer_enabled", "timer_active")
+		} else if len(problems) == 0 {
+			problems = append(problems, t+" is still on")
+		}
+	} else {
+		rb.forget("timer_enabled", "timer_active")
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
 }
 
 // ---- screen lock ----
@@ -560,7 +548,9 @@ func dconfUint(v string) int {
 	return n
 }
 
-func (l *linuxOS) applyScreenLock(ctx context.Context, s *core.ScreenLockPolicy, mem memory) (string, bool) {
+const dconfProfileText = "user-db:user\nsystem-db:local\n"
+
+func (l *linuxOS) applyScreenLock(ctx context.Context, s *core.ScreenLockPolicy, rb *rollback) (string, bool) {
 	if s.MaxIdleMinutes <= 0 {
 		return "the policy sets no idle time", true
 	}
@@ -573,34 +563,83 @@ func (l *linuxOS) applyScreenLock(ctx context.Context, s *core.ScreenLockPolicy,
 	settings := fmt.Sprintf("# Written by the Forest agent because a policy asks for a screen lock.\n[org/gnome/desktop/session]\nidle-delay=uint32 %d\n\n[org/gnome/desktop/screensaver]\nlock-enabled=true\nlock-delay=uint32 %d\n",
 		s.MaxIdleMinutes*60, max(s.GraceSeconds, 0))
 	locks := "/org/gnome/desktop/session/idle-delay\n/org/gnome/desktop/screensaver/lock-enabled\n/org/gnome/desktop/screensaver/lock-delay\n"
-	if l.readTrim(dconfSettings) == strings.TrimSpace(settings) && l.readTrim(dconfLocks) == strings.TrimSpace(locks) {
+	// The files alone change nothing: GNOME reads the compiled database, and
+	// only when the profile includes it. "In place" means all three.
+	sum := sha256.Sum256([]byte(settings + "\x00" + locks))
+	compiled := hex.EncodeToString(sum[:8])
+	filesMatch := l.readTrim(dconfSettings) == strings.TrimSpace(settings) && l.readTrim(dconfLocks) == strings.TrimSpace(locks)
+	profile := l.readTrim(dconfProfile)
+	profileOK := strings.Contains(profile, "system-db:local")
+	if filesMatch && profileOK && rb.get("compiled") == compiled && l.h.Exists("/etc/dconf/db/local") {
 		return fmt.Sprintf("GNOME locks the screen after %d idle minutes", s.MaxIdleMinutes), true
 	}
 	if !l.h.Admin() {
 		return "the screen lock is not set and the agent is not running as root, so it cannot set it", false
 	}
-	profile := l.readTrim(dconfProfile)
 	switch {
 	case profile == "":
-		if err := l.h.WriteFile(dconfProfile, []byte("user-db:user\nsystem-db:local\n"), 0o644); err != nil {
+		if err := rb.remember("profile", dconfProfile); err != nil {
+			return "the screen lock is not set; " + err.Error(), false
+		}
+		if err := l.h.WriteFile(dconfProfile, []byte(dconfProfileText), 0o644); err != nil {
 			return "could not set the screen lock: " + err.Error(), false
 		}
-		mem["profile"] = dconfProfile
-	case !strings.Contains(profile, "system-db:local"):
+	case !profileOK:
 		return "could not set the screen lock: " + dconfProfile + " does not include `system-db:local`; add that line and the agent applies the setting", false
 	}
+	if err := rb.remember("settings", dconfSettings); err != nil {
+		return "the screen lock is not set; " + err.Error(), false
+	}
+	if err := rb.remember("locks", dconfLocks); err != nil {
+		return "the screen lock is not set; " + err.Error(), false
+	}
+	rb.forget("compiled") // the database is about to be out of date
 	if err := l.h.WriteFile(dconfSettings, []byte(settings), 0o644); err != nil {
 		return "could not set the screen lock: " + err.Error(), false
 	}
-	mem["settings"] = dconfSettings
 	if err := l.h.WriteFile(dconfLocks, []byte(locks), 0o644); err != nil {
 		return "could not set the screen lock: " + err.Error(), false
 	}
-	mem["locks"] = dconfLocks
 	if out, err := l.h.RunAll(ctx, "dconf", "update"); err != nil {
-		return "wrote the screen lock settings but `dconf update` failed: " + lastLine(out, 200), false
+		return "wrote the screen lock settings but `dconf update` failed, so they are not in force yet: " + lastLine(out, 200) + ". The agent tries again at the next pass.", false
+	}
+	rb.mem["compiled"] = compiled
+	if err := rb.persist(); err != nil {
+		return "set the screen lock, but could not record that: " + err.Error(), false
 	}
 	return fmt.Sprintf("set GNOME to lock the screen after %d idle minutes (applies at the next sign-in at the latest)", s.MaxIdleMinutes), true
+}
+
+// revertScreenLock removes the agent's dconf files, rebuilds the database
+// without them, and removes the profile if the agent created it and nobody
+// changed it since.
+func (l *linuxOS) revertScreenLock(ctx context.Context, rb *rollback) error {
+	if rb.has("settings") || rb.has("locks") {
+		_ = l.h.Remove(dconfSettings)
+		_ = l.h.Remove(dconfLocks)
+		if l.h.Exists(dconfSettings) || l.h.Exists(dconfLocks) {
+			return errors.New("could not remove the agent's files in /etc/dconf/db/local.d")
+		}
+		if l.h.Has("dconf") {
+			if out, err := l.h.RunAll(ctx, "dconf", "update"); err != nil {
+				return fmt.Errorf("removed the screen lock files, but `dconf update` failed, so the lock is still in force: %s", lastLine(out, 200))
+			}
+		}
+		rb.forget("settings", "locks", "compiled")
+	} else {
+		rb.forget("compiled")
+	}
+	if rb.has("profile") {
+		// Only the profile exactly as the agent wrote it is removed.
+		if l.readTrim(dconfProfile) == strings.TrimSpace(dconfProfileText) {
+			_ = l.h.Remove(dconfProfile)
+			if l.h.Exists(dconfProfile) {
+				return errors.New("could not remove " + dconfProfile)
+			}
+		}
+		rb.forget("profile")
+	}
+	return nil
 }
 
 // ---- verification-only settings ----
@@ -680,14 +719,14 @@ func (l *linuxOS) applyPasscode(ctx context.Context, p *core.PasscodePolicy) (st
 
 // ---- policy entry points ----
 
-func (l *linuxOS) Apply(ctx context.Context, key string, spec *core.PolicySpec, mem memory) (string, bool) {
+func (l *linuxOS) Apply(ctx context.Context, key string, spec *core.PolicySpec, rb *rollback) (string, bool) {
 	switch key {
 	case setFirewall:
 		return l.applyFirewall(ctx, spec.Firewall)
 	case setOSUpdates:
-		return l.applyOSUpdates(ctx, spec.OSUpdates, mem)
+		return l.applyOSUpdates(ctx, spec.OSUpdates, rb)
 	case setScreenLock:
-		return l.applyScreenLock(ctx, spec.ScreenLock, mem)
+		return l.applyScreenLock(ctx, spec.ScreenLock, rb)
 	case setDiskEncryption:
 		return l.applyDiskEncryption(ctx, spec.DiskEncryption)
 	case setPasscode:
@@ -696,25 +735,18 @@ func (l *linuxOS) Apply(ctx context.Context, key string, spec *core.PolicySpec, 
 	return "the agent does not handle this setting on Linux", false
 }
 
-// Revert removes the files the agent wrote and turns off timers it turned on.
-// A firewall the agent turned on stays on: the agent never lowers protection.
-func (l *linuxOS) Revert(ctx context.Context, key string, mem memory) {
+// Revert removes the files the agent wrote and puts timers back the way it
+// found them. A firewall the agent turned on stays on: the agent never lowers
+// protection when a policy goes away.
+func (l *linuxOS) Revert(ctx context.Context, key string, rb *rollback) error {
 	switch key {
 	case setOSUpdates:
-		if f := mem["file"]; f == aptForestConf || f == dnfAutoConf {
-			_ = l.h.Remove(f)
-		}
-		if t := mem["timer"]; t != "" {
-			_, _ = l.h.RunAll(ctx, "systemctl", "disable", "--now", t)
-		}
+		return l.revertOSUpdates(ctx, rb)
 	case setScreenLock:
-		if mem["settings"] == "" {
-			return
-		}
-		_ = l.h.Remove(dconfSettings)
-		_ = l.h.Remove(dconfLocks)
-		_, _ = l.h.RunAll(ctx, "dconf", "update")
+		return l.revertScreenLock(ctx, rb)
 	}
+	rb.forget(keysOf(rb.mem)...) // nothing the agent changes for this setting
+	return nil
 }
 
 // ---- commands ----
@@ -742,33 +774,38 @@ func (l *linuxOS) Power(ctx context.Context, restart bool) (string, error) {
 	return "the computer will " + word + " in one minute", nil
 }
 
-func (l *linuxOS) sessions(ctx context.Context) []loginSession {
+func (l *linuxOS) sessions(ctx context.Context) ([]loginSession, error) {
 	out, err := l.h.Run(ctx, "loginctl", "list-sessions", "--no-legend", "--no-pager")
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("could not list the signed-in sessions: %w", err)
 	}
-	return parseLoginctlSessions(out)
+	return parseLoginctlSessions(out), nil
 }
 
 func (l *linuxOS) Lock(ctx context.Context) (string, error) {
 	if !l.h.Has("loginctl") {
 		return "", fmt.Errorf("this computer has no systemd-logind, which is the only reliable way the agent has to lock a session on Linux")
 	}
-	if len(l.sessions(ctx)) == 0 {
+	sessions, err := l.sessions(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(sessions) == 0 {
 		return "nobody is signed in, so there is nothing to lock", nil
 	}
 	if out, err := l.h.RunAll(ctx, "loginctl", "lock-sessions"); err != nil {
 		return "", fmt.Errorf("could not lock the sessions: %s", lastLine(out, 200))
 	}
-	return "asked every signed-in session to lock. GNOME, KDE and most desktops lock at once; text consoles and SSH sessions are not affected.", nil
+	return "asked every signed-in session to lock. GNOME, KDE and most desktops lock at once; text consoles and SSH sessions do not lock.", nil
 }
 
 func (l *linuxOS) Message(ctx context.Context, text string) (string, error) {
 	const title = "Message from your administrator"
 	shown := 0
-	if l.h.Has("notify-send") && l.h.Has("runuser") {
+	if l.h.Has("notify-send") && l.h.Has("runuser") && l.h.Has("loginctl") {
 		done := map[string]bool{}
-		for _, s := range l.sessions(ctx) {
+		sessions, _ := l.sessions(ctx) // if they cannot be listed, wall below still reaches terminals
+		for _, s := range sessions {
 			bus := fmt.Sprintf("/run/user/%d/bus", s.uid)
 			if s.uid < 1000 || done[s.user] || !l.h.Exists(bus) {
 				continue
@@ -795,37 +832,51 @@ func (l *linuxOS) Message(ctx context.Context, text string) (string, error) {
 
 // ---- software ----
 
-func (l *linuxOS) Software(ctx context.Context) []core.Software {
+// Software lists the packages of every package source on the computer. If a
+// source that is present cannot be read, the whole list is an error: a list
+// with one source missing would look as if those packages had been removed.
+func (l *linuxOS) Software(ctx context.Context) ([]core.Software, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	var out []core.Software
-	if l.h.Has("dpkg-query") {
-		if s, err := l.h.Run(ctx, "dpkg-query", "-W", "-f", `${Package}\t${Version}\t${db:Status-Abbrev}\t${Maintainer}\n`); err == nil {
-			out = append(out, parseDpkg(s)...)
+	out := []core.Software{}
+	sources := 0
+	query := func(parse func(string) []core.Software, name string, args ...string) error {
+		if !l.h.Has(name) {
+			return nil
 		}
-	}
-	if l.h.Has("rpm") {
-		if s, err := l.h.Run(ctx, "rpm", "-qa", "--qf", `%{NAME}\t%{VERSION}-%{RELEASE}\t%{VENDOR}\n`); err == nil {
-			out = append(out, parseRPM(s)...)
+		s, err := l.h.Run(ctx, name, args...)
+		if err != nil {
+			return fmt.Errorf("%s could not list its packages: %w", name, err)
 		}
+		sources++
+		out = append(out, parse(s)...)
+		return nil
 	}
-	if l.h.Has("pacman") {
-		if s, err := l.h.Run(ctx, "pacman", "-Q"); err == nil {
-			out = append(out, parsePacman(s)...)
+	if err := query(parseDpkg, "dpkg-query", "-W", "-f", `${Package}\t${Version}\t${db:Status-Abbrev}\t${Maintainer}\n`); err != nil {
+		return nil, err
+	}
+	if err := query(parseRPM, "rpm", "-qa", "--qf", `%{NAME}\t%{VERSION}-%{RELEASE}\t%{VENDOR}\n`); err != nil {
+		return nil, err
+	}
+	if err := query(parsePacman, "pacman", "-Q"); err != nil {
+		return nil, err
+	}
+	if l.h.Exists("/lib/apk/db/installed") {
+		b, err := l.h.ReadFile("/lib/apk/db/installed")
+		if err != nil {
+			return nil, fmt.Errorf("the apk database could not be read: %w", err)
 		}
-	}
-	if b, err := l.h.ReadFile("/lib/apk/db/installed"); err == nil {
+		sources++
 		out = append(out, parseApkDB(string(b))...)
 	}
-	if l.h.Has("snap") {
-		if s, err := l.h.Run(ctx, "snap", "list"); err == nil {
-			out = append(out, parseSnap(s)...)
-		}
+	if err := query(parseSnap, "snap", "list"); err != nil {
+		return nil, err
 	}
-	if l.h.Has("flatpak") {
-		if s, err := l.h.Run(ctx, "flatpak", "list", "--app", "--columns=application,name,version,origin"); err == nil {
-			out = append(out, parseFlatpak(s)...)
-		}
+	if err := query(parseFlatpak, "flatpak", "list", "--app", "--columns=application,name,version,origin"); err != nil {
+		return nil, err
 	}
-	return out
+	if sources == 0 {
+		return nil, errors.New("no package manager the agent knows was found")
+	}
+	return out, nil
 }

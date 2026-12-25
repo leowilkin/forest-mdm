@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"forestmdm/internal/agentd/wire"
 )
 
 // Layout says where the agent lives on this operating system.
@@ -25,7 +27,7 @@ func DefaultLayout(goos string) Layout {
 	case "darwin":
 		// Not /usr/local/bin: Homebrew hands that directory to a normal
 		// user on many Macs, and the service runs this file as root.
-		return Layout{Bin: "/Library/PrivilegedHelperTools/forest-agent", Link: "/usr/local/bin/forest-agent",
+		return Layout{Bin: wire.MacBin, Link: "/usr/local/bin/forest-agent",
 			StateDir: "/Library/Application Support/ForestAgent", LogFile: "/Library/Logs/ForestAgent/agent.log"}
 	case "windows":
 		pf, pd := os.Getenv("ProgramFiles"), os.Getenv("ProgramData")
@@ -40,7 +42,7 @@ func DefaultLayout(goos string) Layout {
 	}
 	// /usr/local/bin is writable by a group on some distributions, so the
 	// program the service runs as root lives in /opt and is only linked there.
-	return Layout{Bin: "/opt/forest-agent/forest-agent", Link: "/usr/local/bin/forest-agent", StateDir: "/var/lib/forest-agent"}
+	return Layout{Bin: wire.LinuxBin, Link: "/usr/local/bin/forest-agent", StateDir: "/var/lib/forest-agent"}
 }
 
 // State is the agent's enrollment. The install id and the secret are kept

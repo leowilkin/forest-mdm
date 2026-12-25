@@ -49,8 +49,11 @@ type timings struct {
 }
 
 func defaultTimings() timings {
+	// "Not enrolled" is believed after five answers spread over ten minutes:
+	// long enough for a server that is being restored or pointed at the wrong
+	// database for a moment to come back, without the agent undoing anything.
 	return timings{wait: 45 * time.Second, factsEvery: 4 * time.Hour, verifyEvery: time.Hour, tick: time.Minute,
-		backoffBase: 2 * time.Second, backoffMax: 5 * time.Minute, unenrollConfirm: 3, unenrollGap: 20 * time.Second}
+		backoffBase: 2 * time.Second, backoffMax: 5 * time.Minute, unenrollConfirm: 5, unenrollGap: 150 * time.Second}
 }
 
 // Agent is the service loop: it checks in, reports inventory, runs commands
@@ -96,7 +99,7 @@ type job struct {
 // outbox is what waits to be sent with the next check-in.
 type outbox struct {
 	facts        *core.Facts
-	software     []core.Software
+	software     *[]core.Software // nil: nothing to send; empty: "no software"
 	softwareHash string
 	results      []wire.CommandResult
 	policies     map[string]wire.PolicyReport
@@ -159,9 +162,10 @@ func (a *Agent) Run(ctx context.Context) error {
 	final, pending := a.final, !a.out.empty()
 	a.mu.Unlock()
 	if final == nil && pending {
-		// Stopping: hand over results that are ready, briefly.
+		// Stopping: hand over results that are ready, briefly, and ask for
+		// nothing in return. Nobody is left to carry out a command.
 		fctx, fcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, _ = a.checkin(fctx, 0)
+		_, _ = a.checkin(fctx, 0, true)
 		fcancel()
 	}
 	a.saveStatus(true)
@@ -211,7 +215,7 @@ func (a *Agent) poll(ctx context.Context) {
 	failures, quick, refused := 0, 0, 0
 	for ctx.Err() == nil {
 		start := time.Now()
-		resp, err := a.checkin(ctx, int(t.wait/time.Second))
+		resp, err := a.checkin(ctx, int(t.wait/time.Second), false)
 		if ctx.Err() != nil {
 			return
 		}
@@ -262,13 +266,19 @@ func (a *Agent) poll(ctx context.Context) {
 	}
 }
 
-// checkin sends what is waiting and handles the answer.
-func (a *Agent) checkin(ctx context.Context, waitSeconds int) (*wire.CheckinResponse, error) {
+// checkin sends what is waiting and handles the answer. Reports leave the
+// outbox only when the server answered that it has stored them. reportsOnly
+// asks the server to hand out no work.
+func (a *Agent) checkin(ctx context.Context, waitSeconds int, reportsOnly bool) (*wire.CheckinResponse, error) {
 	a.mu.Lock()
 	sent := a.out
 	a.out = outbox{}
-	req := wire.CheckinRequest{Facts: sent.facts, Software: sent.software, Results: sent.results,
-		PolicyHash: a.policyHash, WaitSeconds: waitSeconds}
+	var software []core.Software // stays nil, and is sent as null, when there is no list to send
+	if sent.software != nil {
+		software = append([]core.Software{}, *sent.software...)
+	}
+	req := wire.CheckinRequest{Facts: sent.facts, Software: software, Results: sent.results,
+		PolicyHash: a.policyHash, WaitSeconds: waitSeconds, ReportsOnly: reportsOnly}
 	for _, p := range sent.policies {
 		req.Policies = append(req.Policies, p)
 	}
@@ -376,7 +386,7 @@ func (a *Agent) reporter(ctx context.Context) {
 			if empty {
 				break
 			}
-			if _, err := a.checkin(ctx, 0); err == nil || isUnenrolled(err) {
+			if _, err := a.checkin(ctx, 0, false); err == nil || isUnenrolled(err) {
 				break
 			}
 			// Still failing after three tries: the long poll carries it later.
@@ -449,18 +459,31 @@ func (a *Agent) inventory(ctx context.Context, forceSoftware bool) {
 	defer cancel()
 	started := time.Now()
 	facts := safely(a.log, "facts", core.Facts{}, func() core.Facts { return collectFacts(ctx, a.plat) })
-	sw := normalizeSoftware(safely(a.log, "software", nil, func() []core.Software { return a.plat.Software(ctx) }))
+	type swResult struct {
+		list []core.Software
+		err  error
+	}
+	got := safely(a.log, "software", swResult{err: errors.New("the collector failed")}, func() swResult {
+		list, err := a.plat.Software(ctx)
+		return swResult{list, err}
+	})
 	if ctx.Err() != nil {
 		return
 	}
+	// A list that could not be collected is not sent: the server keeps what
+	// it has. A list that was collected and is empty is sent, and clears it.
+	sw := normalizeSoftware(got.list)
 	hash := softwareHash(sw)
 	a.mu.Lock()
 	a.out.facts = &facts
-	sendSW := len(sw) > 0 && (forceSoftware || hash != a.softwareSent)
+	sendSW := got.err == nil && (forceSoftware || hash != a.softwareSent)
 	if sendSW {
-		a.out.software, a.out.softwareHash = sw, hash
+		a.out.software, a.out.softwareHash = &sw, hash
 	}
 	a.mu.Unlock()
+	if got.err != nil {
+		a.log.Warn("the software list could not be collected; the server keeps the last one", "err", got.err)
+	}
 	a.log.Debug("inventory collected", "took", time.Since(started).Round(time.Millisecond), "software", len(sw), "software_sent", sendSW)
 	a.signal(a.flush)
 }
@@ -486,8 +509,11 @@ func safely[T any](log *slog.Logger, what string, zero T, f func() T) (out T) {
 func (a *Agent) serverUnenrolled(ctx context.Context) {
 	a.log.Warn("the server says this computer is no longer enrolled; the agent stops working until it is enrolled again")
 	a.work.Lock()
-	a.removePolicies(ctx)
+	left := a.removePolicies(ctx)
 	a.work.Unlock()
+	for _, l := range left {
+		a.log.Error("a setting could not be put back; the agent keeps what it remembers and tries again", "setting", l)
+	}
 	a.st.Unenrolled = true
 	if err := saveState(a.dir, a.st); err != nil {
 		a.log.Error("cannot save the enrollment state", "err", err)

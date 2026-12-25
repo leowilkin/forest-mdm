@@ -72,29 +72,49 @@ func scriptHash(s core.PolicyScript) string {
 	return hex.EncodeToString(h[:])
 }
 
-func scriptKey(policyID string, index int, s core.PolicyScript) string {
-	name := s.Name
-	if name == "" {
-		name = fmt.Sprintf("#%d", index+1)
+// scriptKeys names the scripts of one policy for the run records: the
+// policy and the script's name, or its position when it has none. Two scripts
+// that share a name get different keys, so neither wipes the other's record.
+func scriptKeys(policyID string, scripts []core.PolicyScript) []string {
+	used := map[string]bool{}
+	keys := make([]string, len(scripts))
+	for i, s := range scripts {
+		name := s.Name
+		if name == "" {
+			name = fmt.Sprintf("#%d", i+1)
+		}
+		key := name
+		for n := 2; used[key]; n++ {
+			key = fmt.Sprintf("%s (%d)", name, n)
+		}
+		used[key] = true
+		keys[i] = policyID + "/" + key
 	}
-	return policyID + "/" + name
+	return keys
 }
 
 func scriptForPlatform(s core.PolicyScript, p core.Platform) bool {
 	return len(s.Platforms) == 0 || slices.Contains(s.Platforms, p)
 }
 
-// scriptDue reports whether a policy script has to run now: its content
-// changed (or it never ran), its interval has passed, or its last run failed
-// and it has attempts left.
+// scriptDue reports whether a policy script has to run now.
+//
+// A script runs when its text or interpreter changed, or it never ran. A
+// script with an interval runs again every interval, whether its last run
+// failed or not: that is what the administrator asked for, and a script that
+// checks something is expected to fail until the thing is fixed. A script
+// that failed is also tried again after scriptRetryAfter, at most
+// scriptMaxAttempts times in a row; after that a script without an interval
+// waits for its text to change.
 func scriptDue(s core.PolicyScript, rec *scriptRecord, now time.Time) bool {
 	if rec == nil || rec.Hash != scriptHash(s) {
 		return true
 	}
-	if !rec.OK && rec.Attempts < scriptMaxAttempts && now.Sub(rec.RanAt) >= scriptRetryAfter {
+	since := now.Sub(rec.RanAt)
+	if s.IntervalMinutes > 0 && since >= time.Duration(s.IntervalMinutes)*time.Minute {
 		return true
 	}
-	return s.IntervalMinutes > 0 && now.Sub(rec.RanAt) >= time.Duration(s.IntervalMinutes)*time.Minute
+	return !rec.OK && rec.Attempts < scriptMaxAttempts && since >= scriptRetryAfter
 }
 
 // anyScriptDue reports whether some script of the stored policies has to run.
@@ -103,13 +123,58 @@ func (ps *policyStore) anyScriptDue(p core.Platform, now time.Time) bool {
 		if !slices.Contains(pol.Settings, setScripts) {
 			continue
 		}
+		keys := scriptKeys(pol.ID, pol.Spec.Scripts)
 		for i, s := range pol.Spec.Scripts {
-			if scriptForPlatform(s, p) && scriptDue(s, ps.Scripts[scriptKey(pol.ID, i, s)], now) {
+			if scriptForPlatform(s, p) && scriptDue(s, ps.Scripts[keys[i]], now) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// rollbackFor is the memory of one setting, wired to the policy file: a note
+// is on disk before the platform makes the change the note describes.
+func (ps *policyStore) rollbackFor(key string) *rollback {
+	mem := ps.Memory[key]
+	if mem == nil {
+		mem = memory{}
+	}
+	return &rollback{mem: mem, save: func() error {
+		if len(mem) > 0 {
+			ps.Memory[key] = mem
+		} else {
+			delete(ps.Memory, key)
+		}
+		return ps.save()
+	}}
+}
+
+// revertSetting puts one setting back. The memory of whatever could not be
+// put back stays in the policy file, and the error says what that is.
+func (a *Agent) revertSetting(ctx context.Context, ps *policyStore, key string) (err error) {
+	rb := ps.rollbackFor(key)
+	defer func() {
+		if r := recover(); r != nil {
+			a.log.Error("undoing a policy setting failed unexpectedly", "setting", key, "panic", r)
+			err = fmt.Errorf("the agent hit an internal error: %v", r)
+		}
+		if len(rb.mem) == 0 {
+			delete(ps.Memory, key)
+		}
+		if serr := ps.save(); serr != nil && err == nil && len(rb.mem) > 0 {
+			err = serr
+		}
+	}()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	if err := a.plat.Revert(ctx, key, rb); err != nil {
+		return err
+	}
+	if len(rb.mem) > 0 {
+		return fmt.Errorf("not everything could be put back")
+	}
+	return nil
 }
 
 // applyPolicies brings the computer in line with the desired policies and
@@ -137,7 +202,13 @@ func (a *Agent) applyPolicies(ctx context.Context, newSet *[]wire.Policy, hash s
 	}
 	reports, settingsChanged := a.enforce(ctx, ps, now)
 	if ctx.Err() != nil {
-		return // stopping: do not record half a pass
+		// Stopping in the middle of a pass. What was changed and which
+		// scripts ran is already on disk; the outcome is not reported, so the
+		// next start does the pass again.
+		if err := ps.save(); err != nil {
+			a.log.Error("cannot save the policy state", "err", err)
+		}
+		return
 	}
 	ps.verifiedAt = now
 	var send []wire.PolicyReport
@@ -175,14 +246,21 @@ func (a *Agent) enforce(ctx context.Context, ps *policyStore, now time.Time) (re
 			}
 		}
 	}
-	// Settings no policy asks for any more are put back.
-	for key, mem := range ps.Memory {
+	// Settings no policy asks for any more are put back. What cannot be put
+	// back now is kept and tried again on every later pass.
+	var unwanted []string
+	for key := range ps.Memory {
 		if _, wanted := owner[key]; !wanted {
-			a.log.Info("policy setting removed; undoing what is safe to undo", "setting", key)
-			a.plat.Revert(ctx, key, mem)
-			delete(ps.Memory, key)
-			settingsChanged = true
+			unwanted = append(unwanted, key)
 		}
+	}
+	sort.Strings(unwanted)
+	for _, key := range unwanted {
+		a.log.Info("policy setting removed; undoing what is safe to undo", "setting", key)
+		if err := a.revertSetting(ctx, ps, key); err != nil {
+			a.log.Error("could not put a setting back; it will be tried again", "setting", key, "err", err, "kept", describeMemory(ps.Memory[key]))
+		}
+		settingsChanged = true
 	}
 	type outcome struct {
 		detail string
@@ -191,18 +269,13 @@ func (a *Agent) enforce(ctx context.Context, ps *policyStore, now time.Time) (re
 	results := map[string]outcome{}
 	for _, key := range handled {
 		i, wanted := owner[key]
-		if !wanted {
+		if !wanted || ctx.Err() != nil {
 			continue
 		}
-		mem := ps.Memory[key]
-		if mem == nil {
-			mem = memory{}
-		}
-		detail, ok := a.applySetting(ctx, key, &ps.Policies[i].Spec, mem)
-		if len(mem) > 0 {
-			ps.Memory[key] = mem
-		} else {
-			delete(ps.Memory, key)
+		rb := ps.rollbackFor(key)
+		detail, ok := a.applySetting(ctx, key, &ps.Policies[i].Spec, rb)
+		if err := rb.save(); err != nil {
+			a.log.Error("cannot save the policy state", "err", err)
 		}
 		results[key] = outcome{detail, ok}
 		settingsChanged = true
@@ -212,6 +285,7 @@ func (a *Agent) enforce(ctx context.Context, ps *policyStore, now time.Time) (re
 	for i, p := range ps.Policies {
 		ok := true
 		var parts []string
+		keys := scriptKeys(p.ID, p.Spec.Scripts)
 		for _, key := range p.Settings {
 			switch {
 			case key == setScripts:
@@ -219,22 +293,32 @@ func (a *Agent) enforce(ctx context.Context, ps *policyStore, now time.Time) (re
 					if !scriptForPlatform(s, a.plat.OS()) {
 						continue
 					}
-					k := scriptKey(p.ID, n, s)
+					k := keys[n]
 					liveScripts[k] = true
 					rec := ps.Scripts[k]
 					if scriptDue(s, rec, now) && ctx.Err() == nil {
 						next := a.runPolicyScript(ctx, p, s)
+						if ctx.Err() != nil {
+							break // cut short by the agent stopping: not a run to remember
+						}
 						if !next.OK {
 							next.Attempts = 1
 							if rec != nil && rec.Hash == next.Hash && !rec.OK {
 								next.Attempts = rec.Attempts + 1
 							}
-							if next.Attempts >= scriptMaxAttempts && s.IntervalMinutes == 0 {
+							switch {
+							case s.IntervalMinutes > 0:
+								next.Detail += fmt.Sprintf(" (it runs again every %d minutes)", s.IntervalMinutes)
+							case next.Attempts >= scriptMaxAttempts:
 								next.Detail += fmt.Sprintf(" (failed %d times; it runs again when its text changes)", next.Attempts)
 							}
 						}
 						rec = next
 						ps.Scripts[k] = rec
+						// A script that ran is on record before the next one starts.
+						if err := ps.save(); err != nil {
+							a.log.Error("cannot save the policy state", "err", err)
+						}
 					}
 					if rec == nil {
 						continue
@@ -263,9 +347,11 @@ func (a *Agent) enforce(ctx context.Context, ps *policyStore, now time.Time) (re
 		}
 		reports = append(reports, wire.PolicyReport{ID: p.ID, Version: p.Version, OK: ok, Detail: detail})
 	}
-	for k := range ps.Scripts {
-		if !liveScripts[k] {
-			delete(ps.Scripts, k)
+	if ctx.Err() == nil {
+		for k := range ps.Scripts {
+			if !liveScripts[k] {
+				delete(ps.Scripts, k)
+			}
 		}
 	}
 	return reports, settingsChanged
@@ -274,7 +360,7 @@ func (a *Agent) enforce(ctx context.Context, ps *policyStore, now time.Time) (re
 func quote(s string) string { return `"` + s + `"` }
 
 // applySetting calls the platform and keeps a surprise there from stopping the pass.
-func (a *Agent) applySetting(ctx context.Context, key string, spec *core.PolicySpec, mem memory) (detail string, ok bool) {
+func (a *Agent) applySetting(ctx context.Context, key string, spec *core.PolicySpec, rb *rollback) (detail string, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			a.log.Error("policy setting failed unexpectedly", "setting", key, "panic", r)
@@ -283,7 +369,7 @@ func (a *Agent) applySetting(ctx context.Context, key string, spec *core.PolicyS
 	}()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	return a.plat.Apply(ctx, key, spec, mem)
+	return a.plat.Apply(ctx, key, spec, rb)
 }
 
 func (a *Agent) runPolicyScript(ctx context.Context, p wire.Policy, s core.PolicyScript) *scriptRecord {
@@ -309,19 +395,53 @@ func (a *Agent) runPolicyScript(ctx context.Context, p wire.Policy, s core.Polic
 }
 
 // removePolicies undoes every setting the agent put in place, as far as that
-// is safe, and forgets the policies. The caller holds a.work.
-func (a *Agent) removePolicies(ctx context.Context) {
-	ps := a.pol
-	for key, mem := range ps.Memory {
-		func() {
-			defer func() { _ = recover() }()
-			a.plat.Revert(ctx, key, mem)
-		}()
-	}
-	ps.Policies, ps.Hash = nil, ""
-	ps.Scripts, ps.Memory, ps.Reports = map[string]*scriptRecord{}, map[string]memory{}, map[string]wire.PolicyReport{}
-	_ = ps.save()
+// is safe, and forgets the policies. It returns one line per setting that
+// could not be put back; the memory of those stays in the policy file, so a
+// later pass, `forest-agent uninstall` or a new enrollment can try again.
+// The caller holds a.work.
+func (a *Agent) removePolicies(ctx context.Context) (left []string) {
+	left = undoSettings(ctx, a, a.pol)
 	a.mu.Lock()
 	a.policyHash = ""
 	a.mu.Unlock()
+	return left
+}
+
+func undoSettings(ctx context.Context, a *Agent, ps *policyStore) (left []string) {
+	keys := make([]string, 0, len(ps.Memory))
+	for key := range ps.Memory {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if err := a.revertSetting(ctx, ps, key); err != nil {
+			line := fmt.Sprintf("%s: %v (%s)", key, err, describeMemory(ps.Memory[key]))
+			a.log.Error("could not put a setting back", "setting", key, "err", err, "kept", describeMemory(ps.Memory[key]))
+			left = append(left, line)
+		}
+	}
+	ps.Policies, ps.Hash = nil, ""
+	ps.Scripts, ps.Reports = map[string]*scriptRecord{}, map[string]wire.PolicyReport{}
+	if err := ps.save(); err != nil {
+		a.log.Error("cannot save the policy state", "err", err)
+	}
+	return left
+}
+
+// describeMemory says what the agent still remembers about a setting, in
+// words a person can act on.
+func describeMemory(mem memory) string {
+	if len(mem) == 0 {
+		return "nothing left to put back"
+	}
+	keys := make([]string, 0, len(mem))
+	for k := range mem {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+" was "+quote(mem[k]))
+	}
+	return "before the agent changed it: " + strings.Join(parts, ", ")
 }

@@ -86,24 +86,40 @@ func (a *Agent) runCommand(ctx context.Context, c wire.Command) (res wire.Comman
 	return failed("this version of the agent (%s) does not know the command %q", Version, c.Type)
 }
 
-// unenroll removes management from this computer: it tells the server first,
-// then undoes its settings, deletes its state and removes its service. The
-// program file itself stays; `forest-agent uninstall` removes that too.
+// unenroll removes management from this computer: it undoes its settings,
+// tells the server what it did, then deletes its enrollment and removes its
+// service. The program file itself stays; `forest-agent uninstall` removes
+// that too.
+//
+// The settings are undone first so that the answer can say what really
+// happened. If something could not be put back, the answer names it, and the
+// agent keeps its memory of that setting on disk: installing the agent again
+// or running `forest-agent uninstall` tries once more.
 func (a *Agent) unenroll(ctx context.Context, c wire.Command) {
 	a.log.Info("unenroll command received; removing management from this computer")
 	a.mu.Lock()
 	a.leaving = true
-	done := "the agent removed its settings and its enrollment from this computer"
+	a.mu.Unlock()
+	a.work.Lock()
+	left := a.removePolicies(context.WithoutCancel(ctx))
+	a.work.Unlock()
+
+	done := "the agent put back the settings it had changed and removed its enrollment from this computer"
 	if a.o.OnUnenroll != nil {
-		done = "the agent removed its settings, its enrollment and its service from this computer"
+		done = "the agent put back the settings it had changed and removed its enrollment and its service from this computer"
 	}
+	if len(left) > 0 {
+		done = "the agent removed its enrollment from this computer, but could not put back every setting it had changed. Still as the agent set it: " +
+			strings.Join(left, "; ") + ". Put these back by hand, or run `forest-agent uninstall` on the computer to try again."
+	}
+	a.mu.Lock()
 	a.out.results = append(a.out.results, wire.CommandResult{ID: c.ID, OK: true, Output: done})
 	a.mu.Unlock()
-	// Report before going away. Nothing is removed until the server has the
-	// answer: it then no longer knows this agent's credentials.
+	// Nothing of the enrollment is removed until the server has the answer:
+	// after that it no longer knows this agent's credentials.
 	confirmed := 0
 	for attempt := 1; ctx.Err() == nil; attempt++ {
-		_, err := a.checkin(ctx, 0)
+		_, err := a.checkin(ctx, 0, true)
 		if isUnenrolled(err) {
 			break
 		}
@@ -120,16 +136,19 @@ func (a *Agent) unenroll(ctx context.Context, c wire.Command) {
 		sleep(ctx, backoff(attempt, a.o.t.backoffBase, a.o.t.backoffMax))
 	}
 	if ctx.Err() != nil {
-		return // stopped before the server knew: stay enrolled, the command is still open
+		// Stopped before the server knew: the computer stays enrolled and the
+		// server sends the policies again at the next start.
+		return
 	}
-	a.work.Lock()
-	a.removePolicies(context.WithoutCancel(ctx))
-	a.work.Unlock()
 	a.statusMu.Lock()
 	a.mu.Lock()
 	a.final = ErrUnenrolled
 	a.mu.Unlock()
-	for _, f := range []string{stateFile, policyFile, statusFile, "tmp"} {
+	gone := []string{stateFile, statusFile, "tmp"}
+	if len(left) == 0 {
+		gone = append(gone, policyFile) // otherwise it still holds what to put back
+	}
+	for _, f := range gone {
 		_ = os.RemoveAll(filepath.Join(a.dir, f))
 	}
 	a.statusMu.Unlock()

@@ -58,7 +58,8 @@ main() {
 	fi
 
 	tmp="$(mktemp -d "${TMPDIR:-/tmp}/forest-agent.XXXXXX")"
-	trap 'rm -rf "$tmp"' EXIT INT TERM
+	alt=""
+	trap 'rm -rf "$tmp" ${alt:+"$alt"}' EXIT INT TERM
 	bin="$tmp/forest-agent"
 
 	say "Downloading the Forest agent for $os/$arch from $SERVER"
@@ -71,8 +72,25 @@ main() {
 	[ -n "$want" ] && [ "$want" = "$got" ] ||
 		die "the download is damaged (its checksum does not match the server's). Run the command again."
 	chmod 755 "$bin"
-	"$bin" version >/dev/null 2>&1 ||
-		die "the downloaded agent does not run on this computer ($os/$arch)."
+	if ! "$bin" version >/dev/null 2>&1; then
+		# Hardened computers often forbid running programs from the temporary
+		# folder. Try the checked download from folders only root can write to.
+		ran=""
+		for dir in /var/tmp /opt /usr/local /var/lib /root; do
+			[ -d "$dir" ] || continue
+			alt="$(mktemp -d "$dir/forest-agent.XXXXXX" 2>/dev/null)" || { alt=""; continue; }
+			if cp "$bin" "$alt/forest-agent" 2>/dev/null && chmod 755 "$alt/forest-agent" &&
+				"$alt/forest-agent" version >/dev/null 2>&1; then
+				bin="$alt/forest-agent"
+				ran=1
+				break
+			fi
+			rm -rf "$alt"
+			alt=""
+		done
+		[ -n "$ran" ] ||
+			die "the downloaded agent does not run on this computer ($os/$arch). If this computer does not allow programs to run from temporary folders, set TMPDIR to a folder that does and run the command again."
+	fi
 
 	FOREST_TOKEN="$token" "$bin" install --url "$SERVER"
 }

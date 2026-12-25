@@ -155,7 +155,11 @@ func TestDarwinSoftware(t *testing.T) {
 		file("/opt/homebrew/Cellar/example-cli/2.0.1/bin/example", "x").
 		file("/opt/homebrew/Cellar/example-cli/2.1.0/bin/example", "x").
 		file("/opt/homebrew/Caskroom/example-cask/9.9/x", "x")
-	got := normalizeSoftware((&darwinOS{h: h}).Software(context.Background()))
+	list, err := (&darwinOS{h: h}).Software(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := normalizeSoftware(list)
 	want := []core.Software{
 		{Name: "Example Game", Version: "1.0", Source: "app", BundleID: "test.example.game"},
 		{Name: "Example Tool", Version: "77", Source: "app", BundleID: "test.example.tool"},
@@ -165,6 +169,12 @@ func TestDarwinSoftware(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("software:\n got %s\nwant %s", jsonOf(got), jsonOf(want))
+	}
+	// /Applications that cannot be read is a failure, not "no apps".
+	bare := newFakeHost()
+	bare.file("/opt/homebrew/Cellar/example-cli/2.0.1/bin/example", "x")
+	if list, err := (&darwinOS{h: bare}).Software(context.Background()); err == nil {
+		t.Fatalf("an unreadable /Applications must be an error, got %s", jsonOf(list))
 	}
 }
 
@@ -198,29 +208,31 @@ func TestDarwinPolicies(t *testing.T) {
 	}
 	d := &darwinOS{h: h}
 	mem := memory{}
-	if detail, ok := d.Apply(ctx, setFirewall, &core.PolicySpec{Firewall: &core.FirewallPolicy{Enabled: true, BlockIncoming: true}}, mem); !ok || state != 2 || mem["block_all"] == "" {
-		t.Fatalf("firewall with block all: %v %q %d %v", ok, detail, state, mem)
+	if detail, ok := d.Apply(ctx, setFirewall, &core.PolicySpec{Firewall: &core.FirewallPolicy{Enabled: true, BlockIncoming: true}}, rbOf(mem)); !ok || state != 2 || mem["block_all"] == "" {
+		t.Fatalf("firewall with block all: %v %q %d %v", ok, detail, state, rbOf(mem))
 	}
-	if detail, ok := d.Apply(ctx, setFirewall, &core.PolicySpec{Firewall: &core.FirewallPolicy{Enabled: true}}, mem); !ok || state != 1 || mem["block_all"] != "" {
-		t.Fatalf("firewall without block all: %v %q %d %v", ok, detail, state, mem)
+	if detail, ok := d.Apply(ctx, setFirewall, &core.PolicySpec{Firewall: &core.FirewallPolicy{Enabled: true}}, rbOf(mem)); !ok || state != 1 || mem["block_all"] != "" {
+		t.Fatalf("firewall without block all: %v %q %d %v", ok, detail, state, rbOf(mem))
 	}
-	d.Revert(ctx, setFirewall, mem)
+	if err := d.Revert(ctx, setFirewall, rbOf(mem)); err != nil {
+		t.Fatal(err)
+	}
 	if state == 0 || len(h.ran(socketFilterFW+" --setglobalstate off")) != 0 {
 		t.Fatal("revert must never turn the firewall off")
 	}
 
 	// Disk encryption and screen lock are checked, never changed.
 	h.cmd("fdesetup status", "FileVault is Off.\n")
-	if detail, ok := d.Apply(ctx, setDiskEncryption, &core.PolicySpec{DiskEncryption: &core.DiskEncryptionPolicy{Required: true}}, memory{}); ok || !strings.Contains(detail, "does not turn it on") {
+	if detail, ok := d.Apply(ctx, setDiskEncryption, &core.PolicySpec{DiskEncryption: &core.DiskEncryptionPolicy{Required: true}}, rbOf(memory{})); ok || !strings.Contains(detail, "does not turn it on") {
 		t.Fatalf("FileVault off: %v %q", ok, detail)
 	}
-	if detail, ok := d.Apply(ctx, setScreenLock, &core.PolicySpec{ScreenLock: &core.ScreenLockPolicy{MaxIdleMinutes: 15}}, memory{}); !ok || !strings.Contains(detail, "10 idle minutes") {
+	if detail, ok := d.Apply(ctx, setScreenLock, &core.PolicySpec{ScreenLock: &core.ScreenLockPolicy{MaxIdleMinutes: 15}}, rbOf(memory{})); !ok || !strings.Contains(detail, "10 idle minutes") {
 		t.Fatalf("screen lock within the limit: %v %q", ok, detail)
 	}
-	if detail, ok := d.Apply(ctx, setScreenLock, &core.PolicySpec{ScreenLock: &core.ScreenLockPolicy{MaxIdleMinutes: 5}}, memory{}); ok || !strings.Contains(detail, "cannot set it") {
+	if detail, ok := d.Apply(ctx, setScreenLock, &core.PolicySpec{ScreenLock: &core.ScreenLockPolicy{MaxIdleMinutes: 5}}, rbOf(memory{})); ok || !strings.Contains(detail, "cannot set it") {
 		t.Fatalf("screen lock over the limit: %v %q", ok, detail)
 	}
-	if detail, ok := d.Apply(ctx, setPasscode, &core.PolicySpec{Passcode: &core.PasscodePolicy{Required: true}}, memory{}); ok || !strings.Contains(detail, "does not handle") {
+	if detail, ok := d.Apply(ctx, setPasscode, &core.PolicySpec{Passcode: &core.PasscodePolicy{Required: true}}, rbOf(memory{})); ok || !strings.Contains(detail, "does not handle") {
 		t.Fatalf("the agent must not claim password rules on macOS: %v %q", ok, detail)
 	}
 
@@ -229,10 +241,20 @@ func TestDarwinPolicies(t *testing.T) {
 	if detail, err := d.Lock(ctx); err != nil || !strings.Contains(detail, "display was turned off") {
 		t.Fatalf("lock: %q %v", detail, err)
 	}
-	h.cmd("launchctl asuser 501 sudo -u river -- sysadminctl -screenLock status", "sysadminctl[1:2] screenLock delay is 900.000000 seconds\n")
-	before := len(h.ran("pmset displaysleepnow"))
-	if _, err := d.Lock(ctx); err == nil || len(h.ran("pmset displaysleepnow")) != before {
-		t.Fatal("lock must refuse, and say so, when turning the display off would not lock the Mac")
+	// Even a few seconds of grace mean the display can be woken without a password.
+	for _, delay := range []string{"900.000000", "5.000000"} {
+		h.cmd("launchctl asuser 501 sudo -u river -- sysadminctl -screenLock status", "sysadminctl[1:2] screenLock delay is "+delay+" seconds\n")
+		before := len(h.ran("pmset displaysleepnow"))
+		if _, err := d.Lock(ctx); err == nil || len(h.ran("pmset displaysleepnow")) != before {
+			t.Fatalf("lock must refuse, and say so, when the password is asked only after %s seconds", delay)
+		}
+	}
+	// The policy's own grace time is the limit, not a built-in allowance.
+	if detail, ok := d.Apply(ctx, setScreenLock, &core.PolicySpec{ScreenLock: &core.ScreenLockPolicy{MaxIdleMinutes: 15}}, rbOf(memory{})); ok || !strings.Contains(detail, "5 seconds after") {
+		t.Fatalf("a 5 second delay against a policy that allows none: %v %q", ok, detail)
+	}
+	if detail, ok := d.Apply(ctx, setScreenLock, &core.PolicySpec{ScreenLock: &core.ScreenLockPolicy{MaxIdleMinutes: 15, GraceSeconds: 5}}, rbOf(memory{})); !ok {
+		t.Fatalf("a 5 second delay against a policy that allows 5: %q", detail)
 	}
 }
 
@@ -272,17 +294,32 @@ func TestDarwinAutoUpdatesRememberAndRestore(t *testing.T) {
 	d := &darwinOS{h: h}
 	mem := memory{}
 	spec := &core.PolicySpec{OSUpdates: &core.OSUpdatePolicy{AutoInstall: true}}
-	if detail, ok := d.Apply(ctx, setOSUpdates, spec, mem); !ok || values["AutomaticDownload"] != "1" || values["AutomaticallyInstallMacOSUpdates"] != "1" {
+	if detail, ok := d.Apply(ctx, setOSUpdates, spec, rbOf(mem)); !ok || values["AutomaticDownload"] != "1" || values["AutomaticallyInstallMacOSUpdates"] != "1" {
 		t.Fatalf("apply: %v %q %v", ok, detail, values)
 	}
 	if !reflect.DeepEqual(mem, memory{"AutomaticDownload": "false", "AutomaticallyInstallMacOSUpdates": "unset"}) {
-		t.Fatalf("the agent must remember exactly what it changed: %v", mem)
+		t.Fatalf("the agent must remember exactly what it changed: %v", rbOf(mem))
 	}
 	writes := len(h.ran("defaults write"))
-	if _, ok := d.Apply(ctx, setOSUpdates, spec, mem); !ok || len(h.ran("defaults write")) != writes {
+	if _, ok := d.Apply(ctx, setOSUpdates, spec, rbOf(mem)); !ok || len(h.ran("defaults write")) != writes {
 		t.Fatal("a second pass must change nothing")
 	}
-	d.Revert(ctx, setOSUpdates, mem)
+	// A restore that does not take keeps its note, so it is tried again.
+	h.cmdFail("defaults write "+suPrefs+" AutomaticDownload -bool false", "could not write\n", 1)
+	stuck := h.onRun
+	h.onRun = func(h *fakeHost, cmd string) {
+		if !strings.Contains(cmd, "AutomaticDownload -bool false") {
+			stuck(h, cmd)
+		}
+	}
+	if err := d.Revert(ctx, setOSUpdates, rbOf(mem)); err == nil || !reflect.DeepEqual(mem, memory{"AutomaticDownload": "false"}) {
+		t.Fatalf("a failed restore must be reported and remembered: %v %v", err, rbOf(mem))
+	}
+	h.cmd("defaults write "+suPrefs+" AutomaticDownload -bool false", "")
+	h.onRun = stuck
+	if err := d.Revert(ctx, setOSUpdates, rbOf(mem)); err != nil || len(mem) != 0 {
+		t.Fatalf("the second try: %v %v", err, rbOf(mem))
+	}
 	if values["AutomaticDownload"] != "0" || values["CriticalUpdateInstall"] != "1" {
 		t.Fatalf("revert must put back what was there and leave the rest: %v", values)
 	}

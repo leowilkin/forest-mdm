@@ -79,6 +79,11 @@ func clampTimeout(d, def time.Duration) time.Duration {
 }
 
 // runScript writes the script to a private file, runs it and removes it.
+// scriptEnv is set for every script the agent runs. The installer looks for
+// it: started from such a script it is about to restart the very service
+// that is running it. See leaveScriptGroup.
+const scriptEnv = "FOREST_AGENT_SCRIPT"
+
 func runScript(ctx context.Context, s scriptSpec) scriptResult {
 	name, args, ext, err := interpreterCommand(runtime.GOOS, s.Interpreter, s.Source)
 	if err != nil {
@@ -122,7 +127,7 @@ func runScript(ctx context.Context, s scriptSpec) scriptResult {
 		}
 		args = append(args, file)
 	}
-	env := os.Environ()
+	env := append(os.Environ(), scriptEnv+"=1")
 	if runtime.GOOS != "windows" {
 		env = append(env, "PATH="+fullPath(os.Getenv("PATH")))
 	}
@@ -130,6 +135,8 @@ func runScript(ctx context.Context, s scriptSpec) scriptResult {
 	res, err := execute(ctx, execSpec{Path: path, Args: args, Env: env, Dir: dir, Timeout: timeout, MaxOut: maxScriptOutput, Combined: !s.SplitStderr})
 	out := scriptResult{Output: res.Out, Stderr: res.Stderr, ExitCode: res.ExitCode}
 	switch {
+	case err != nil && ctx.Err() != nil:
+		out.ExitCode, out.Err = -1, "the agent was stopped while the script was running, so the script was stopped too"
 	case err != nil:
 		out.ExitCode, out.Err = -1, "could not run the script: "+err.Error()
 	case res.TimedOut:

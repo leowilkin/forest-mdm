@@ -181,6 +181,12 @@ type fakeComputer struct {
 	applied  map[string]int
 	reverted map[string]int
 	firewall bool
+	// softwareErr makes collecting the software list fail.
+	softwareErr error
+	// stuck names settings whose undo fails, as a restore on a real computer can.
+	stuck map[string]bool
+	// onApply runs before a setting changes anything, with the test's view of the disk.
+	onApply func(key string)
 }
 
 func newFakeComputer() *fakeComputer {
@@ -199,10 +205,13 @@ func (f *fakeComputer) Facts(context.Context) core.Facts {
 	return core.Facts{Hostname: "forest-test-host", OSName: "Example Linux", OSVersion: "42.1", Arch: "arm64", CPUCores: 8,
 		MemoryBytes: 16 << 30, FirewallEnabled: &fw}
 }
-func (f *fakeComputer) Software(context.Context) []core.Software {
+func (f *fakeComputer) Software(context.Context) ([]core.Software, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]core.Software(nil), f.software...)
+	if f.softwareErr != nil {
+		return nil, f.softwareErr
+	}
+	return append([]core.Software{}, f.software...), nil
 }
 func (f *fakeComputer) Power(context.Context, bool) (string, error) {
 	return "", errors.New("the test computer does not restart")
@@ -212,24 +221,34 @@ func (f *fakeComputer) Message(_ context.Context, text string) (string, error) {
 	return "shown: " + text, nil
 }
 func (f *fakeComputer) Settings() []string { return (&linuxOS{}).Settings() }
-func (f *fakeComputer) Apply(_ context.Context, key string, spec *core.PolicySpec, mem memory) (string, bool) {
+func (f *fakeComputer) Apply(_ context.Context, key string, spec *core.PolicySpec, rb *rollback) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.applied[key]++
 	if key == setFirewall {
 		if !f.firewall {
+			if err := rb.remember("enabled_by_agent", "1"); err != nil {
+				return err.Error(), false
+			}
+			if f.onApply != nil {
+				f.onApply(key)
+			}
 			f.firewall = true
-			mem["enabled_by_agent"] = "1"
 			return "turned the firewall on", true
 		}
 		return "the firewall is on", true
 	}
 	return "checked", true
 }
-func (f *fakeComputer) Revert(_ context.Context, key string, mem memory) {
+func (f *fakeComputer) Revert(_ context.Context, key string, rb *rollback) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reverted[key]++
+	if f.stuck[key] {
+		return errors.New("the test computer refused to put " + key + " back")
+	}
+	rb.forget(keysOf(rb.mem)...)
+	return nil
 }
 func (f *fakeComputer) count(m map[string]int, key string) int {
 	f.mu.Lock()
@@ -239,7 +258,7 @@ func (f *fakeComputer) count(m map[string]int, key string) int {
 
 func fastTimings() timings {
 	return timings{wait: 2 * time.Second, factsEvery: time.Hour, verifyEvery: 60 * time.Millisecond, tick: 30 * time.Millisecond,
-		backoffBase: 10 * time.Millisecond, backoffMax: 100 * time.Millisecond, unenrollConfirm: 3, unenrollGap: 20 * time.Millisecond}
+		backoffBase: 10 * time.Millisecond, backoffMax: 100 * time.Millisecond, unenrollConfirm: 5, unenrollGap: 20 * time.Millisecond}
 }
 
 type running struct {

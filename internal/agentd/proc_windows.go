@@ -52,3 +52,12 @@ func openForRead(path string, nofollow bool) (*os.File, error) {
 	}
 	return os.Open(path)
 }
+
+// leaveScriptGroup refuses an install started from a script the agent itself
+// is running. Replacing the program means stopping the service, and the
+// stopping service ends its scripts with everything they started: the
+// installer would be stopped halfway, with the service down.
+func leaveScriptGroup() error {
+	return errors.New("this installer was started by a script the Forest agent is running. On Windows the installer has to stop the agent's service, and that would stop this installer halfway. " +
+		"Update the agent with something that runs outside it, for example a scheduled task that runs the install command")
+}

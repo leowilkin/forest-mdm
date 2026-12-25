@@ -28,8 +28,32 @@ const ErrorUnenrolled = "unenrolled"
 // id which is enrolled and was not proven with PreviousSecret.
 const ErrorAlreadyEnrolled = "already_enrolled"
 
+// ErrorUnavailable is the error code of the 503 the server answers when it
+// could not look something up or store a report. It says nothing about the
+// enrollment: the agent keeps what it wanted to report and tries again.
+const ErrorUnavailable = "unavailable"
+
 // MaxWaitSeconds is the longest the server holds a check-in open.
 const MaxWaitSeconds = 50
+
+// Size limits of one check-in answer. The server never claims a command it
+// could not fit into an answer of MaxResponseBytes, and the agent reads
+// answers up to MaxResponseRead, which leaves room to spare.
+const (
+	MaxResponseBytes = 8 << 20
+	MaxResponseRead  = 16 << 20
+	// MaxCommandBytes is the largest command the server hands to an agent. A
+	// bigger one fails on the server with a message instead of being sent.
+	MaxCommandBytes = 4 << 20
+	// MaxPoliciesBytes is the room the policy set may take in an answer.
+	MaxPoliciesBytes = 3 << 20
+)
+
+// Where the agent program is installed. The server's guide prints these.
+const (
+	LinuxBin = "/opt/forest-agent/forest-agent"
+	MacBin   = "/Library/PrivilegedHelperTools/forest-agent"
+)
 
 // EnrollRequest is sent once by a freshly installed agent.
 type EnrollRequest struct {
@@ -56,8 +80,12 @@ type EnrollResponse struct {
 
 // CheckinRequest is sent on every check-in. All report fields are optional.
 type CheckinRequest struct {
-	Facts    *core.Facts     `json:"facts,omitempty"`
-	Software []core.Software `json:"software,omitempty"` // full list; omit when unchanged
+	Facts *core.Facts `json:"facts,omitempty"`
+	// Software is the complete list. It is null (a nil slice) when the list
+	// is unchanged or could not be collected; a list that is there but empty
+	// (`[]`) means the computer has no software the agent can see, and
+	// clears what the server holds. Hence no omitempty.
+	Software []core.Software `json:"software"`
 	Results  []CommandResult `json:"results,omitempty"`
 	Policies []PolicyReport  `json:"policies,omitempty"`
 	// PolicyHash is the hash the agent last received; the server sends
@@ -65,6 +93,10 @@ type CheckinRequest struct {
 	PolicyHash string `json:"policy_hash,omitempty"`
 	// WaitSeconds asks the server to hold the request open until there is work (long poll).
 	WaitSeconds int `json:"wait_seconds,omitempty"`
+	// ReportsOnly asks the server to store the reports and hand out nothing:
+	// no commands are claimed and no policies are sent. An agent that is
+	// stopping uses it, because it could not carry out what it was given.
+	ReportsOnly bool `json:"reports_only,omitempty"`
 }
 
 type CommandResult struct {

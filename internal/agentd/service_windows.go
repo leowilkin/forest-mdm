@@ -80,15 +80,15 @@ func serviceInstall(l Layout) error {
 	args := []string{"run", "--service", "--log-file", l.LogFile}
 	cfg := mgr.Config{StartType: mgr.StartAutomatic, DisplayName: winServiceDisplay, DelayedAutoStart: true,
 		Description: "Reports inventory to the Forest server, runs commands from it and keeps policy settings in place."}
-	s, err := m.OpenService(winServiceName)
-	if err == nil {
-		// Upgrade in place: replace the service definition; the enrollment is not touched.
-		s.Close()
-		if err := deleteAndWait(m); err != nil {
-			return err
-		}
+	// Upgrade in place: replace the service definition; the enrollment is
+	// not touched. Nothing to do when there is no service yet.
+	if err := deleteAndWait(m); err != nil {
+		return err
 	}
-	s, err = m.CreateService(winServiceName, l.Bin, cfg, args...)
+	s, err := m.CreateService(winServiceName, l.Bin, cfg, args...)
+	if errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+		return errors.New(stillBeingRemoved)
+	}
 	if err != nil {
 		return fmt.Errorf("cannot create the service: %w", err)
 	}
@@ -112,11 +112,19 @@ func stopAndWait(s *mgr.Service) {
 	}
 }
 
+const stillBeingRemoved = "Windows is still removing the old Forest Agent service. Close the Services window and any program that shows services, then run the command again; if that does not help, restart the computer."
+
 // deleteAndWait removes the service and waits until the name is free again.
+// Only "there is no such service" counts as gone; any other answer from
+// Windows is an error, so a service that could not be opened is never
+// mistaken for one that was removed.
 func deleteAndWait(m *mgr.Mgr) error {
 	s, err := m.OpenService(winServiceName)
-	if err != nil {
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot open the Forest Agent service: %w", err)
 	}
 	stopAndWait(s)
 	err = s.Delete()
@@ -124,15 +132,20 @@ func deleteAndWait(m *mgr.Mgr) error {
 	if err != nil && !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
 		return fmt.Errorf("cannot remove the old service: %w", err)
 	}
+	// A deleted service stays, marked for deletion, until every handle to it
+	// is closed; until then it can still be opened.
 	for range 40 {
 		s, err := m.OpenService(winServiceName)
-		if err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("cannot tell whether the old service is gone: %w", err)
 		}
 		s.Close()
 		time.Sleep(250 * time.Millisecond)
 	}
-	return errors.New("the old service is still being removed; close the Services window and run the command again")
+	return errors.New(stillBeingRemoved)
 }
 
 func serviceStop() {
@@ -165,11 +178,17 @@ func serviceRemoveSelf(l Layout) error {
 	}
 	defer m.Disconnect()
 	s, err := m.OpenService(winServiceName)
-	if err != nil {
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
 	defer s.Close()
-	return s.Delete()
+	if err := s.Delete(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+		return err
+	}
+	return nil
 }
 
 func serviceState() string {
@@ -179,8 +198,11 @@ func serviceState() string {
 	}
 	defer m.Disconnect()
 	s, err := m.OpenService(winServiceName)
-	if err != nil {
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 		return "not installed"
+	}
+	if err != nil {
+		return "unknown"
 	}
 	defer s.Close()
 	st, err := s.Query()
@@ -247,17 +269,18 @@ func privateDirOK(path string) bool {
 
 // makePrivateDir creates path with privateSDDL in one step, so there is no
 // moment at which another user could put a file into it. A directory that is
-// already there is kept only when privateDirOK vouches for it; anything else
-// (made by another user, a link, loosely protected) is removed first, with
-// whatever it holds, because its contents cannot be trusted.
+// already there is kept only when privateDirOK vouches for it. Anything else
+// is left exactly as it is and the installer stops: the agent did not create
+// it, so it is not the agent's to remove, whatever it holds.
 func makePrivateDir(path string) error {
 	if privateDirOK(path) {
 		return nil
 	}
 	if _, err := os.Lstat(path); err == nil {
-		if err := os.RemoveAll(path); err != nil {
-			return fmt.Errorf("%s exists but was not made by this installer and cannot be removed: %w", path, err)
-		}
+		return fmt.Errorf("%s already exists and is not restricted to SYSTEM and Administrators, so the agent will not keep its secret there and will not remove it either. "+
+			"Look at what is in it; if nothing there is needed, delete or rename it as an administrator and run the installer again", path)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("cannot look at %s: %w", path, err)
 	}
 	sd, err := windows.SecurityDescriptorFromString(privateSDDL)
 	if err != nil {
@@ -292,13 +315,14 @@ func secureStateDir(dir string) error {
 func requireTrustedDir(dir string) error { return nil }
 
 // removeOwnBinary deletes the program file. A running program cannot delete
-// itself on Windows, so when path is this process a short-lived helper does
-// it right after this process has ended.
+// itself on Windows, so when path is this process a short-lived PowerShell
+// helper does it once this process has ended. The script is passed encoded,
+// so a path with spaces or quotes needs no quoting.
 func removeOwnBinary(path string) error {
 	if err := os.Remove(path); err == nil || os.IsNotExist(err) {
 		return nil
 	}
-	cmd := exec.Command("cmd.exe", "/d", "/c", "ping -n 4 127.0.0.1 >nul & del /f /q \""+path+"\"")
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncoded(winRemoveScript(path)))
 	detach(cmd)
 	return cmd.Start()
 }

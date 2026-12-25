@@ -3,6 +3,7 @@ package agentd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -278,7 +279,7 @@ func (d *darwinOS) softwareUpdatePrefs() macSoftwareUpdate {
 
 // ---- policy ----
 
-func (d *darwinOS) applyFirewall(ctx context.Context, fw *core.FirewallPolicy, mem memory) (string, bool) {
+func (d *darwinOS) applyFirewall(ctx context.Context, fw *core.FirewallPolicy, rb *rollback) (string, bool) {
 	if !fw.Enabled {
 		return "the policy does not ask for the firewall to be on", true
 	}
@@ -289,7 +290,7 @@ func (d *darwinOS) applyFirewall(ctx context.Context, fw *core.FirewallPolicy, m
 	wantBlock := fw.BlockIncoming
 	stealthOut, _ := d.h.RunAll(ctx, socketFilterFW, "--getstealthmode")
 	stealthOn := strings.Contains(stealthOut, "is on") || strings.Contains(stealthOut, "enabled")
-	needs := st.state == 0 || (wantBlock && st.state != 2) || (fw.StealthMode && !stealthOn) || (!wantBlock && mem["block_all"] != "")
+	needs := st.state == 0 || (wantBlock && st.state != 2) || (fw.StealthMode && !stealthOn) || (!wantBlock && rb.has("block_all"))
 	if needs && !d.h.Admin() {
 		return "the macOS firewall does not match the policy and the agent is not running as root, so it cannot change it", false
 	}
@@ -307,17 +308,21 @@ func (d *darwinOS) applyFirewall(ctx context.Context, fw *core.FirewallPolicy, m
 		}
 	}
 	if wantBlock && st.state != 2 {
+		if err := rb.remember("block_all", "off"); err != nil {
+			return "incoming connections are not all blocked; " + err.Error(), false
+		}
 		if msg, ok := set("--setblockall", "on", "block all incoming connections"); !ok {
 			return msg, false
 		}
-		mem["block_all"] = "set by the agent"
 	}
-	if !wantBlock && mem["block_all"] != "" {
+	if !wantBlock && rb.has("block_all") {
 		// The policy used to ask for it and the agent turned it on: lift it again.
 		if msg, ok := set("--setblockall", "off", "stop blocking all incoming connections"); !ok {
 			return msg, false
 		}
-		delete(mem, "block_all")
+		if now := d.firewall(ctx); now.known && now.state != 2 {
+			rb.forget("block_all")
+		}
 	}
 	if fw.StealthMode && !stealthOn {
 		if msg, ok := set("--setstealthmode", "on", "turn stealth mode on"); !ok {
@@ -356,7 +361,7 @@ func (d *darwinOS) suRead(ctx context.Context, key string) (value, ok bool) {
 	return false, false
 }
 
-func (d *darwinOS) applyOSUpdates(ctx context.Context, u *core.OSUpdatePolicy, mem memory) (string, bool) {
+func (d *darwinOS) applyOSUpdates(ctx context.Context, u *core.OSUpdatePolicy, rb *rollback) (string, bool) {
 	if !u.AutoInstall {
 		return "the policy does not ask for automatic updates", true
 	}
@@ -376,12 +381,12 @@ func (d *darwinOS) applyOSUpdates(ctx context.Context, u *core.OSUpdatePolicy, m
 		return "automatic updates are not fully on (" + strings.Join(off, ", ") + ") and the agent is not running as root, so it cannot turn them on", false
 	}
 	for _, key := range off {
-		if _, known := mem[key]; !known {
-			if v, set := d.suRead(ctx, key); set {
-				mem[key] = strconv.FormatBool(v)
-			} else {
-				mem[key] = "unset"
-			}
+		was := "unset"
+		if v, set := d.suRead(ctx, key); set {
+			was = strconv.FormatBool(v)
+		}
+		if err := rb.remember(key, was); err != nil {
+			return "automatic updates are not fully on; " + err.Error(), false
 		}
 		if out, err := d.h.RunAll(ctx, "defaults", "write", suPrefs, key, "-bool", "true"); err != nil {
 			return "could not turn on " + key + ": " + lastLine(out, 200), false
@@ -415,7 +420,7 @@ func (d *darwinOS) applyScreenLock(ctx context.Context, s *core.ScreenLockPolicy
 		return "the display never sleeps and no screen saver starts, so the screen never locks." + hint, false
 	case sl.idleSeconds > limit:
 		return fmt.Sprintf("the screen locks after %d idle minutes; the policy asks for %d.", int(math.Ceil(float64(sl.idleSeconds)/60)), s.MaxIdleMinutes) + hint, false
-	case sl.delaySeconds > max(s.GraceSeconds, 5):
+	case sl.delaySeconds > max(s.GraceSeconds, 0):
 		return fmt.Sprintf("the password is asked only %d seconds after the screen turns off; the policy allows %d.", sl.delaySeconds, s.GraceSeconds) + hint, false
 	}
 	return fmt.Sprintf("the screen locks after %d idle minutes", int(math.Ceil(float64(sl.idleSeconds)/60))), true
@@ -435,12 +440,12 @@ func (d *darwinOS) applyDiskEncryption(ctx context.Context, p *core.DiskEncrypti
 	return "FileVault is on", true
 }
 
-func (d *darwinOS) Apply(ctx context.Context, key string, spec *core.PolicySpec, mem memory) (string, bool) {
+func (d *darwinOS) Apply(ctx context.Context, key string, spec *core.PolicySpec, rb *rollback) (string, bool) {
 	switch key {
 	case setFirewall:
-		return d.applyFirewall(ctx, spec.Firewall, mem)
+		return d.applyFirewall(ctx, spec.Firewall, rb)
 	case setOSUpdates:
-		return d.applyOSUpdates(ctx, spec.OSUpdates, mem)
+		return d.applyOSUpdates(ctx, spec.OSUpdates, rb)
 	case setScreenLock:
 		return d.applyScreenLock(ctx, spec.ScreenLock)
 	case setDiskEncryption:
@@ -450,23 +455,53 @@ func (d *darwinOS) Apply(ctx context.Context, key string, spec *core.PolicySpec,
 }
 
 // Revert puts the software update preferences back and lifts "block all
-// incoming" if the agent had set it. The firewall itself stays on.
-func (d *darwinOS) Revert(ctx context.Context, key string, mem memory) {
+// incoming" if the agent had set it. The firewall itself and stealth mode
+// stay on. Each note is forgotten only after reading the setting back.
+func (d *darwinOS) Revert(ctx context.Context, key string, rb *rollback) error {
+	var problems []string
 	switch key {
 	case setFirewall:
-		if mem["block_all"] != "" {
-			_, _ = d.h.RunAll(ctx, socketFilterFW, "--setblockall", "off")
+		if rb.has("block_all") {
+			out, err := d.h.RunAll(ctx, socketFilterFW, "--setblockall", "off")
+			now := d.firewall(ctx)
+			switch {
+			case now.known && now.state != 2:
+				rb.forget("block_all")
+			case err != nil:
+				problems = append(problems, "could not stop blocking all incoming connections: "+lastLine(out, 200))
+			default:
+				problems = append(problems, "the macOS firewall still blocks all incoming connections")
+			}
 		}
 	case setOSUpdates:
 		for _, k := range suAutoKeys {
-			switch mem[k] {
+			was, noted := rb.mem[k]
+			if !noted {
+				continue
+			}
+			switch was {
 			case "unset":
 				_, _ = d.h.RunAll(ctx, "defaults", "delete", suPrefs, k)
+				if _, set := d.suRead(ctx, k); set {
+					problems = append(problems, "could not remove the update setting "+k)
+					continue
+				}
 			case "false":
 				_, _ = d.h.RunAll(ctx, "defaults", "write", suPrefs, k, "-bool", "false")
+				if v, set := d.suRead(ctx, k); !set || v {
+					problems = append(problems, "could not turn the update setting "+k+" back off")
+					continue
+				}
 			}
+			rb.forget(k)
 		}
+	default:
+		rb.forget(keysOf(rb.mem)...)
 	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
 }
 
 // ---- commands ----
@@ -496,7 +531,7 @@ func (d *darwinOS) Lock(ctx context.Context) (string, error) {
 	if !sl.known {
 		return "", fmt.Errorf("could not read the lock settings of the signed-in user, so the agent cannot be sure the screen would lock. Use the lock command of Apple management for a guaranteed lock.")
 	}
-	if sl.passwordOff || sl.delaySeconds > 5 {
+	if sl.passwordOff || sl.delaySeconds != 0 {
 		return "", fmt.Errorf("this Mac does not ask for the password right after the display turns off, so the agent has no reliable way to lock it. Use the lock command of Apple management, or require an immediate password with a screen lock policy.")
 	}
 	if out, err := d.h.RunAll(ctx, "pmset", "displaysleepnow"); err != nil {
@@ -518,8 +553,13 @@ func (d *darwinOS) Message(ctx context.Context, text string) (string, error) {
 
 // ---- software ----
 
-func (d *darwinOS) Software(ctx context.Context) []core.Software {
-	var out []core.Software
+func (d *darwinOS) Software(ctx context.Context) ([]core.Software, error) {
+	// /Applications is never empty on a Mac; nothing there means it could
+	// not be read, and a list without it would look as if every app was removed.
+	if len(d.h.ReadDir("/Applications")) == 0 {
+		return nil, errors.New("/Applications could not be read")
+	}
+	out := []core.Software{}
 	seen := map[string]bool{}
 	// Applications in a home folder belong to that user, and the agent reads
 	// them as root: those files are opened without following links.
@@ -588,7 +628,7 @@ func (d *darwinOS) Software(ctx context.Context) []core.Software {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // ---- parsers ----

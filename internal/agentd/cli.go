@@ -75,6 +75,7 @@ var errNoServiceManager = errors.New("this system has neither systemd nor OpenRC
 type cli struct {
 	out, err io.Writer
 	layout   Layout
+	plat     platform // nil: the real one
 }
 
 func (c *cli) say(format string, args ...any) { fmt.Fprintf(c.out, format+"\n", args...) }
@@ -117,6 +118,13 @@ func (c *cli) install(args []string) error {
 	}
 	if err := needAdmin("Installing the agent"); err != nil {
 		return err
+	}
+	if os.Getenv(scriptEnv) != "" {
+		// An update the agent was asked to run as a script: the installer
+		// restarts the service, and a stopping service stops its scripts.
+		if err := leaveScriptGroup(); err != nil {
+			return err
+		}
 	}
 	l := c.layout
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -184,7 +192,13 @@ func installBinary(dst string) error {
 			return nil // already running from the installed place
 		}
 	}
-	serviceStop() // Windows cannot replace a running program
+	if runtime.GOOS == "windows" {
+		// Windows cannot replace a running program. Everywhere else the new
+		// file is moved over the old one while the service keeps running: an
+		// installer started by the agent itself (an update sent as a script)
+		// would be stopped together with the service.
+		serviceStop()
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -320,16 +334,77 @@ func (c *cli) run(args []string) error {
 }
 
 // dormantCheck is how often an agent that is not enrolled looks whether it
-// has been enrolled again.
+// has been enrolled again by the installer.
 var dormantCheck = 30 * time.Second
 
+// An agent the server turned away asks the server again now and then: first
+// after an hour, then less often, at most once a day. If the answer was a
+// mistake (a restored database, a server pointed at the wrong one), the fleet
+// comes back by itself instead of needing a visit to every computer.
+var (
+	dormantAskFirst = time.Hour
+	dormantAskMax   = 24 * time.Hour
+)
+
+// askAgain asks the server whether a computer it turned away is enrolled
+// after all, and retries undoing settings that could not be put back. It
+// reports whether the agent should start working again.
+func askAgain(ctx context.Context, o Options) bool {
+	st, err := loadState(o.StateDir)
+	if err != nil || !st.Unenrolled || st.InstallID == "" || st.Secret == "" {
+		return false
+	}
+	retryUndo(ctx, o)
+	sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := newClient(st.ServerURL, st.InstallID, st.Secret).status(sctx); err != nil {
+		return false // still turned away, or no answer: stay idle
+	}
+	// The installer may have enrolled the computer in the meantime.
+	now, err := loadState(o.StateDir)
+	if err != nil || !now.Unenrolled || now.Secret != st.Secret {
+		return err == nil && now.Enrolled()
+	}
+	now.Unenrolled = false
+	if err := saveState(o.StateDir, now); err != nil {
+		o.Log.Error("the server knows this computer again, but the enrollment could not be saved", "err", err)
+		return false
+	}
+	o.Log.Info("the server knows this computer again; the agent goes back to work")
+	return true
+}
+
+// retryUndo tries again to put back settings an earlier attempt could not.
+func retryUndo(ctx context.Context, o Options) (left []string) {
+	ps := loadPolicyStore(filepath.Join(o.StateDir, policyFile))
+	if len(ps.Memory) == 0 {
+		return nil
+	}
+	plat := o.plat
+	if plat == nil {
+		plat = newPlatform(&osHost{tmpDir: filepath.Join(o.StateDir, "tmp")})
+	}
+	left = undoSettings(ctx, &Agent{log: o.Log, plat: plat}, ps)
+	if len(left) == 0 {
+		_ = os.Remove(filepath.Join(o.StateDir, policyFile))
+	}
+	return left
+}
+
 // runLoop runs the agent until ctx ends. As a service it never exits just
-// because the computer is not enrolled: it waits, without talking to the
-// server, until `forest-agent install` enrolls it again. A service that
-// exited would be restarted by some service managers, again and again.
+// because the computer is not enrolled: it waits until `forest-agent install`
+// enrolls it again, or until the server, asked now and then, knows it again.
+// A service that exited would be restarted by some service managers, again
+// and again.
 func runLoop(ctx context.Context, o Options, service bool) error {
 	dir, log := o.StateDir, o.Log
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+		o.Log = log
+	}
 	dormant := false
+	var nextAsk time.Time
+	askEvery := dormantAskFirst
 	for {
 		st, err := loadState(dir)
 		if err == nil && st.Enrolled() {
@@ -358,11 +433,20 @@ func runLoop(ctx context.Context, o Options, service bool) error {
 		}
 		if !dormant {
 			dormant = true
+			askEvery = dormantAskFirst
+			nextAsk = time.Now().Add(jitter(askEvery))
 			if err != nil && !errors.Is(err, errNoState) {
 				log.Error("cannot read the enrollment; waiting", "err", err)
 			} else {
 				log.Warn("this computer is not enrolled; the agent is idle until `forest-agent install` enrolls it again")
 			}
+		}
+		if err == nil && st.Unenrolled && !time.Now().Before(nextAsk) {
+			if askAgain(ctx, o) {
+				continue
+			}
+			askEvery = min(askEvery*2, dormantAskMax)
+			nextAsk = time.Now().Add(jitter(askEvery))
 		}
 		select {
 		case <-ctx.Done():
@@ -441,14 +525,23 @@ func (c *cli) uninstall(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if a, err := New(Options{StateDir: *dir, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}); err == nil {
-		a.removePolicies(ctx)
-		if a.st.Enrolled() {
-			if err := a.cl.leave(ctx); err != nil && !isUnenrolled(err) {
-				c.say("The server could not be told (%v). Remove this computer in the Forest console.", err)
-			} else {
-				c.say("The server was told; this computer is marked as unenrolled there.")
-			}
+	// Settings are put back whether or not the computer is still enrolled:
+	// an earlier unenrollment may have left some it could not undo.
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if left := retryUndo(ctx, Options{StateDir: *dir, Log: quiet, plat: c.plat}); len(left) > 0 {
+		// The agent's memory of these goes with the state directory, so the
+		// person removing it is told exactly what is left to do.
+		c.say("These settings could not be put back to what they were before the agent changed them:")
+		for _, l := range left {
+			c.say("  %s", l)
+		}
+		c.say("Put them back by hand if you want the previous values; the agent is removed all the same.")
+	}
+	if st, err := loadState(*dir); err == nil && st.Enrolled() {
+		if err := newClient(st.ServerURL, st.InstallID, st.Secret).leave(ctx); err != nil && !isUnenrolled(err) {
+			c.say("The server could not be told (%v). Remove this computer in the Forest console.", err)
+		} else {
+			c.say("The server was told; this computer is marked as unenrolled there.")
 		}
 	}
 	if system {

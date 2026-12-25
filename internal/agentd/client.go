@@ -94,7 +94,7 @@ func (c *client) do(ctx context.Context, timeout time.Duration, method, path str
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, wire.MaxResponseRead))
 	if err != nil {
 		return err
 	}

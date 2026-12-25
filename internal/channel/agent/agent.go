@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,9 @@ type Channel struct {
 
 	mu     sync.Mutex
 	hashes map[string]fileHash // agent builds by path
+
+	// claims keeps two check-ins of one device from claiming at once.
+	claims [64]sync.Mutex
 }
 
 type fileHash struct {
@@ -57,12 +61,14 @@ func (c *Channel) Info() app.ChannelInfo {
 		Description: "A small program for Linux, macOS and Windows computers. Reports inventory, runs scripts and commands, checks settings and enforces the ones it safely can.",
 		Platforms:   computers, Commands: map[core.Platform][]string{}, Settings: map[core.Platform][]string{},
 		Notes: []string{
-			"Scripts run as root on Linux and macOS and as SYSTEM on Windows. A policy script runs once per version of its text, and again on its interval if it has one.",
-			"Enforced on Linux: the firewall is turned on when ufw or firewalld is installed (SSH and the ports in use stay open); automatic updates on apt and dnf systems; the GNOME screen lock. With only nftables or iptables, another package manager or another desktop, the agent checks and reports.",
-			"Enforced on macOS: the firewall and automatic updates. The screen lock is only checked, because macOS takes that setting from the user or from Apple management. The lock command works only on a Mac that asks for its password as soon as the display turns off.",
-			"Enforced on Windows: Windows Defender Firewall, automatic updates and the screen lock after idle time, through local policy.",
+			"Scripts run as root on Linux and macOS and as SYSTEM on Windows. A policy script runs once per version of its text; one that fails is tried again an hour later, three times in all, and then left until its text changes. A script with an interval runs again every interval whether it succeeded or not.",
+			"Linux firewall: the agent turns on ufw or firewalld only when it can read from the system which port SSH uses and then sees SSH allowed in the rules in force; the ports in use stay open. If it cannot establish that, or only nftables or iptables is there, it leaves the firewall alone and reports what it found.",
+			"`block_incoming` is reported as met only after the agent has read the rules in force. On Linux it means the firewall refuses incoming connections unless a rule allows them; the agent lists what ufw or firewalld lets in, never changes the default or removes a rule, and reports the setting as not in force when it cannot read the rules. On macOS it turns on \"block all incoming connections\", which also blocks Remote Login (SSH) and screen sharing. On Windows it sets the default for incoming connections to Block on every profile; existing allow rules keep working.",
+			"Also enforced on Linux: automatic updates on apt (unattended-upgrades) and dnf (dnf-automatic) systems when that package is installed, and the GNOME screen lock. With another package manager or desktop the agent checks and reports.",
+			"Enforced on macOS: the firewall and automatic updates. The screen lock is only checked, because macOS takes that setting from the user or from Apple management. The lock command works only on a Mac that asks for its password immediately when the display turns off.",
+			"Enforced on Windows: Windows Defender Firewall, automatic updates (unless the Windows Update service is disabled, which the agent reports and does not undo) and the screen lock after idle time, through local policy.",
 			"Checked and reported, never changed: disk encryption (LUKS, FileVault, BitLocker) on every platform, and password rules on Linux and Windows. The agent does not check password rules on macOS; use Apple management for those.",
-			"The agent never turns a firewall off and cannot erase a computer. On macOS and Windows, add native management for wipe and for settings the system only accepts from an MDM.",
+			"When a policy goes away the agent puts back what it changed and keeps a note of anything it could not put back, to try again. It never turns a firewall off and cannot erase a computer. On macOS and Windows, add native management for wipe and for settings the system only accepts from an MDM.",
 		}}
 	for _, p := range computers {
 		info.Commands[p], info.Settings[p] = cmds, wire.Settings(p)
@@ -124,6 +130,11 @@ func unixInstallCommand(base, token string) string {
 	return "curl -fsSL " + base + "/agent/install.sh | sudo sh -s -- " + token
 }
 
+// unixInstallCommandWget is the same for a Linux computer without curl.
+func unixInstallCommandWget(base, token string) string {
+	return "wget -qO- " + base + "/agent/install.sh | sudo sh -s -- " + token
+}
+
 func windowsInstallCommand(base, token string) string {
 	return "$env:FOREST_TOKEN='" + token + "'; irm " + base + "/agent/install.ps1 | iex"
 }
@@ -178,10 +189,11 @@ func (c *Channel) Guide(ctx context.Context) (*app.Guide, error) {
 	if base != "" {
 		install.Blocks = append(install.Blocks,
 			app.Copy("Linux and macOS, in a terminal", unixInstallCommand(base, "TOKEN")),
+			app.Copy("Linux without curl", unixInstallCommandWget(base, "TOKEN")),
 			app.Copy("Windows, in an elevated PowerShell", windowsInstallCommand(base, "TOKEN")))
 	}
 	install.Blocks = append(install.Blocks,
-		app.Text("The command downloads the agent, installs it as a system service (systemd or OpenRC, a LaunchDaemon, a Windows service) and enrolls the computer. It needs root or an administrator, and `curl` or `wget` on Linux."),
+		app.Text("The command downloads the agent, installs it as a system service (systemd or OpenRC, a LaunchDaemon, a Windows service) and enrolls the computer. It needs root or an administrator. On a Linux computer with neither systemd nor OpenRC it installs and enrolls but cannot start the agent by itself, and says so."),
 		app.Status("Computers enrolled with the agent", enrolled > 0, countText(enrolled, online)))
 	if enrolled == 0 {
 		install.Blocks = append(install.Blocks, app.Wait("Waiting for the first computer to enroll"))
@@ -189,10 +201,11 @@ func (c *Channel) Guide(ctx context.Context) (*app.Guide, error) {
 
 	verify := app.Step{ID: "verify", Title: "Check, update and remove", Optional: true, Blocks: []app.Block{
 		app.Text("**Check.** A new computer appears under **Devices** within seconds and its inventory fills in within a minute. On the computer itself:"),
-		app.Copy("Linux and macOS", "sudo forest-agent status"),
+		app.Copy("Linux", "sudo "+wire.LinuxBin+" status"),
+		app.Copy("macOS", "sudo "+wire.MacBin+" status"),
 		app.Copy("Windows (elevated)", "& \"$env:ProgramFiles\\Forest\\forest-agent.exe\" status"),
 		app.Text("**Update.** Run the install command again on the computer, with or without a token. An enrolled computer keeps its enrollment and its record; only the program is replaced."),
-		app.Text("**Remove.** Send the *Unenroll* command from the device page, or run `sudo forest-agent uninstall` on the computer. Both undo the settings the agent put in place where that is safe (a firewall it turned on stays on) and remove the service."),
+		app.Text("**Remove.** Send the *Unenroll* command from the device page, or run the same program with `uninstall` in place of `status` on the computer. Both put back the settings the agent changed where that is safe (a firewall it turned on stays on), say which ones they could not put back, and remove the service. *Unenroll* leaves the program file on the computer; `uninstall` removes it too."),
 		app.Text("What the agent collects, what it enforces on each system and how it talks to this server is written down in `docs/agent.md`."),
 	}}
 
@@ -226,7 +239,8 @@ func (c *Channel) Enrollment(ctx context.Context, tok *core.EnrollmentToken) ([]
 		{ID: "agent-linux", Channel: ID, Platforms: []core.Platform{core.Linux}, Title: "Install the Forest agent",
 			Summary: "Run one command in a terminal.", Blocks: []app.Block{
 				app.Text("Open a terminal on the computer and run:"), app.Copy("Install command", unix),
-				app.Text("It downloads the agent from this server, checks the download, installs it as a system service and enrolls the computer. It needs `sudo` and `curl`."), again}},
+				app.Text("It downloads the agent from this server, checks the download, installs it as a system service and enrolls the computer. It needs `sudo`."),
+				app.Copy("Without curl", unixInstallCommandWget(base, tok.Secret)), again}},
 		{ID: "agent-macos", Channel: ID, Platforms: []core.Platform{core.MacOS}, Title: "Install the Forest agent",
 			Summary: "Run one command in Terminal. Adds inventory and scripts; works alongside Apple management.", Blocks: []app.Block{
 				app.Text("Open **Terminal** and run the command. It asks for the password of an administrator of this Mac."), app.Copy("Install command", unix), again}},
@@ -291,12 +305,23 @@ func (c *Channel) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok, err := c.a.Store.EnrollmentTokenBySecret(r.Context(), req.Token)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		c.a.Log.Error("agent enroll: cannot look up the token", "err", err)
+		unavailable(w)
+		return
+	}
 	if err != nil || !tok.Usable() {
 		fail(w, 403, "bad_token", "this enrollment link is not valid any more")
 		return
 	}
 	reenroll := false
-	if link, err := c.a.Store.ChannelLink(r.Context(), ID, req.InstallID); err == nil {
+	link, err := c.a.Store.ChannelLink(r.Context(), ID, req.InstallID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		c.a.Log.Error("agent enroll: cannot look up the install id", "err", err)
+		unavailable(w)
+		return
+	}
+	if err == nil {
 		var st linkState
 		_ = json.Unmarshal(link.State, &st)
 		if req.PreviousSecret == "" || st.SecretHash == "" ||
@@ -318,36 +343,137 @@ func (c *Channel) handleEnroll(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		c.a.Log.Error("agent enroll", "err", err)
-		fail(w, 500, "internal", "enrollment failed")
+		unavailable(w)
 		return
 	}
 	writeJSON(w, 200, EnrollResponse{DeviceID: d.ID, Secret: secret})
 }
 
-// authenticate resolves the device behind a check-in.
-func (c *Channel) authenticate(r *http.Request) (*core.DeviceChannel, bool) {
-	secret := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+// How a request's credentials turned out.
+const (
+	authOK          = iota
+	authUnenrolled  // the server positively does not know these credentials
+	authMissing     // the request carries none
+	authUnavailable // the server could not find out
+)
+
+// authenticate resolves the device behind a request. Only a link that is
+// positively missing or a secret that positively does not match is
+// "unenrolled": that answer makes an agent stop managing its computer, so a
+// database that cannot be read must never produce it.
+func (c *Channel) authenticate(r *http.Request) (*core.DeviceChannel, int) {
+	secret, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	installID := r.Header.Get(wire.HeaderInstall)
-	if secret == "" || installID == "" {
-		return nil, false
+	if !bearer || secret == "" || installID == "" {
+		return nil, authMissing
 	}
 	link, err := c.a.Store.ChannelLink(r.Context(), ID, installID)
-	if err != nil {
-		return nil, false
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return nil, authUnenrolled
+	case err != nil:
+		c.a.Log.Error("agent: cannot look up an install id", "err", err)
+		return nil, authUnavailable
 	}
 	var st linkState
-	_ = json.Unmarshal(link.State, &st)
-	if st.SecretHash == "" || subtle.ConstantTimeCompare([]byte(st.SecretHash), []byte(app.HashSecret(secret))) != 1 {
-		return nil, false
+	if err := json.Unmarshal(link.State, &st); err != nil || st.SecretHash == "" {
+		c.a.Log.Error("agent: a device's stored credentials cannot be read", "device", link.DeviceID, "err", err)
+		return nil, authUnavailable
 	}
-	return link, true
+	if subtle.ConstantTimeCompare([]byte(st.SecretHash), []byte(app.HashSecret(secret))) != 1 {
+		return nil, authUnenrolled
+	}
+	return link, authOK
+}
+
+// refuse answers a request whose credentials did not check out.
+func refuse(w http.ResponseWriter, auth int) {
+	switch auth {
+	case authUnenrolled:
+		// The 401 that tells an agent it is no longer enrolled.
+		fail(w, 401, wire.ErrorUnenrolled, "this computer is not enrolled")
+	case authMissing:
+		fail(w, 400, "bad_request", "the request carries no agent credentials")
+	default:
+		unavailable(w)
+	}
+}
+
+// unavailable is the answer when the server could not look something up or
+// store a report. The agent keeps what it sent and tries again.
+func unavailable(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "30")
+	fail(w, 503, wire.ErrorUnavailable, "the server cannot answer right now; try again shortly")
+}
+
+// storeReports records everything a check-in reports. It returns an error
+// when something could not be stored; nothing is acknowledged then, and the
+// agent sends the same reports again. Every step can be repeated safely: a
+// command is finished once, the rest replaces what was there.
+func (c *Channel) storeReports(ctx context.Context, link *core.DeviceChannel, req *CheckinRequest) (left bool, err error) {
+	deviceID := link.DeviceID
+	for _, res := range req.Results {
+		cmd, err := c.a.Store.Command(ctx, res.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("read command: %w", err)
+		}
+		if cmd.DeviceID != deviceID {
+			continue
+		}
+		status := core.CmdSucceeded
+		if !res.OK {
+			status = core.CmdFailed
+		}
+		// Only a command that is still open changes, so a result that arrives
+		// twice is recorded once.
+		if err := c.a.FinishCommand(ctx, res.ID, status, core.ScriptResult{ExitCode: res.ExitCode, Output: res.Output}, res.Error); err != nil {
+			return false, fmt.Errorf("finish command: %w", err)
+		}
+		if cmd.Type == core.CmdUnenroll && res.OK {
+			left = true
+		}
+	}
+	for _, p := range req.Policies {
+		// A policy that was deleted meanwhile has nothing to report to.
+		if _, err := c.a.Store.Policy(ctx, p.ID); errors.Is(err, store.ErrNotFound) {
+			continue
+		} else if err != nil {
+			return false, fmt.Errorf("read policy: %w", err)
+		}
+		status := core.PolicyApplied
+		if !p.OK {
+			status = core.PolicyFailed
+		}
+		if err := c.a.ReportPolicy(ctx, deviceID, p.ID, ID, p.Version, status, p.Detail); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return false, fmt.Errorf("report policy: %w", err)
+		}
+	}
+	if req.Software != nil {
+		if err := c.a.Store.ReplaceSoftware(ctx, deviceID, req.Software); err != nil {
+			return false, fmt.Errorf("software: %w", err)
+		}
+	}
+	if req.Facts != nil {
+		if err := c.a.UpdateFacts(ctx, deviceID, ID, *req.Facts); err != nil {
+			return false, fmt.Errorf("facts: %w", err)
+		}
+	}
+	if left {
+		if err := c.a.Unenrolled(ctx, ID, link.ExternalID); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return false, fmt.Errorf("unenroll: %w", err)
+		}
+	}
+	return left, nil
 }
 
 func (c *Channel) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	link, ok := c.authenticate(r)
-	if !ok {
-		unenrolled(w)
+	link, auth := c.authenticate(r)
+	if auth != authOK {
+		refuse(w, auth)
 		return
 	}
 	var req CheckinRequest
@@ -357,110 +483,176 @@ func (c *Channel) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	deviceID := link.DeviceID
 	c.a.Seen(ctx, deviceID, ID)
 
-	for _, res := range req.Results {
-		cmd, err := c.a.Store.Command(ctx, res.ID)
-		if err != nil || cmd.DeviceID != deviceID {
-			continue
-		}
-		status := core.CmdSucceeded
-		if !res.OK {
-			status = core.CmdFailed
-		}
-		if err := c.a.FinishCommand(ctx, res.ID, status, core.ScriptResult{ExitCode: res.ExitCode, Output: res.Output}, res.Error); err != nil {
-			c.a.Log.Error("finish command", "err", err)
-		}
-		if cmd.Type == core.CmdUnenroll && res.OK {
-			if err := c.a.Unenrolled(ctx, ID, link.ExternalID); err != nil {
-				c.a.Log.Error("unenroll", "err", err)
-			}
-			writeJSON(w, 200, CheckinResponse{Commands: []Command{}})
-			return
-		}
-	}
-	for _, p := range req.Policies {
-		status := core.PolicyApplied
-		if !p.OK {
-			status = core.PolicyFailed
-		}
-		if err := c.a.ReportPolicy(ctx, deviceID, p.ID, ID, p.Version, status, p.Detail); err != nil && !errors.Is(err, store.ErrNotFound) {
-			c.a.Log.Warn("report policy", "err", err)
-		}
-	}
-	if req.Software != nil {
-		if err := c.a.Store.ReplaceSoftware(ctx, deviceID, req.Software); err != nil {
-			c.a.Log.Error("software", "err", err)
-		}
-	}
-	if req.Facts != nil {
-		if err := c.a.UpdateFacts(ctx, deviceID, ID, *req.Facts); err != nil {
-			c.a.Log.Error("facts", "err", err)
-		}
-	}
-
-	resp, err := c.work(ctx, deviceID, req.PolicyHash)
+	left, err := c.storeReports(ctx, link, &req)
 	if err != nil {
-		c.a.Log.Error("agent checkin", "err", err)
-		fail(w, 500, "internal", "check-in failed")
+		c.a.Log.Error("agent: a check-in's reports could not be stored", "device", deviceID, "err", err)
+		unavailable(w)
 		return
 	}
+	if left || req.ReportsOnly {
+		// An agent that has left or is stopping gets no work: it could not
+		// carry it out, and a claimed command would never run.
+		writeJSON(w, 200, CheckinResponse{Commands: []Command{}, PolicyHash: req.PolicyHash, IntervalSeconds: 60})
+		return
+	}
+
+	resp, err := c.work(ctx, deviceID, req.PolicyHash, true)
 	// Long poll: nothing to do yet, so wait for a wake-up, checking the
 	// database now and then in case another replica queued the work.
-	if wait := min(req.WaitSeconds, wire.MaxWaitSeconds); wait > 0 && len(resp.Commands) == 0 && resp.Policies == nil {
+	if wait := min(req.WaitSeconds, wire.MaxWaitSeconds); err == nil && wait > 0 && len(resp.Commands) == 0 && resp.Policies == nil {
 		deadline := time.Now().Add(time.Duration(wait) * time.Second)
-		for time.Now().Before(deadline) && ctx.Err() == nil {
+		for time.Now().Before(deadline) {
 			c.a.WaitWake(ctx, deviceID, min(5*time.Second, time.Until(deadline)))
-			if resp, err = c.work(ctx, deviceID, req.PolicyHash); err != nil || len(resp.Commands) > 0 || resp.Policies != nil {
+			if ctx.Err() != nil {
+				return // the agent hung up: claim nothing for it
+			}
+			if resp, err = c.work(ctx, deviceID, req.PolicyHash, false); err != nil || len(resp.Commands) > 0 || resp.Policies != nil {
 				break
 			}
 		}
-		if err != nil {
-			fail(w, 500, "internal", "check-in failed")
-			return
-		}
+	}
+	if err != nil {
+		c.a.Log.Error("agent: check-in", "device", deviceID, "err", err)
+		unavailable(w)
+		return
 	}
 	writeJSON(w, 200, resp)
 }
 
-// work gathers what the device should do now: queued commands and, if the
-// desired policy set changed since policyHash, the policies.
-func (c *Channel) work(ctx context.Context, deviceID, policyHash string) (*CheckinResponse, error) {
+// work gathers what the device should do now: the policies, if the desired
+// set changed since policyHash, and queued commands. Commands are claimed
+// last and only as far as they fit into the answer, because a claimed command
+// that does not reach the agent never runs.
+func (c *Channel) work(ctx context.Context, deviceID, policyHash string, reportOversize bool) (*CheckinResponse, error) {
 	resp := &CheckinResponse{Commands: []Command{}, IntervalSeconds: 60}
-	cmds, err := c.a.ClaimCommands(ctx, deviceID, ID, 20)
-	if err != nil {
-		return nil, err
-	}
-	for _, cmd := range cmds {
-		resp.Commands = append(resp.Commands, Command{ID: cmd.ID, Type: cmd.Type, Payload: cmd.Payload})
-	}
 	desired, err := c.a.DesiredPolicies(ctx, deviceID, ID)
 	if err != nil {
 		return nil, err
 	}
 	pols := make([]Policy, 0, len(desired))
-	for _, d := range desired {
-		pols = append(pols, Policy{ID: d.ID, Name: d.Name, Version: d.Version, Priority: d.Priority, Settings: d.Settings, Spec: d.Spec})
+	room := wire.MaxPoliciesBytes
+	for _, d := range desired { // highest priority first
+		p := Policy{ID: d.ID, Name: d.Name, Version: d.Version, Priority: d.Priority, Settings: d.Settings, Spec: d.Spec}
+		size := encodedSize(p)
+		if size > room {
+			if reportOversize {
+				detail := fmt.Sprintf("not sent to the agent: this policy takes %d KB and the policies of one computer may take %d KB together. Shorten its scripts or split them into commands.", size>>10, wire.MaxPoliciesBytes>>10)
+				if err := c.a.ReportPolicy(ctx, deviceID, p.ID, ID, p.Version, core.PolicyFailed, detail); err != nil && !errors.Is(err, store.ErrNotFound) {
+					return nil, err
+				}
+			}
+			continue
+		}
+		room -= size
+		pols = append(pols, p)
 	}
 	b, _ := json.Marshal(pols)
 	resp.PolicyHash = app.HashSecret(string(b))[:16]
+	budget := wire.MaxResponseBytes - 4096
 	if resp.PolicyHash != policyHash {
 		resp.Policies = &pols
+		budget -= len(b)
+	}
+	if resp.Commands, err = c.claim(ctx, deviceID, budget); err != nil {
+		return nil, err
 	}
 	return resp, nil
 }
 
-// unenrolled is the 401 that tells an agent it is no longer enrolled: it
-// stops working and waits to be enrolled again.
-func unenrolled(w http.ResponseWriter) {
-	fail(w, 401, wire.ErrorUnenrolled, "this computer is not enrolled")
+func encodedSize(v any) int {
+	b, _ := json.Marshal(v)
+	return len(b) + 1
+}
+
+// maxCommandsPerAnswer is how many commands one check-in hands out.
+const maxCommandsPerAnswer = 20
+
+// claim hands out the oldest queued commands that fit into budget bytes. It
+// looks at the queue first and claims only what it has measured; a command
+// too large for any answer fails here with a message instead of being marked
+// sent and lost.
+func (c *Channel) claim(ctx context.Context, deviceID string, budget int) ([]Command, error) {
+	out := []Command{}
+	lock := &c.claims[fnv32(deviceID)%uint32(len(c.claims))]
+	lock.Lock()
+	defer lock.Unlock()
+
+	queued, _, err := c.a.Store.Commands(ctx, store.CommandFilter{DeviceID: deviceID, Status: core.CmdQueued, Limit: 200})
+	if err != nil {
+		return nil, err
+	}
+	if len(queued) == 0 {
+		return out, nil
+	}
+	sort.SliceStable(queued, func(i, j int) bool { // oldest first, as ClaimCommands hands them out
+		if !queued[i].CreatedAt.Equal(queued[j].CreatedAt.Time) {
+			return queued[i].CreatedAt.Before(queued[j].CreatedAt.Time)
+		}
+		return queued[i].ID < queued[j].ID
+	})
+	now := time.Now()
+	planned := map[string]int{}
+	left := budget
+	for _, cmd := range queued {
+		if cmd.Channel != ID || (!cmd.ExpiresAt.IsZero() && cmd.ExpiresAt.Before(now)) {
+			continue
+		}
+		size := encodedSize(Command{ID: cmd.ID, Type: cmd.Type, Payload: cmd.Payload})
+		if size > wire.MaxCommandBytes {
+			msg := fmt.Sprintf("this command is too large to send to the agent: %d KB, and the limit is %d KB. Send a shorter script, or have the script download what it needs.", size>>10, wire.MaxCommandBytes>>10)
+			if err := c.a.FinishCommand(ctx, cmd.ID, core.CmdFailed, nil, msg); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if size > left || len(planned) == maxCommandsPerAnswer {
+			break // the rest waits for the next check-in
+		}
+		left -= size
+		planned[cmd.ID] = size
+	}
+	// Claiming also expires what is overdue, so it runs even for nothing.
+	cmds, err := c.a.ClaimCommands(ctx, deviceID, ID, len(planned))
+	if err != nil {
+		return nil, err
+	}
+	used := 0
+	for _, cmd := range cmds {
+		wc := Command{ID: cmd.ID, Type: cmd.Type, Payload: cmd.Payload}
+		size, known := planned[cmd.ID]
+		if !known {
+			// Another server claimed what was measured and this one got a
+			// newer command instead. It is sent if it fits.
+			size = encodedSize(wc)
+		}
+		if size > wire.MaxCommandBytes || used+size > budget {
+			msg := "the server could not fit this command into one answer to the agent, so it was not sent. Send it again."
+			if err := c.a.FinishCommand(ctx, cmd.ID, core.CmdFailed, nil, msg); err != nil {
+				c.a.Log.Error("agent: a claimed command could be neither sent nor failed", "command", cmd.ID, "err", err)
+			}
+			continue
+		}
+		used += size
+		out = append(out, wc)
+	}
+	return out, nil
+}
+
+func fnv32(s string) uint32 {
+	h := uint32(2166136261)
+	for i := 0; i < len(s); i++ {
+		h = (h ^ uint32(s[i])) * 16777619
+	}
+	return h
 }
 
 // handleStatus tells an agent whether its credentials are still good. Unlike
 // a check-in it hands out no work, so the installer can ask before deciding
 // whether a computer needs to enroll again.
 func (c *Channel) handleStatus(w http.ResponseWriter, r *http.Request) {
-	link, ok := c.authenticate(r)
-	if !ok {
-		unenrolled(w)
+	link, auth := c.authenticate(r)
+	if auth != authOK {
+		refuse(w, auth)
 		return
 	}
 	writeJSON(w, 200, wire.StatusResponse{DeviceID: link.DeviceID})
@@ -468,14 +660,14 @@ func (c *Channel) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 // handleLeave is `forest-agent uninstall` saying goodbye.
 func (c *Channel) handleLeave(w http.ResponseWriter, r *http.Request) {
-	link, ok := c.authenticate(r)
-	if !ok {
-		unenrolled(w)
+	link, auth := c.authenticate(r)
+	if auth != authOK {
+		refuse(w, auth)
 		return
 	}
 	if err := c.a.Unenrolled(r.Context(), ID, link.ExternalID); err != nil && !errors.Is(err, store.ErrNotFound) {
 		c.a.Log.Error("agent leave", "err", err)
-		fail(w, 500, "internal", "could not record that the agent was removed")
+		unavailable(w)
 		return
 	}
 	writeJSON(w, 200, struct{}{})
