@@ -56,6 +56,15 @@ func (s *Store) InsertGroup(ctx context.Context, g *core.Group) error {
 	return err
 }
 
+// EnsureGroup inserts a built-in group unless it already exists. Replicas
+// starting together all call it; only one insert lands.
+func (s *Store) EnsureGroup(ctx context.Context, g *core.Group) error {
+	_, err := s.Exec(ctx, `INSERT INTO device_groups (id, name, description, dynamic, rule, builtin, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (id) DO NOTHING`,
+		g.ID, g.Name, g.Description, g.Dynamic, ruleJSON(g.Rule), g.Builtin, g.CreatedAt)
+	return err
+}
+
 func (s *Store) UpdateGroup(ctx context.Context, g *core.Group) error {
 	_, err := s.Exec(ctx, `UPDATE device_groups SET name = ?, description = ?, dynamic = ?, rule = ? WHERE id = ?`,
 		g.Name, g.Description, g.Dynamic, ruleJSON(g.Rule), g.ID)
