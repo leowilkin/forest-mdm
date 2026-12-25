@@ -61,6 +61,8 @@ for (const v of VARIANTS) {
     ["audit", "/audit"],
     ["setup", "/setup"],
     ["setup-agent", "/setup/agent"],
+    ["setup-apple", "/setup/apple"],
+    ["setup-windows", "/setup/windows"],
     ["setup-android", "/setup/android"],
     ["settings-general", "/settings/general"],
     ["settings-people", "/settings/people"],

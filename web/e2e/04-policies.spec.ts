@@ -22,7 +22,7 @@ test("a policy is built from a form, and every setting says which platforms can 
   await expect(passcode).toContainText("Also on iOS, iPadOS and Android once Apple devices and Android devices are set up");
   await expect(passcode).toContainText("Not on tvOS");
   const wifi = page.getByRole("region", { name: "Wi-Fi" });
-  await expect(wifi).toContainText("Nothing that is set up can enforce this yet.");
+  await expect(wifi).toContainText("Not enforced yet. It will work on macOS, iOS, iPadOS, tvOS, Android and Windows once");
   await expect(wifi.getByRole("listitem")).toHaveCount(0);
 
   await passcode.getByRole("switch", { name: "Not managed" }).click();

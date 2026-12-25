@@ -22,9 +22,10 @@ import { ComplianceBadge, DeviceName, Presence, useGroups } from "./shared";
 
 const LIMIT = 25;
 
-const COLUMNS: { key: string; label: string; sort?: string; hide?: "md" | "lg" }[] = [
+const COLUMNS: { key: string; label: string; sort?: string; hide?: "sm" | "md" | "lg" }[] = [
   { key: "name", label: "Name", sort: "name" },
-  { key: "platform", label: "Platform", sort: "platform" },
+  // On a phone the icon next to the name already says the platform.
+  { key: "platform", label: "Platform", sort: "platform", hide: "sm" },
   { key: "os", label: "OS version", sort: "os_version", hide: "lg" },
   { key: "user", label: "Owner", sort: "user", hide: "md" },
   { key: "compliance", label: "Compliance", hide: "md" },
@@ -326,7 +327,7 @@ export function DevicesPage() {
                       <DeviceName device={d} />
                       <div className="table__sub">{[d.model, d.serial].filter(Boolean).join(", ")}</div>
                     </td>
-                    <td>{platformLabel(d.platform)}</td>
+                    <td className="col-sm">{platformLabel(d.platform)}</td>
                     <td className="col-lg">{d.os_version || <span className="muted">Unknown</span>}</td>
                     <td className="col-md">{d.assigned_user || <span className="muted">Nobody</span>}</td>
                     <td className="col-md">{d.status === "enrolled" ? <ComplianceBadge compliant={d.compliant} /> : null}</td>

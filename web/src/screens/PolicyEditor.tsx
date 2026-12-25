@@ -45,7 +45,7 @@ export function Supports({ caps, setting }: { caps: Capabilities | undefined; se
       <p className="caps caps--none">
         <Icon name="warning" size={15} />
         {later.length > 0
-          ? `Nothing that is set up can enforce this yet. It will work on ${laterText}. Until then it is saved but has no effect.`
+          ? `Not enforced yet. It will work on ${laterText}.`
           : "Nothing Forest is connected to can enforce this yet, on any platform. It is saved but has no effect."}
       </p>
     );

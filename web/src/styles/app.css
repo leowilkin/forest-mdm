@@ -1149,6 +1149,11 @@
     display: none;
   }
 }
+@media (max-width: 520px) {
+  .col-sm {
+    display: none;
+  }
+}
 
 /* a device name with its platform glyph */
 .devname {

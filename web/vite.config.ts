@@ -11,7 +11,7 @@ export default defineConfig({
   plugins: [react()],
   server: { host: "127.0.0.1", port: Number(process.env.FOREST_WEB_PORT ?? 5173), strictPort: true, proxy },
   preview: { proxy },
-  build: { outDir: "dist", assetsDir: "assets", sourcemap: false, target: "es2022" },
+  build: { outDir: "dist", assetsDir: "assets", sourcemap: false, target: "es2022", chunkSizeWarningLimit: 700 },
   test: {
     environment: "jsdom",
     setupFiles: ["src/test/setup.ts"],

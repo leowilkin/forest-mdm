@@ -489,6 +489,9 @@ input[type="file"].input::file-selector-button {
 .seg {
   display: grid;
   gap: 5px;
+  /* A fieldset, and a grid track, are as wide as their content unless told otherwise. */
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
 }
 .seg__legend {
   font-weight: 600;
@@ -504,6 +507,8 @@ input[type="file"].input::file-selector-button {
   gap: 2px;
   width: max-content;
   max-width: 100%;
+  flex-wrap: wrap;
+  justify-self: start;
 }
 .seg__opt {
   position: relative;
