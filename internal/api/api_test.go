@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"forestmdm/internal/op"
 	"io"
 	"log/slog"
 	"net/http"
@@ -668,5 +670,69 @@ func TestPasswordChangeRacesSignIn(t *testing.T) {
 	}
 	if code := h.do("DELETE", "/api/v1/users/"+u.ID, nil, h.token, nil); code != 409 {
 		t.Fatalf("removing the last administrator: want 409, got %d", code)
+	}
+}
+
+// An enrollment link made for one device adds a channel to that device.
+func TestDeviceBoundEnrollmentLink(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	ctx := context.Background()
+	var tok struct{ Secret string }
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"name": "t"}, &tok)
+	ag := &agentClient{h: h, installID: "install-bound"}
+	if code := ag.enroll(tok.Secret, core.MacOS, "mac"); code != 200 {
+		t.Fatalf("enroll: %d", code)
+	}
+
+	var bound struct {
+		ID, Secret, DeviceID string
+		MaxUses              int       `json:"max_uses"`
+		ExpiresAt            core.Time `json:"expires_at"`
+	}
+	if code := h.do("POST", "/api/v1/enrollment-tokens", map[string]any{"device_id": "nope"}, h.token, nil); code != 422 {
+		t.Fatalf("link for a missing device: want 422, got %d", code)
+	}
+	h.must("POST", "/api/v1/enrollment-tokens", map[string]any{"device_id": ag.deviceID}, &bound)
+	if bound.MaxUses != 1 || bound.ExpiresAt.IsZero() {
+		t.Fatalf("a device link must be single use and expire: %+v", bound)
+	}
+	token := func() *core.EnrollmentToken {
+		tk, err := h.app.Store.EnrollmentTokenBySecret(ctx, bound.Secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	status := func(err error) int {
+		var oe *op.Error
+		if errors.As(err, &oe) {
+			return oe.Status
+		}
+		return 0
+	}
+	// Wrong platform and a channel the device already has are refused without using the link up.
+	if _, err := h.app.Enroll(ctx, app.EnrollRequest{Channel: "native", ExternalID: "ext-1", Platform: core.Windows, Token: token()}); status(err) != 409 {
+		t.Fatalf("other platform: want 409, got %v", err)
+	}
+	if _, err := h.app.Enroll(ctx, app.EnrollRequest{Channel: "agent", ExternalID: "another-install", Platform: core.MacOS, Token: token()}); status(err) != 409 {
+		t.Fatalf("channel already connected: want 409, got %v", err)
+	}
+	d, err := h.app.Enroll(ctx, app.EnrollRequest{Channel: "native", ExternalID: "ext-1", Platform: core.MacOS, Serial: "SER-0001", Token: token()})
+	if err != nil || d.ID != ag.deviceID {
+		t.Fatalf("bound enrollment should join the existing device: %v %+v", err, d)
+	}
+	links, _ := h.app.Store.DeviceChannels(ctx, ag.deviceID)
+	if len(links) != 2 {
+		t.Fatalf("want two channels on one device, got %d", len(links))
+	}
+	var list struct{ Total int }
+	h.must("GET", "/api/v1/devices", nil, &list)
+	if list.Total != 1 {
+		t.Fatalf("want one device, got %d", list.Total)
+	}
+	// The link worked once.
+	if _, err := h.app.Enroll(ctx, app.EnrollRequest{Channel: "other", ExternalID: "ext-2", Platform: core.MacOS, Token: token()}); status(err) != 403 {
+		t.Fatalf("second use: want 403, got %v", err)
 	}
 }

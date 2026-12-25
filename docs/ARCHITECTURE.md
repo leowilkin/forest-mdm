@@ -47,6 +47,10 @@ is something the device says about itself, so a new enrollment always gets its
 own record. `devices.get` lists other records that report the same hardware
 (`same_hardware`) and an administrator joins them with `devices.merge`, which
 only accepts two records of the same platform that do not share a channel.
+To connect a second channel without a detour through two records, an
+administrator creates an enrollment link for that device
+(`enrollment_tokens.create` with `device_id`). It works once, expires, and
+whatever enrolls with it becomes another channel of that device.
 
 Everything an admin does is expressed once, platform-neutrally, and each
 channel translates:
