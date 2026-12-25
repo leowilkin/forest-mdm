@@ -175,7 +175,7 @@ func (c *channel) soap(w http.ResponseWriter, r *http.Request) {
 	// identity. Never use caller-supplied hardware identifiers to select a link.
 	ctx, release, ok := c.acquire(ctx, id)
 	if !ok {
-		e.fault(w, 503, "Enrollment busy. Retry shortly.")
+		e.fault(w, 409, "This device is already enrolling or syncing. Wait for it to finish and check its enrollment.")
 		return
 	}
 	defer release()
