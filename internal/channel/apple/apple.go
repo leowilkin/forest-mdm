@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"forestmdm/internal/safeplist"
 	"github.com/micromdm/nanomdm/mdm"
 	"github.com/micromdm/nanomdm/service"
-	"github.com/micromdm/plist"
 	"github.com/smallstep/pkcs7"
 
 	"forestmdm/internal/app"
@@ -109,7 +109,7 @@ func (c *channel) signed(checkin bool) http.HandlerFunc {
 			return
 		}
 		var envelope struct{ UDID, UserID, UserShortName, EnrollmentUserID, MessageType string }
-		if plist.Unmarshal(body, &envelope) != nil || envelope.UDID == "" || len(envelope.UDID) > 128 {
+		if safeplist.Unmarshal(body, &envelope) != nil || envelope.UDID == "" || len(envelope.UDID) > 128 {
 			http.Error(w, "Include the device identifier.", 400)
 			return
 		}
@@ -275,7 +275,7 @@ func (c *channel) Authenticate(r *mdm.Request, m *mdm.Authenticate) error {
 			return op.Conflict("This device is already managed. Remove the old enrollment before installing a new profile.")
 		}
 		var auth identity
-		if err = plist.Unmarshal(m.Raw, &auth); err != nil {
+		if err = safeplist.Unmarshal(m.Raw, &auth); err != nil {
 			return denied
 		}
 		// Limit simultaneous installations for this UDID across links.

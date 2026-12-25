@@ -13,7 +13,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"github.com/micromdm/plist"
+	"forestmdm/internal/safeplist"
 
 	"forestmdm/internal/core"
 )
@@ -99,7 +99,7 @@ func readUDIF(r io.ReaderAt, size int64) ([]udifPart, error) {
 			} `plist:"blkx"`
 		} `plist:"resource-fork"`
 	}
-	if err := plist.Unmarshal(raw, &doc); err != nil {
+	if err := safeplist.Unmarshal(raw, &doc); err != nil {
 		return nil, unreadable("this disk image's chunk table cannot be read")
 	}
 	var parts []udifPart
@@ -398,7 +398,7 @@ func dmgAppInfo(name string, ra io.ReaderAt, n int64) (*dmgInfo, error) {
 		Version string `plist:"CFBundleVersion"`
 		MinOS   string `plist:"LSMinimumSystemVersion"`
 	}
-	if err := plist.Unmarshal(raw, &p); err != nil {
+	if err := safeplist.Unmarshal(raw, &p); err != nil {
 		return nil, fmt.Errorf("%s's Info.plist cannot be read", name)
 	}
 	if p.ID == "" {

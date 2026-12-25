@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"time"
 
+	"forestmdm/internal/safeplist"
 	"github.com/micromdm/nanomdm/mdm"
 	"github.com/micromdm/plist"
 
@@ -125,7 +126,7 @@ func adminJob(cmd *core.Command, d *core.Device, s *deviceState) (*job, error) {
 			return nil, errors.New("provide a bundle id, itunes_store_id or manifest url")
 		}
 	case core.CmdRaw:
-		if plist.Unmarshal([]byte(in.Plist), &fields) != nil {
+		if safeplist.Unmarshal([]byte(in.Plist), &fields) != nil {
 			return nil, errors.New("supply the command XML in the plist field")
 		}
 		if nested, ok := fields["Command"].(dict); ok {
@@ -232,7 +233,7 @@ func (c *channel) result(ctx context.Context, d *core.Device, s *deviceState, m 
 	}
 	if j.Type == core.CmdLocate || j.Type == core.CmdRaw || j.Type == core.CmdInstallApp {
 		var response dict
-		if err := plist.Unmarshal(m.Raw, &response); err != nil {
+		if err := safeplist.Unmarshal(m.Raw, &response); err != nil {
 			return err
 		}
 		for _, key := range []string{"Latitude", "Longitude", "Altitude", "Timestamp", "HorizontalAccuracy", "VerticalAccuracy", "State", "Identifier"} {

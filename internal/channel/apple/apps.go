@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"forestmdm/internal/safeplist"
 	"github.com/micromdm/plist"
 
 	"forestmdm/internal/app"
@@ -215,7 +216,7 @@ func (c *channel) appResult(ctx context.Context, d *core.Device, s *deviceState,
 	if j.AppCheck != nil {
 		if failure == "" {
 			var resp struct{ InstalledApplicationList []application }
-			if err := plist.Unmarshal(raw, &resp); err != nil {
+			if err := safeplist.Unmarshal(raw, &resp); err != nil {
 				return err
 			}
 			var list []core.Software

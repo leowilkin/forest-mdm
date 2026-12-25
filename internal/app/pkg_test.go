@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -97,6 +98,17 @@ func TestReadPkg(t *testing.T) {
 		// Unsigned, there is nothing to protect: the package still reads.
 		if _, err := readSpec(t, testpkg.Spec{Components: []testpkg.Component{notes}, NoChecksums: true}); err != nil {
 			t.Fatal(err)
+		}
+	})
+
+	t.Run("too many components", func(t *testing.T) {
+		var many []testpkg.Component
+		for i := range maxComponents + 1 {
+			many = append(many, testpkg.Component{ID: fmt.Sprintf("test.example.part%d.pkg", i), Version: "1.0", Location: "/usr/local"})
+		}
+		_, err := readSpec(t, testpkg.Spec{Product: true, Title: "Example Parts", ProductID: "test.example.parts", ProductVer: "1.0", Components: many})
+		if err == nil || !strings.Contains(err.Error(), "more than 64 component packages") {
+			t.Fatalf("err = %v", err)
 		}
 	})
 

@@ -474,12 +474,13 @@ func readPkg(r io.ReaderAt, size int64) (*pkgInfo, error) {
 		if err := xml.Unmarshal(raw, dist); err != nil {
 			return nil, errors.New("the package's Distribution file is not valid XML")
 		}
+		seen := 0
 		for _, f := range x.toc.Files {
 			if f.Type == "directory" && strings.HasSuffix(f.Name, ".pkg") {
-				if len(infos) == maxComponents {
+				if seen++; seen > maxComponents {
 					return nil, fmt.Errorf("this package holds more than %d component packages, more than Forest reads", maxComponents)
 				}
-				pi, err := x.packageInfo(f.Name + "/PackageInfo")
+				pi, err := x.packageInfoIn(f.Files)
 				if errors.Is(err, errNoPackageInfo) {
 					continue
 				}
@@ -490,7 +491,7 @@ func readPkg(r io.ReaderAt, size int64) (*pkgInfo, error) {
 			}
 		}
 	} else {
-		pi, err := x.packageInfo("PackageInfo")
+		pi, err := x.packageInfoIn(x.toc.Files)
 		if errors.Is(err, errNoPackageInfo) {
 			return nil, errors.New("this package has neither a Distribution nor a PackageInfo file, so Forest cannot tell what it installs")
 		}
@@ -582,8 +583,16 @@ func readPkg(r io.ReaderAt, size int64) (*pkgInfo, error) {
 
 var errNoPackageInfo = errors.New("no PackageInfo file")
 
-func (x *xarArchive) packageInfo(name string) (*pkgPackageInfo, error) {
-	f := x.find(name)
+// packageInfoIn reads the PackageInfo file among files (a component's
+// directory listing, or the archive root).
+func (x *xarArchive) packageInfoIn(files []xarFile) (*pkgPackageInfo, error) {
+	var f *xarFile
+	for i := range files {
+		if files[i].Name == "PackageInfo" {
+			f = &files[i]
+			break
+		}
+	}
 	if f == nil {
 		return nil, errNoPackageInfo
 	}

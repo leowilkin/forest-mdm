@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"forestmdm/internal/safeplist"
 	"github.com/google/uuid"
 	"github.com/micromdm/plist"
 
@@ -192,7 +193,7 @@ func compile(p *core.Policy, d *core.Device) ([]byte, error) {
 				PayloadType    string
 				PayloadContent []dict
 			}
-			if plist.Unmarshal([]byte(xml), &doc) != nil || doc.PayloadType != "Configuration" || len(doc.PayloadContent) == 0 {
+			if safeplist.Unmarshal([]byte(xml), &doc) != nil || doc.PayloadType != "Configuration" || len(doc.PayloadContent) == 0 {
 				return nil, errors.New("provide a complete XML configuration profile with payloads")
 			}
 			content = append(content, doc.PayloadContent...)

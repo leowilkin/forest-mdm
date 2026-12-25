@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/micromdm/plist"
+	"forestmdm/internal/safeplist"
 	"github.com/smallstep/pkcs7"
 
 	"forestmdm/internal/core"
@@ -64,7 +64,7 @@ func readIPA(r io.ReaderAt, size int64, now time.Time) (*ipaInfo, error) {
 		UIDeviceFamily             []int
 		CFBundleSupportedPlatforms []string
 	}
-	if err := plist.Unmarshal(raw, &p); err != nil {
+	if err := safeplist.Unmarshal(raw, &p); err != nil {
 		return nil, fmt.Errorf("the app's Info.plist cannot be read: %v", err)
 	}
 	if p.CFBundleIdentifier == "" {
@@ -130,7 +130,7 @@ func readProfile(der []byte, now time.Time) (*core.AppSigning, error) {
 		ProvisionedDevices   []string
 		Entitlements         map[string]any
 	}
-	if err := plist.Unmarshal(sig.Content, &p); err != nil {
+	if err := safeplist.Unmarshal(sig.Content, &p); err != nil {
 		return nil, errors.New("the provisioning profile inside the app cannot be read. Export the app again from Xcode")
 	}
 	s := &core.AppSigning{Team: p.TeamName, ProfileName: p.Name, ExpiresAt: core.At(p.ExpirationDate)}
