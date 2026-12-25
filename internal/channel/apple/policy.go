@@ -20,6 +20,18 @@ func (c *channel) nextPolicy(ctx context.Context, d *core.Device, s *deviceState
 	if err != nil {
 		return nil, err
 	}
+	// Reassignment at the same version (or a device merge) can recreate
+	// a pending status after a previous installation was acknowledged.
+	statuses, err := c.a.Store.PolicyStatuses(ctx, d.ID, "")
+	if err != nil {
+		return nil, err
+	}
+	pending := map[string]bool{}
+	for _, status := range statuses {
+		if status.Channel == ID && status.Status == core.PolicyPending {
+			pending[status.PolicyID] = true
+		}
+	}
 	keep := map[string]bool{}
 	for _, p := range desired {
 		keep[p.ID] = true
@@ -32,7 +44,7 @@ func (c *channel) nextPolicy(ctx context.Context, d *core.Device, s *deviceState
 			delete(s.Profiles, id)
 			continue
 		}
-		if time.Now().Before(state.RetryAt) {
+		if state.Version == 0 && time.Now().Before(state.RetryAt) {
 			continue
 		}
 		j := &job{PolicyID: id, Remove: true}
@@ -40,10 +52,7 @@ func (c *channel) nextPolicy(ctx context.Context, d *core.Device, s *deviceState
 	}
 	for _, p := range desired {
 		state := s.Profiles[p.ID]
-		if state.Version == p.Version && state.RetryAt.IsZero() {
-			continue
-		}
-		if state.Version == p.Version && time.Now().Before(state.RetryAt) {
+		if !pending[p.ID] && state.Version == p.Version && (state.RetryAt.IsZero() || time.Now().Before(state.RetryAt)) {
 			continue
 		}
 		raw, err := compile(p.Policy, d)

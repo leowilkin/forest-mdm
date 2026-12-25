@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/url"
 	"time"
 
 	"github.com/micromdm/nanomdm/mdm"
@@ -99,7 +100,7 @@ func adminJob(cmd *core.Command, d *core.Device, s *deviceState) (*job, error) {
 		fields["RequestType"] = "InstallApplication"
 		switch {
 		case in.URL != "":
-			if !https(in.URL) {
+			if u, err := url.Parse(in.URL); err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
 				return nil, errors.New("provide an HTTPS app manifest URL")
 			}
 			fields["ManifestURL"] = in.URL
@@ -216,6 +217,14 @@ func (c *channel) CommandAndReportResults(r *mdm.Request, m *mdm.CommandResults)
 		return nil, err
 	}
 	c.a.Seen(ctx, link.DeviceID, ID)
+	// A connection can drop after commit but before the next command
+	// reaches the client. A repeated result must not advance the queue twice.
+	if m.Status != "Idle" && m.CommandUUID != "" && m.CommandUUID == s.LastResult {
+		if s.Current == nil {
+			return nil, nil
+		}
+		return mdm.DecodeCommand(s.Current.Wire)
+	}
 	if m.Status != "Idle" {
 		if s.Current == nil || m.CommandUUID != s.Current.UUID {
 			return nil, denied
@@ -236,8 +245,9 @@ func (c *channel) CommandAndReportResults(r *mdm.Request, m *mdm.CommandResults)
 		if err = c.result(ctx, d, s, m); err != nil {
 			return nil, err
 		}
+		s.LastResult = m.CommandUUID
 		if leaving {
-			return nil, c.a.Unenrolled(ctx, ID, m.UDID)
+			return nil, c.depart(ctx, link)
 		}
 	}
 	if s.Current == nil {

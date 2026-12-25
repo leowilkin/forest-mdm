@@ -311,6 +311,9 @@ func TestManagement(t *testing.T) {
 	h.api("POST", "/policies", dict{"name": "Baseline", "group_ids": []string{"all"}, "spec": dict{"passcode": dict{"required": true, "min_length": 6}}}, &policy)
 	info := d.next(wire{}, nil, deviceInfo)
 	sec := d.next(info, dict{"QueryResponses": dict{"DeviceName": "Test tablet", "SerialNumber": "SER-0002", "ProductName": "iPad17,1", "ModelName": "iPad", "OSVersion": "26.0", "BuildVersion": "TEST", "DeviceCapacity": 128.0, "AvailableDeviceCapacity": 60.0, "BatteryLevel": 0.71, "IsSupervised": true, "WiFiMAC": "02:00:00:00:00:01", "ServiceSubscriptions": []dict{{"IMEI": "TEST-IMEI"}}}}, securityInfo)
+	if retry := d.next(info, nil, securityInfo); retry.CommandUUID != sec.CommandUUID {
+		t.Fatal("duplicate response advanced inventory")
+	}
 	apps := d.next(sec, dict{"SecurityInfo": dict{"PasscodePresent": true}}, appList)
 	install := d.next(apps, dict{"InstalledApplicationList": []dict{{"Name": "Test App", "Identifier": "test.example.app", "ShortVersion": "1.1"}}}, "InstallProfile")
 	var installed dict
@@ -334,6 +337,17 @@ func TestManagement(t *testing.T) {
 	h.api("GET", path+"/compliance", nil, &compliance)
 	if len(compliance.Policies) != 1 || compliance.Policies[0].Status != core.PolicyApplied {
 		t.Fatal(compliance)
+	}
+	testCredential := app.NewSecret(12)
+	h.api("PATCH", "/policies/"+policy.ID, dict{"spec": dict{"wifi": []dict{{"ssid": "Test", "security": "wpa2", "password": testCredential}}}}, &policy)
+	replacement := d.next(wire{}, nil, "InstallProfile")
+	if !bytes.Contains(replacement.Command["Payload"].([]byte), []byte(testCredential)) {
+		t.Fatal("missing Wi-Fi credential")
+	}
+	d.next(replacement, dict{"Status": "Error", "ErrorChain": []dict{{"ErrorCode": 42, "LocalizedDescription": testCredential}}}, "")
+	h.api("GET", path+"/compliance", nil, &compliance)
+	if compliance.Policies[0].Status != core.PolicyFailed || compliance.Policies[0].Version != policy.Version || strings.Contains(compliance.Policies[0].Detail, testCredential) {
+		t.Fatal("incorrect policy failure")
 	}
 	var cmd core.Command
 	h.api("POST", path+"/commands", dict{"type": "clear_passcode"}, &cmd)
@@ -381,16 +395,31 @@ func TestIdentityBinding(t *testing.T) {
 	b := h.device("DEVICE-B")
 	b.auth(200)
 	b.update(200)
+	target := b.next(wire{}, nil, deviceInfo)
 	a.udid = b.udid
 	a.auth(403)
 	a.update(403)
 	a.send(dict{"Status": "Idle"}, 403)
-	a.send(dict{"Status": "Acknowledged", "CommandUUID": "wrong"}, 403)
+	a.send(dict{"Status": "Acknowledged", "CommandUUID": target.CommandUUID, "QueryResponses": dict{"DeviceName": "wrong"}}, 403)
 	a.send(dict{"MessageType": "CheckOut"}, 403)
 	raw, err := plist.Marshal(dict{"UDID": b.udid, "Status": "Idle"})
 	check(t, err)
 	h.request("PUT", "/mdm/apple/connect", raw, "", 403)
+	h.request("PUT", "/mdm/apple/checkin", raw, "", 403)
+	if retry := b.next(wire{}, nil, deviceInfo); retry.CommandUUID != target.CommandUUID {
+		t.Fatal("another device advanced the queue")
+	}
 	h.request("PUT", "/mdm/apple/connect", raw, b.sign([]byte("other")), 403)
+	// A self-signed certificate with the device public key and subject must
+	// still fail Forest CA verification.
+	outsider := *b
+	clone := *b.cert
+	clone.SignatureAlgorithm = x509.SHA256WithRSA
+	der, err := x509.CreateCertificate(rand.Reader, &clone, &clone, &b.key.PublicKey, b.key)
+	check(t, err)
+	outsider.cert, err = x509.ParseCertificate(der)
+	check(t, err)
+	h.request("PUT", "/mdm/apple/connect", raw, outsider.sign(raw), 403)
 	replacement := h.device(b.udid)
 	replacement.auth(403)
 	replacement.update(403)
@@ -471,7 +500,13 @@ func TestMacAndReplica(t *testing.T) {
 	if msg.Command["Identifier"] != enrollmentID {
 		t.Fatal("wrong profile")
 	}
+	var queued core.Command
+	h.api("POST", path+"/commands", dict{"type": "wipe"}, &queued)
 	d.send(dict{"MessageType": "CheckOut"}, 200)
+	h.api("GET", "/commands/"+queued.ID, nil, &queued)
+	if queued.Status != core.CmdCanceled {
+		t.Fatal("queued wipe survived check-out")
+	}
 	h.api("GET", "/commands/"+leave.ID, nil, &leave)
 	if leave.Status != core.CmdSucceeded {
 		t.Fatal(leave.Status)

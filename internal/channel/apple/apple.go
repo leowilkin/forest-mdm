@@ -19,6 +19,7 @@ import (
 
 	"forestmdm/internal/app"
 	"forestmdm/internal/core"
+	"forestmdm/internal/op"
 	"forestmdm/internal/store"
 )
 
@@ -74,7 +75,7 @@ func (c *channel) signed(checkin bool) http.HandlerFunc {
 			http.Error(w, "Use a current Forest device identity.", 403)
 			return
 		}
-		var envelope struct{ UDID, UserID, MessageType string }
+		var envelope struct{ UDID, UserID, UserShortName, EnrollmentUserID, MessageType string }
 		if plist.Unmarshal(body, &envelope) != nil || envelope.UDID == "" || len(envelope.UDID) > 128 {
 			http.Error(w, "Include the device identifier.", 400)
 			return
@@ -85,7 +86,7 @@ func (c *channel) signed(checkin bool) http.HandlerFunc {
 			// Any new policy work is delivered on this connection or after TokenUpdate.
 			ctx = context.WithValue(ctx, inSession{}, true)
 			req := mdm.NewRequestWithContext(ctx, cert)
-			if envelope.UserID != "" {
+			if envelope.UserID != "" || envelope.EnrollmentUserID != "" || envelope.UserShortName != "" {
 				// Macs also open per-user connections. Never route device work or
 				// replace the device's push credentials on a user connection.
 				_, _, err := c.active(req, envelope.UDID)
@@ -107,9 +108,12 @@ func (c *channel) signed(checkin bool) http.HandlerFunc {
 		})
 		if err != nil {
 			var e *service.HTTPStatusError
+			var problem *op.Error
 			switch {
 			case errors.Is(err, denied), errors.Is(err, store.ErrNotFound):
 				http.Error(w, "Check device enrollment.", 403)
+			case errors.As(err, &problem):
+				http.Error(w, "Check the enrollment link and any existing device connection.", problem.Status)
 			case errors.As(err, &e):
 				http.Error(w, "Check the MDM message.", e.Status)
 			default:
@@ -153,6 +157,7 @@ func first(ss ...string) string {
 
 type deviceState struct {
 	Fingerprint             string
+	LastResult              string
 	Push                    mdm.Push
 	UnlockToken             []byte
 	Current                 *job
@@ -212,6 +217,8 @@ func (c *channel) Authenticate(r *mdm.Request, m *mdm.Authenticate) error {
 	if err != nil || !valid(push.Leaf) || m.Topic != topic {
 		return denied
 	}
+	// A matching identity may repeat Authenticate. A new certificate must
+	// wait for the old link to be removed, even with a valid token.
 	if _, _, err = c.active(r, m.UDID); !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
@@ -272,35 +279,32 @@ func (c *channel) TokenUpdate(r *mdm.Request, m *mdm.TokenUpdate) error {
 	return c.a.Store.KVDelete(ctx, pendingBucket, id)
 }
 
-// Finish work addressed to the departing identity. Never replay a delivered
-// destructive command against a new identity after re-enrollment.
-func (c *channel) finishDeparture(ctx context.Context, udid string) error {
-	l, err := c.a.Store.ChannelLink(ctx, ID, udid)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
+func (c *channel) CheckOut(r *mdm.Request, m *mdm.CheckOut) error {
+	ctx := r.Context()
+	link, s, err := c.active(r, m.UDID)
 	if err != nil {
 		return err
 	}
-	s, err := c.decode(l)
-	if err != nil {
-		return err
-	}
+	// CheckOut may arrive instead of an acknowledgement for RemoveProfile.
 	if j := s.Current; j != nil && j.CommandID != "" {
 		if j.Type == core.CmdUnenroll {
-			return c.a.FinishCommand(ctx, j.CommandID, core.CmdSucceeded, nil, "")
+			err = c.a.FinishCommand(ctx, j.CommandID, core.CmdSucceeded, nil, "")
+		} else {
+			err = c.a.FinishCommand(ctx, j.CommandID, core.CmdFailed, nil, "Management ended before the device replied.")
 		}
-		return c.a.FinishCommand(ctx, j.CommandID, core.CmdFailed, nil, "Management ended before the device replied.")
+		if err != nil {
+			return err
+		}
 	}
-	return nil
+	return c.depart(ctx, link)
 }
 
-func (c *channel) CheckOut(r *mdm.Request, m *mdm.CheckOut) error {
-	if _, _, err := c.active(r, m.UDID); err != nil {
+func (c *channel) depart(ctx context.Context, link *core.DeviceChannel) error {
+	// A later, device-bound enrollment must never inherit queued work from
+	// the previous identity, especially a lock or erase.
+	if _, err := c.a.Store.Exec(ctx, `UPDATE commands SET status = ?, updated_at = ?, error = ?
+ WHERE device_id = ? AND channel = ? AND status = ?`, core.CmdCanceled, core.Now(), "Management ended before delivery.", link.DeviceID, ID, core.CmdQueued); err != nil {
 		return err
 	}
-	if err := c.finishDeparture(r.Context(), m.UDID); err != nil {
-		return err
-	}
-	return c.a.Unenrolled(r.Context(), ID, m.UDID)
+	return c.a.Unenrolled(ctx, ID, link.ExternalID)
 }
