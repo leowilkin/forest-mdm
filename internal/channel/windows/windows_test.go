@@ -60,7 +60,9 @@ func boot(t *testing.T) *harness {
 		ch := windows.New()
 		a.AddChannel(ch)
 		h.a = a
-		h.servers[i] = api.New(a)
+		srv := api.New(a)
+		srv.Registry.Authorize = nil // Simulate completed step-up in protocol fixtures.
+		h.servers[i] = srv
 		if err = ch.Start(t.Context(), a); err != nil {
 			t.Fatal(err)
 		}

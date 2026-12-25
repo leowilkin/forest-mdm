@@ -113,6 +113,7 @@ func registerSetupAndAuth(s *Server) {
 		func(ctx context.Context, in loginIn) (*core.User, error) {
 			u, token, err := a.Login(ctx, in.Email, in.Password)
 			if err != nil {
+				a.Audit(ctx, "auth.password_failed", "user", "", nil)
 				return nil, err
 			}
 			if h := op.HTTPFrom(ctx); h != nil {
@@ -1258,9 +1259,10 @@ func registerAdmin(a *app.App, r *op.Registry) {
 		})
 
 	type apiTokenIn struct {
-		Name          string `json:"name"`
-		Role          string `json:"role" jsonschema:"viewer (read only), operator (act on devices) or admin (everything)"`
-		ExpiresInDays int    `json:"expires_in_days,omitempty" jsonschema:"0 means never"`
+		Scopes        []string `json:"scopes,omitempty" jsonschema:"Exact operation IDs allowed for writes. Empty means read only."`
+		Name          string   `json:"name"`
+		Role          string   `json:"role" jsonschema:"viewer (read only), operator (act on devices) or admin (everything)"`
+		ExpiresInDays int      `json:"expires_in_days,omitempty" jsonschema:"0 means never"`
 	}
 	type apiTokenOut struct {
 		*core.APIToken
@@ -1273,7 +1275,13 @@ func registerAdmin(a *app.App, r *op.Registry) {
 			if in.ExpiresInDays > 0 {
 				exp = core.Now().After(time.Duration(in.ExpiresInDays) * 24 * time.Hour)
 			}
-			t, secret, err := a.CreateAPIToken(ctx, in.Name, in.Role, exp)
+			for _, scope := range in.Scopes {
+				o := r.Get(scope)
+				if o == nil || o.Method == "GET" || o.NoMCP || scope == "api_tokens.create" || !op.Role(in.Role).Allows(o.Role) {
+					return apiTokenOut{}, op.Invalid("scopes", "choose writable operation IDs allowed for this role")
+				}
+			}
+			t, secret, err := a.CreateAPIToken(ctx, in.Name, in.Role, exp, in.Scopes)
 			return apiTokenOut{APIToken: t, Token: secret}, err
 		})
 

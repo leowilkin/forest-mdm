@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { ADMIN, SERVER, SETUP_CODE, signIn } from "./support";
+import { ADMIN, SERVER, SETUP_CODE, enrollAdmin, signIn } from "./support";
 
 test("a new server asks for the setup code and creates the first administrator", async ({ page }) => {
   // Any address lands on the welcome page while the server has no administrator.
@@ -17,6 +17,7 @@ test("a new server asks for the setup code and creates the first administrator",
   await page.getByLabel("Setup code").fill(SETUP_CODE.toLowerCase().replaceAll("-", " "));
   await page.getByRole("button", { name: "Create administrator" }).click();
 
+  await enrollAdmin(page);
   // Creating the administrator signs them in and starts the guide.
   await expect(page).toHaveURL(/\/setup$/);
   await expect(page.getByRole("heading", { name: "Setup", level: 1 })).toBeVisible();

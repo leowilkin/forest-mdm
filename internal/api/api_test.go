@@ -39,6 +39,9 @@ type harness struct {
 }
 
 func newHarness(t *testing.T) *harness {
+	return bootServer(t, false)
+}
+func bootServer(t *testing.T, exerciseMFA bool) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := app.Config{DataDir: dir, DatabaseURL: testdb.URL(t), SetupCode: "TEST-CODE", AgentDir: filepath.Join(dir, "agents"), Dev: true}
@@ -48,6 +51,10 @@ func newHarness(t *testing.T) *harness {
 	}
 	a.AddChannel(agent.New())
 	s := api.New(a)
+	// Protocol fixtures model already approved requests. Security tests exercise the full gate.
+	if !exerciseMFA {
+		s.Registry.Authorize = nil
+	}
 	s.Metrics = metrics.New(a)
 	for _, c := range a.Channels() {
 		if err := c.Start(context.Background(), a); err != nil {

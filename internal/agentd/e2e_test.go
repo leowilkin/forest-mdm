@@ -51,6 +51,7 @@ func newServer(t *testing.T) *server {
 	}
 	a.AddChannel(agent.New())
 	h := api.New(a)
+	h.Registry.Authorize = nil // Simulate completed step-up in protocol fixtures.
 	for _, c := range a.Channels() {
 		if err := c.Start(context.Background(), a); err != nil {
 			t.Fatal(err)

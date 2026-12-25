@@ -12,6 +12,10 @@ export async function signIn(page: Page, who: { email: string; password: string 
   await page.getByLabel("Email").fill(who.email);
   await page.getByLabel("Password").fill(who.password);
   await page.getByRole("button", { name: "Sign in" }).click();
+  if (who.email === ADMIN.email) {
+    await page.getByLabel("Authenticator or recovery code").fill(nextCode());
+    await page.getByRole("button", { name: "Verify" }).click();
+  }
   await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
 }
 
@@ -20,12 +24,21 @@ export async function adminApi(request: APIRequestContext) {
   const headers = { "X-Forest-Request": "1" };
   const login = await request.post(`${SERVER}/api/v1/auth/login`, { data: ADMIN, headers });
   expect(login.ok(), await login.text()).toBeTruthy();
-  const call = async <T>(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", path: string, data?: unknown): Promise<T> => {
+  const call = async <T>(
+    method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE",
+    path: string,
+    data?: unknown,
+  ): Promise<T> => {
     const res = await request.fetch(`${SERVER}/api/v1${path}`, { method, data, headers });
     const text = await res.text();
     expect(res.ok(), `${method} ${path}: ${text}`).toBeTruthy();
     return (text ? JSON.parse(text) : undefined) as T;
   };
+  await call("POST", "/auth/security", { action: "verify", code: nextCode() });
+  if (JSON.parse(readFileSync(codesPath, "utf8")).length < 5) {
+    const { codes } = await call<{ codes: string[] }>("POST", "/auth/security", { action: "recovery" });
+    writeFileSync(codesPath, JSON.stringify(codes));
+  }
   return call;
 }
 
@@ -35,7 +48,10 @@ import type { FakeDevice, FakeSpec } from "../scripts/fake-agent.ts";
 /** Enrolls a pretend device through the real agent protocol, with the first working enrollment link. */
 export async function enrollFake(request: APIRequestContext, spec: FakeSpec): Promise<FakeDevice> {
   const call = await adminApi(request);
-  const links = await call<{ items: { name: string; secret: string; device_id?: string }[] }>("GET", "/enrollment-tokens");
+  const links = await call<{ items: { name: string; secret: string; device_id?: string }[] }>(
+    "GET",
+    "/enrollment-tokens",
+  );
   const link = links.items.find((l) => l.name === "First devices");
   if (!link) throw new Error("the First devices enrollment link is missing; run the whole suite in order");
   const dev = await enroll(SERVER, link.secret, spec);
@@ -54,3 +70,35 @@ export const laptop = (hostname: string, n: number, extra: Partial<FakeSpec> = {
   facts: { os_name: "Ubuntu", disk_encrypted: true, firewall_enabled: true },
   ...extra,
 });
+
+// The suite runs serially against one disposable server.
+import { readFileSync, writeFileSync } from "node:fs";
+import { createHmac } from "node:crypto";
+const codesPath = ".e2e-data/recovery.json";
+function nextCode() {
+  const codes: string[] = JSON.parse(readFileSync(codesPath, "utf8"));
+  const code = codes.shift()!;
+  writeFileSync(codesPath, JSON.stringify(codes));
+  return code;
+}
+export async function enrollAdmin(page: Page) {
+  await page.getByRole("button", { name: "Add authenticator app" }).click();
+  await page.getByLabel("Current password").fill(ADMIN.password);
+  await page.getByRole("button", { name: "Verify" }).click();
+  const secret = await page.locator("code.copyfield__value").first().innerText();
+  const bits = [...secret]
+    .map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0"))
+    .join("");
+  const key = Buffer.from(bits.match(/.{8}/g)!.map((b) => parseInt(b, 2)));
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)));
+  const mac = createHmac("sha1", key).update(counter).digest();
+  const otp = (mac.readUInt32BE(mac[19]! & 15) & 0x7fffffff) % 1000000;
+  await page.getByLabel("Six-digit code").fill(String(otp).padStart(6, "0"));
+  await page.getByRole("button", { name: "Verify" }).click();
+  await expect(page.getByText("Recovery codes", { exact: true })).toBeVisible();
+  writeFileSync(codesPath, JSON.stringify((await page.locator("code.copyfield__value").innerText()).split("\n")), {
+    mode: 0o600,
+  });
+  await page.getByText("I saved my codes").click();
+}

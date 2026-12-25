@@ -53,6 +53,8 @@ test("an operator acts on devices but is never offered administrator-only comman
   await expect(dialog.getByRole("textbox", { name: "Script" })).toHaveCount(0);
   await dialog.getByLabel("Saved script").selectOption({ label: "Show uptime" });
   await dialog.getByRole("button", { name: "Run script" }).click();
+  await page.getByLabel("Current password").fill(OPERATOR.password);
+  await page.getByRole("button",{name:"Verify"}).click();
   await expect(dialog).toBeHidden();
 
   await work(alder);

@@ -4,40 +4,38 @@ Forest serves OpenAPI 3.1 at `/api/v1/openapi.json`. The document reflects
 the channels and operations in the running binary. Use HTTPS outside a local
 trial. Keep credentials out of URLs, history, logs and shared terminal output.
 
-## First setup with or without the console
+## Sign in and create a token
 
-In the console, create the first administrator with the latest setup code.
-Then create an expiring API token under Settings. Start with the viewer role.
-Copy the token to a secret manager when it is displayed.
+Create the first administrator in the console with the setup code. Add an
+authenticator app or a passkey. Passkeys require a configured public HTTPS
+address and a browser on that origin. If the address is unset, enroll an
+authenticator first, set the address in Settings, then add a passkey under
+Settings → Your account. The password remains the first sign-in step.
 
-For a local checkout with no console, run this Python 3 example while the
-server is still uninitialized. It prompts privately, creates the administrator
-and saves a 30-day viewer token in a new owner-only file. Run from a private
-directory outside your checkout. If already initialized, replace the setup
-request with `post("/auth/login", {"email": email, "password": password})`
-using your existing administrator credentials.
+Save all ten single-use recovery codes in a password manager. Changing your
+factors or replacing codes invalidates earlier codes and ends other sessions.
+Keep a second factor available before changing the public hostname.
+Administrators must keep at least one factor. Other users can opt in.
 
-```python
-import getpass, http.cookiejar, json, os, urllib.request
+All dashboard changes require verification within five minutes. Wipe,
+unenroll, raw device commands and Android enterprise or held-device removal
+require a new confirmation tied to the exact request. Each approval expires
+after one minute or one attempt. If an authenticator code was just accepted,
+wait for the next code. Sessions time out after 30 minutes of inactivity by
+default. Choose 5 to 480 minutes or sign out another session in Your account.
 
-base = "http://localhost:8080/api/v1"
-jar = http.cookiejar.CookieJar()
-client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+Under Settings → API tokens, choose the lowest role and shortest lifetime
+that work. Store the token when shown. The examples below assume a local
+owner-only file named `viewer.token`. Reads follow the role. Writes also
+require an exact operation ID in the token's `scopes` array, for example
+`["groups.create"]`. A scope covers the entire operation within the role.
+An admin token with `devices.command` can wipe devices without a prompt.
+Tokens cannot create tokens. REST and MCP apply the same restrictions.
 
-def post(path, body):
-    req = urllib.request.Request(base + path, json.dumps(body).encode(),
-        {"Content-Type": "application/json", "X-Forest-Request": "1"})
-    with client.open(req) as response:
-        return json.load(response)
-
-email = input("Administrator email > ")
-password = getpass.getpass("Password (10+ characters) > ")
-post("/setup/admin", {"email": email, "password": password,
-                      "setup_code": getpass.getpass("Setup code > ")})
-with os.fdopen(os.open("viewer.token", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-    f.write(post("/api-tokens", {"name": "inventory", "role": "viewer",
-                                 "expires_in_days": 30})["token"])
-```
+**Upgrade impact.** The security migration signs out existing sessions.
+Existing tokens retain reads only. Replace tokens used by automation that
+writes. Keep the Forest encryption key with database backups and upgrade
+all replicas together so an older server cannot accept restricted sessions.
 
 ## Read the fleet
 

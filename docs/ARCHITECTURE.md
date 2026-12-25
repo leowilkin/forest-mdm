@@ -190,6 +190,13 @@ connections close before the schema is dropped.
 
 ## Security model
 
+- The registry checks roles and the server authorization hook before calling
+  handlers on either transport. See [account security](api.md#sign-in-and-create-a-token).
+  A password creates a restricted session until required factors are verified.
+  Encrypted factor data is per user. Challenges and approvals are per session.
+  A per-user database lock serializes one-time code and approval consumption.
+- Tokens need explicit operation scopes for writes in addition to role checks.
+
 - People sign in with email and password (argon2id) and get an HttpOnly session
   cookie; state-changing cookie requests must carry `X-Forest-Request`.
 - API and MCP clients use bearer tokens (`fst_...`), stored hashed, with a role.
