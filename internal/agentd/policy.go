@@ -24,7 +24,16 @@ type scriptRecord struct {
 	RanAt  time.Time `json:"ran_at"`
 	OK     bool      `json:"ok"`
 	Detail string    `json:"detail"`
+	// Attempts counts runs of this version of the script that failed in a row.
+	Attempts int `json:"attempts,omitempty"`
 }
+
+// A script that fails is tried again, a limited number of times: the cause
+// is often temporary (no network yet, a package lock), but a script that
+// keeps failing must not run forever.
+const scriptMaxAttempts = 3
+
+var scriptRetryAfter = time.Hour
 
 // policyStore is the agent's memory of the policies it keeps in place. It is
 // saved to disk so policies stay enforced while the server is unreachable and
@@ -76,9 +85,13 @@ func scriptForPlatform(s core.PolicyScript, p core.Platform) bool {
 }
 
 // scriptDue reports whether a policy script has to run now: its content
-// changed (or it never ran), or its interval has passed.
+// changed (or it never ran), its interval has passed, or its last run failed
+// and it has attempts left.
 func scriptDue(s core.PolicyScript, rec *scriptRecord, now time.Time) bool {
 	if rec == nil || rec.Hash != scriptHash(s) {
+		return true
+	}
+	if !rec.OK && rec.Attempts < scriptMaxAttempts && now.Sub(rec.RanAt) >= scriptRetryAfter {
 		return true
 	}
 	return s.IntervalMinutes > 0 && now.Sub(rec.RanAt) >= time.Duration(s.IntervalMinutes)*time.Minute
@@ -210,7 +223,17 @@ func (a *Agent) enforce(ctx context.Context, ps *policyStore, now time.Time) (re
 					liveScripts[k] = true
 					rec := ps.Scripts[k]
 					if scriptDue(s, rec, now) && ctx.Err() == nil {
-						rec = a.runPolicyScript(ctx, p, s)
+						next := a.runPolicyScript(ctx, p, s)
+						if !next.OK {
+							next.Attempts = 1
+							if rec != nil && rec.Hash == next.Hash && !rec.OK {
+								next.Attempts = rec.Attempts + 1
+							}
+							if next.Attempts >= scriptMaxAttempts && s.IntervalMinutes == 0 {
+								next.Detail += fmt.Sprintf(" (failed %d times; it runs again when its text changes)", next.Attempts)
+							}
+						}
+						rec = next
 						ps.Scripts[k] = rec
 					}
 					if rec == nil {

@@ -245,6 +245,10 @@ func (l *linuxOS) applyFirewall(ctx context.Context, fw *core.FirewallPolicy) (s
 		}
 		return "the firewall is off and the agent is not running as root, so it cannot turn it on", false
 	}
+	const noFrontEnd = "no firewall is on, and neither ufw nor firewalld is installed. Install one (for example `apt install ufw`) and the agent turns it on."
+	if !l.h.Has("ufw") && !(l.h.Has("firewall-offline-cmd") && l.h.Has("systemctl")) {
+		return noFrontEnd, false
+	}
 	// Turning a firewall on must not cut anyone off. SSH always stays
 	// reachable; unless the policy asks to block incoming connections, every
 	// service that is listening right now stays reachable too.
@@ -305,7 +309,7 @@ func (l *linuxOS) applyFirewall(ctx context.Context, fw *core.FirewallPolicy) (s
 		}
 		return "turned on firewalld (" + kept + ")", true
 	}
-	return "no firewall is on, and neither ufw nor firewalld is installed. Install one (for example `apt install ufw`) and the agent turns it on.", false
+	return noFrontEnd, false
 }
 
 // verifyBlockIncoming checks that an active firewall refuses incoming

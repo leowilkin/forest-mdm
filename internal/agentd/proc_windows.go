@@ -3,6 +3,8 @@
 package agentd
 
 import (
+	"errors"
+	"os"
 	"os/exec"
 	"strconv"
 	"syscall"
@@ -39,3 +41,14 @@ func isAdmin() bool {
 func currentUID() int { return -1 }
 
 const adminName = "an administrator"
+
+func openForRead(path string, nofollow bool) (*os.File, error) {
+	if nofollow {
+		if st, err := os.Lstat(path); err != nil {
+			return nil, err
+		} else if !st.Mode().IsRegular() {
+			return nil, errors.New(path + " is not a regular file")
+		}
+	}
+	return os.Open(path)
+}

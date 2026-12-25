@@ -88,6 +88,11 @@ func runScript(ctx context.Context, s scriptSpec) scriptResult {
 	if dir == "" {
 		dir = os.TempDir()
 	}
+	// The script runs with this directory as its working directory, so the
+	// path handed to the interpreter has to be absolute.
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return scriptResult{ExitCode: -1, Err: "cannot create a directory for the script: " + err.Error()}
 	}

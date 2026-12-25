@@ -19,7 +19,14 @@ import (
 // values: map[string]any, []any, string, int64, float64, bool, []byte and
 // time.Time. It exists so the agent can read Info.plist and preference files
 // directly instead of starting a tool for each one.
-func parsePlist(data []byte) (any, error) {
+func parsePlist(data []byte) (v any, err error) {
+	// Property lists come from applications anyone may have installed. A
+	// file that trips the parser costs that one entry, never the agent.
+	defer func() {
+		if r := recover(); r != nil {
+			v, err = nil, fmt.Errorf("plist: malformed (%v)", r)
+		}
+	}()
 	if bytes.HasPrefix(data, []byte("bplist0")) {
 		return parseBinaryPlist(data)
 	}
@@ -234,7 +241,13 @@ func (p *bplist) sized(off uint64, low byte) (n, next uint64, err error) {
 	if w > 8 || off+2+w > uint64(len(p.data)) {
 		return 0, 0, io.ErrUnexpectedEOF
 	}
-	return beUint(p.data[off+2 : off+2+w]), off + 2 + w, nil
+	n = beUint(p.data[off+2 : off+2+w])
+	if n > uint64(len(p.data)) {
+		// Nothing in a file can have more elements than the file has bytes.
+		// Refusing here keeps every later "n * size" from overflowing.
+		return 0, 0, errors.New("bplist: bad length")
+	}
+	return n, off + 2 + w, nil
 }
 
 func (p *bplist) slice(off, n uint64) ([]byte, error) {

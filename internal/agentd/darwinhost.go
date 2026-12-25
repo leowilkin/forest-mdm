@@ -520,11 +520,11 @@ func (d *darwinOS) Message(ctx context.Context, text string) (string, error) {
 
 func (d *darwinOS) Software(ctx context.Context) []core.Software {
 	var out []core.Software
-	dirs := []string{"/Applications"}
-	dirs = append(dirs, d.h.Glob("/Users/*/Applications")...)
 	seen := map[string]bool{}
-	var scan func(dir string, depth int)
-	scan = func(dir string, depth int) {
+	// Applications in a home folder belong to that user, and the agent reads
+	// them as root: those files are opened without following links.
+	var scan func(root, dir string, depth int)
+	scan = func(root, dir string, depth int) {
 		for _, name := range d.h.ReadDir(dir) {
 			path := dir + "/" + name
 			if strings.HasPrefix(name, ".") || seen[path] {
@@ -533,11 +533,17 @@ func (d *darwinOS) Software(ctx context.Context) []core.Software {
 			seen[path] = true
 			if !strings.HasSuffix(name, ".app") {
 				if depth < 1 && !strings.Contains(name, ".") {
-					scan(path, depth+1) // one level of folders, e.g. /Applications/Utilities
+					scan(root, path, depth+1) // one level of folders, e.g. /Applications/Utilities
 				}
 				continue
 			}
-			b, err := d.h.ReadFile(path + "/Contents/Info.plist")
+			var b []byte
+			var err error
+			if root == "" {
+				b, err = d.h.ReadFile(path + "/Contents/Info.plist")
+			} else {
+				b, err = d.h.ReadUserFile(root, strings.TrimPrefix(path, root+"/")+"/Contents/Info.plist")
+			}
 			if err != nil {
 				continue
 			}
@@ -556,8 +562,9 @@ func (d *darwinOS) Software(ctx context.Context) []core.Software {
 			out = append(out, sw)
 		}
 	}
-	for _, dir := range dirs {
-		scan(dir, 0)
+	scan("", "/Applications", 0)
+	for _, dir := range d.h.Glob("/Users/*/Applications") {
+		scan(dir, dir, 0)
 	}
 	// Homebrew keeps one directory per formula or cask and one per installed
 	// version inside it. Reading them needs no brew, which must not run as root.

@@ -122,9 +122,13 @@ func (c *cli) install(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Enroll first: a wrong token or address then changes nothing on this computer.
-	if err := ensurePrivateDir(l.StateDir); err != nil {
-		return err
+	// Enroll first: a wrong token or address then changes nothing on this
+	// computer. The state directory is made private before anything in it is
+	// trusted or written.
+	if runtime.GOOS != "windows" {
+		if err := ensurePrivateDir(l.StateDir); err != nil {
+			return err
+		}
 	}
 	if err := secureStateDir(l.StateDir); err != nil {
 		return err
@@ -139,19 +143,27 @@ func (c *cli) install(args []string) error {
 	if err := installBinary(l.Bin); err != nil {
 		return err
 	}
+	name := l.Bin
+	if linkBinary(l) {
+		name = filepath.Base(l.Link)
+	} else if runtime.GOOS == "windows" {
+		name = `& "` + l.Bin + `"`
+	}
 	if err := serviceInstall(l); err != nil {
 		if errors.Is(err, errNoServiceManager) {
 			c.say("The agent is installed at %s and enrolled, but %v, so it was not set up to start by itself.", l.Bin, err)
-			c.say("Start it from your init system with:  %s run", l.Bin)
+			c.say("Start it from your init system with:  %s run --service", l.Bin)
 			return nil
 		}
 		return fmt.Errorf("the agent is enrolled but its service could not be installed: %w", err)
 	}
-	c.say("The Forest agent %s is installed and running. Check it any time with: forest-agent status", Version)
+	c.say("The Forest agent %s is installed and running. Check it any time with: %s status", Version, name)
 	return nil
 }
 
 // installBinary puts the running program at dst, replacing an older copy.
+// dst must be in a directory only root or administrators can write to: the
+// service runs this file with full rights.
 func installBinary(dst string) error {
 	src, err := os.Executable()
 	if err != nil {
@@ -160,34 +172,39 @@ func installBinary(dst string) error {
 	if a, err := filepath.EvalSymlinks(src); err == nil {
 		src = a
 	}
-	if b, err := filepath.EvalSymlinks(dst); err == nil && b == src {
-		return nil // already running from the installed place
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := requireTrustedDir(dir); err != nil {
+		return err
 	}
 	if s1, err := os.Stat(src); err == nil {
-		if s2, err := os.Stat(dst); err == nil && os.SameFile(s1, s2) {
-			return nil
+		if s2, err := os.Lstat(dst); err == nil && os.SameFile(s1, s2) {
+			return nil // already running from the installed place
 		}
 	}
 	serviceStop() // Windows cannot replace a running program
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	tmp := dst + ".new"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	out, err := os.CreateTemp(dir, ".forest-agent-*") // new file, random name, 0600
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
 		os.Remove(tmp)
 		return err
 	}
 	if err := out.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Chmod(tmp, 0o755); err != nil {
 		os.Remove(tmp)
 		return err
 	}
@@ -198,7 +215,45 @@ func installBinary(dst string) error {
 		os.Remove(tmp)
 		return fmt.Errorf("cannot replace %s: %w", dst, err)
 	}
-	return os.Chmod(dst, 0o755)
+	return nil
+}
+
+// linkBinary makes l.Link point at the installed program so `forest-agent`
+// works at a prompt. It reports whether the link is in place. The link is
+// only made in a directory that root alone can write to, and never replaces
+// a real file someone else put there.
+func linkBinary(l Layout) bool {
+	if l.Link == "" {
+		return false
+	}
+	dir := filepath.Dir(l.Link)
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() || requireTrustedDir(dir) != nil {
+		return false
+	}
+	if st, err := os.Lstat(l.Link); err == nil {
+		if st.Mode()&os.ModeSymlink == 0 {
+			return false
+		}
+		if target, _ := os.Readlink(l.Link); target == l.Bin {
+			return true
+		}
+		if os.Remove(l.Link) != nil {
+			return false
+		}
+	}
+	return os.Symlink(l.Bin, l.Link) == nil
+}
+
+// unlinkBinary removes the link linkBinary made, and nothing else.
+func unlinkBinary(l Layout) {
+	if l.Link == "" {
+		return
+	}
+	if st, err := os.Lstat(l.Link); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		if target, _ := os.Readlink(l.Link); target == l.Bin {
+			_ = os.Remove(l.Link)
+		}
+	}
 }
 
 func (c *cli) enroll(args []string) error {
@@ -248,7 +303,11 @@ func (c *cli) run(args []string) error {
 	log := slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level}))
 
 	loop := func(ctx context.Context) error {
-		return runLoop(ctx, *dir, log, *service, func() error { return serviceRemoveSelf(c.layout) })
+		o := Options{StateDir: *dir, Log: log}
+		if *service {
+			o.OnUnenroll = func() error { return serviceRemoveSelf(c.layout) }
+		}
+		return runLoop(ctx, o, *service)
 	}
 	if *service {
 		if ran, err := runAsService(loop); ran {
@@ -268,16 +327,13 @@ var dormantCheck = 30 * time.Second
 // because the computer is not enrolled: it waits, without talking to the
 // server, until `forest-agent install` enrolls it again. A service that
 // exited would be restarted by some service managers, again and again.
-func runLoop(ctx context.Context, dir string, log *slog.Logger, service bool, removeService func() error) error {
+func runLoop(ctx context.Context, o Options, service bool) error {
+	dir, log := o.StateDir, o.Log
 	dormant := false
 	for {
 		st, err := loadState(dir)
 		if err == nil && st.Enrolled() {
 			dormant = false
-			o := Options{StateDir: dir, Log: log}
-			if service {
-				o.OnUnenroll = removeService
-			}
 			a, err := New(o)
 			if err != nil {
 				return err
@@ -407,10 +463,13 @@ func (c *cli) uninstall(args []string) error {
 		if runtime.GOOS == "windows" {
 			_ = os.Remove(filepath.Dir(*dir)) // %ProgramData%\Forest, when empty
 		}
+		unlinkBinary(c.layout)
 		if err := removeOwnBinary(c.layout.Bin); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		if runtime.GOOS == "windows" {
+		if runtime.GOOS != "darwin" {
+			// %ProgramFiles%\Forest or /opt/forest-agent, when empty. On macOS
+			// the program sits in a directory that belongs to the system.
 			_ = os.Remove(filepath.Dir(c.layout.Bin))
 		}
 	}

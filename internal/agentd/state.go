@@ -13,7 +13,8 @@ import (
 
 // Layout says where the agent lives on this operating system.
 type Layout struct {
-	Bin      string // installed program
+	Bin      string // installed program, in a directory only root or administrators can write to
+	Link     string // convenience name on the PATH that points at Bin; "" for none
 	StateDir string // enrollment, policy state, temporary scripts; root/SYSTEM only
 	LogFile  string // "" when the service manager keeps the log (systemd journal)
 }
@@ -22,8 +23,10 @@ type Layout struct {
 func DefaultLayout(goos string) Layout {
 	switch goos {
 	case "darwin":
-		return Layout{Bin: "/usr/local/bin/forest-agent", StateDir: "/Library/Application Support/ForestAgent",
-			LogFile: "/Library/Logs/ForestAgent/agent.log"}
+		// Not /usr/local/bin: Homebrew hands that directory to a normal
+		// user on many Macs, and the service runs this file as root.
+		return Layout{Bin: "/Library/PrivilegedHelperTools/forest-agent", Link: "/usr/local/bin/forest-agent",
+			StateDir: "/Library/Application Support/ForestAgent", LogFile: "/Library/Logs/ForestAgent/agent.log"}
 	case "windows":
 		pf, pd := os.Getenv("ProgramFiles"), os.Getenv("ProgramData")
 		if pf == "" {
@@ -35,7 +38,9 @@ func DefaultLayout(goos string) Layout {
 		return Layout{Bin: filepath.Join(pf, "Forest", "forest-agent.exe"), StateDir: filepath.Join(pd, "Forest", "Agent"),
 			LogFile: filepath.Join(pd, "Forest", "Agent", "agent.log")}
 	}
-	return Layout{Bin: "/usr/local/bin/forest-agent", StateDir: "/var/lib/forest-agent"}
+	// /usr/local/bin is writable by a group on some distributions, so the
+	// program the service runs as root lives in /opt and is only linked there.
+	return Layout{Bin: "/opt/forest-agent/forest-agent", Link: "/usr/local/bin/forest-agent", StateDir: "/var/lib/forest-agent"}
 }
 
 // State is the agent's enrollment. The install id and the secret are kept

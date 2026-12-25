@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,7 +30,13 @@ type host interface {
 	// an immediate failure is reported.
 	Start(ctx context.Context, name string, args ...string) error
 	Has(name string) bool
+	// ReadFile reads a regular file of moderate size. It never blocks on a
+	// pipe or a device and never reads without bound.
 	ReadFile(path string) ([]byte, error)
+	// ReadUserFile reads root/rel where root is a directory a normal user
+	// controls. No part of the path may be a symbolic link, so a user cannot
+	// point the agent, which runs as root, at some other file.
+	ReadUserFile(root, rel string) ([]byte, error)
 	WriteFile(path string, data []byte, perm os.FileMode) error
 	Remove(path string) error
 	Exists(path string) bool
@@ -152,7 +159,52 @@ func (h *osHost) Has(name string) bool {
 	return err == nil
 }
 
-func (h *osHost) ReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
+// maxReadFile bounds every file the agent reads for inventory.
+const maxReadFile = 8 << 20
+
+func readRegular(path string, nofollow bool) ([]byte, error) {
+	f, err := openForRead(path, nofollow)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxReadFile+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxReadFile {
+		return nil, fmt.Errorf("%s is larger than %d MiB", path, maxReadFile>>20)
+	}
+	return b, nil
+}
+
+func (h *osHost) ReadFile(path string) ([]byte, error) { return readRegular(path, false) }
+
+func (h *osHost) ReadUserFile(root, rel string) ([]byte, error) {
+	path := filepath.Clean(root)
+	parts := append([]string{""}, strings.Split(filepath.ToSlash(filepath.Clean(rel)), "/")...)
+	for i, part := range parts {
+		if part == ".." {
+			return nil, fmt.Errorf("%s leaves %s", rel, root)
+		}
+		path = filepath.Join(path, part)
+		st, err := os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+		if st.Mode()&os.ModeSymlink != 0 || (i < len(parts)-1 && !st.IsDir()) {
+			return nil, fmt.Errorf("%s is a link or not a directory", path)
+		}
+	}
+	return readRegular(path, true)
+}
 
 func (h *osHost) WriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

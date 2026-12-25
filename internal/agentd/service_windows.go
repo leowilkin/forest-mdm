@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"syscall"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -197,16 +200,96 @@ func serviceState() string {
 	return "unknown"
 }
 
-// secureStateDir lets only SYSTEM and the Administrators group into the
-// directory that holds the agent's secret.
-func secureStateDir(dir string) error {
-	cmd := exec.Command("icacls", dir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("cannot restrict %s: %s", dir, lastLine(string(out), 300))
+// privateSDDL is the security descriptor of the agent's directories: owned
+// by Administrators, a protected access list (nothing inherited from
+// %ProgramData%, where every user may create folders) and full control for
+// SYSTEM and Administrators only.
+const privateSDDL = "O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+
+var sddlACE = regexp.MustCompile(`\(([^)]*)\)`)
+
+// privateDirOK reports whether an existing directory is one only SYSTEM and
+// Administrators have ever been able to write to: a real directory, owned by
+// one of them, whose access list is protected and names nobody else.
+func privateDirOK(path string) bool {
+	st, err := os.Lstat(path)
+	if err != nil || !st.IsDir() || st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return false
+	}
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil || !(owner.IsWellKnown(windows.WinLocalSystemSid) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid)) {
+		return false
+	}
+	if ctl, _, err := sd.Control(); err != nil || ctl&windows.SE_DACL_PROTECTED == 0 {
+		return false
+	}
+	sddl := sd.String()
+	i := strings.Index(sddl, "D:")
+	if i < 0 {
+		return false
+	}
+	aces := sddlACE.FindAllStringSubmatch(sddl[i:], -1)
+	if len(aces) == 0 {
+		return false
+	}
+	for _, ace := range aces {
+		f := strings.Split(ace[1], ";")
+		if len(f) < 6 || f[0] != "A" || (f[5] != "SY" && f[5] != "BA") {
+			return false
+		}
+	}
+	return true
+}
+
+// makePrivateDir creates path with privateSDDL in one step, so there is no
+// moment at which another user could put a file into it. A directory that is
+// already there is kept only when privateDirOK vouches for it; anything else
+// (made by another user, a link, loosely protected) is removed first, with
+// whatever it holds, because its contents cannot be trusted.
+func makePrivateDir(path string) error {
+	if privateDirOK(path) {
+		return nil
+	}
+	if _, err := os.Lstat(path); err == nil {
+		if err := os.RemoveAll(path); err != nil {
+			return fmt.Errorf("%s exists but was not made by this installer and cannot be removed: %w", path, err)
+		}
+	}
+	sd, err := windows.SecurityDescriptorFromString(privateSDDL)
+	if err != nil {
+		return err
+	}
+	p16, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	if err := windows.CreateDirectory(p16, sa); err != nil {
+		return fmt.Errorf("cannot create %s: %w", path, err)
+	}
+	if !privateDirOK(path) {
+		return fmt.Errorf("%s could not be restricted to SYSTEM and Administrators", path)
 	}
 	return nil
 }
+
+// secureStateDir prepares the directory that holds the agent's secret, and
+// the Forest directory above it, so that only SYSTEM and Administrators can
+// read or write them. It runs before anything is read from or written there.
+func secureStateDir(dir string) error {
+	if err := makePrivateDir(filepath.Dir(dir)); err != nil {
+		return err
+	}
+	return makePrivateDir(dir)
+}
+
+// requireTrustedDir has nothing to check on Windows: the program lives
+// under %ProgramFiles%, which only administrators can write to.
+func requireTrustedDir(dir string) error { return nil }
 
 // removeOwnBinary deletes the program file. A running program cannot delete
 // itself on Windows, so when path is this process a short-lived helper does

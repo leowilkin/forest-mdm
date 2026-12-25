@@ -93,7 +93,11 @@ func (a *Agent) unenroll(ctx context.Context, c wire.Command) {
 	a.log.Info("unenroll command received; removing management from this computer")
 	a.mu.Lock()
 	a.leaving = true
-	a.out.results = append(a.out.results, wire.CommandResult{ID: c.ID, OK: true, Output: "the agent removed its settings and its service from this computer"})
+	done := "the agent removed its settings and its enrollment from this computer"
+	if a.o.OnUnenroll != nil {
+		done = "the agent removed its settings, its enrollment and its service from this computer"
+	}
+	a.out.results = append(a.out.results, wire.CommandResult{ID: c.ID, OK: true, Output: done})
 	a.mu.Unlock()
 	// Report before going away. Nothing is removed until the server has the
 	// answer: it then no longer knows this agent's credentials.

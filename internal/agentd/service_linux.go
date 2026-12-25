@@ -35,7 +35,6 @@ func initSystem() string {
 func systemdUnitText(l Layout) string {
 	return `[Unit]
 Description=Forest agent
-Documentation=file:///usr/local/bin/forest-agent
 After=network-online.target
 Wants=network-online.target
 
@@ -183,6 +182,6 @@ func serviceState() string {
 
 func runAsService(fn func(ctx context.Context) error) (bool, error) { return false, nil }
 
-func secureStateDir(dir string) error { return os.Chmod(dir, 0o700) }
+func secureStateDir(dir string) error { return securePrivateDir(dir) }
 
 func removeOwnBinary(path string) error { return os.Remove(path) }

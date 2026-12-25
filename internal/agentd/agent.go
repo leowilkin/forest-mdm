@@ -114,6 +114,9 @@ func New(o Options) (*Agent, error) {
 	if o.t == (timings{}) {
 		o.t = defaultTimings()
 	}
+	if abs, err := filepath.Abs(o.StateDir); err == nil {
+		o.StateDir = abs
+	}
 	st, err := loadState(o.StateDir)
 	if err != nil {
 		return nil, err
