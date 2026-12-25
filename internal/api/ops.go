@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -203,13 +204,17 @@ func registerDevices(a *app.App, r *op.Registry) {
 		GroupID   string `json:"group_id,omitempty" query:"group_id"`
 		Channel   string `json:"channel,omitempty" query:"channel"`
 		Compliant *bool  `json:"compliant,omitempty" query:"compliant"`
+		Sort      string `json:"sort,omitempty" query:"sort" jsonschema:"name, platform, os_version, model, status, user, last_seen, enrolled or created; prefix with - for descending. Default is newest first"`
 	}
 	op.Register(r, op.Meta{ID: "devices.list", Method: "GET", Path: "/devices", Tag: "devices", Role: op.Viewer,
-		Summary: "List devices", Description: "Newest first. Combine filters to narrow the list."},
+		Summary: "List devices", Description: "Newest first unless sort is given. Combine filters to narrow the list."},
 		func(ctx context.Context, in listIn) (op.Page[deviceOut], error) {
 			limit, offset := in.Norm()
+			if in.Sort != "" && !slices.Contains(store.DeviceSortKeys, strings.TrimPrefix(in.Sort, "-")) {
+				return op.Page[deviceOut]{}, op.Invalid("sort", "must be one of %s, optionally prefixed with -", strings.Join(store.DeviceSortKeys, ", "))
+			}
 			devs, total, err := a.Store.Devices(ctx, store.DeviceFilter{Search: in.Search, Platform: core.Platform(in.Platform),
-				Status: in.Status, GroupID: in.GroupID, Channel: in.Channel, Compliant: in.Compliant, Limit: limit, Offset: offset})
+				Status: in.Status, GroupID: in.GroupID, Channel: in.Channel, Compliant: in.Compliant, Sort: in.Sort, Limit: limit, Offset: offset})
 			if err != nil {
 				return op.Page[deviceOut]{}, err
 			}
