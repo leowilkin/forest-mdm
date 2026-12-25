@@ -35,6 +35,11 @@ func registerApps(a *app.App, r *op.Registry) {
 	type uploadIn struct {
 		SourceURL string     `json:"source_url,omitempty" query:"source_url" jsonschema:"an https:// link Forest downloads the file from; use this when you cannot send the file itself (over MCP)"`
 		File      *op.Upload `json:"-"`
+		// Only for Mac disk images Forest cannot read (the upload answers details_needed).
+		Identifier string `json:"identifier,omitempty" query:"identifier" jsonschema:"Mac disk images Forest cannot read only: the bundle identifier of the app or package in the image"`
+		Version    string `json:"version,omitempty" query:"version" jsonschema:"Mac disk images Forest cannot read only: the app's version (CFBundleShortVersionString)"`
+		Build      string `json:"build,omitempty" query:"build" jsonschema:"Mac disk images Forest cannot read only: the app's build (CFBundleVersion), if it differs from the version"`
+		Name       string `json:"name,omitempty" query:"name" jsonschema:"Mac disk images Forest cannot read only: the name to show"`
 	}
 	type uploadOut struct {
 		App     core.App        `json:"app"`
@@ -45,6 +50,9 @@ func registerApps(a *app.App, r *op.Registry) {
 		Description: "Send the file as the raw request body (filename query parameter for its name), or give source_url. " +
 			"Accepted: iPhone and iPad apps (.ipa) signed for Enterprise (in-house) or Ad Hoc distribution; App Store and TestFlight builds cannot be installed by MDM and are refused. " +
 			"Android apps (.apk), signed, installed by the Forest agent on Android devices it manages as device owner; app bundles (.aab), split and test-only APKs are refused, and a new version must be signed with the same certificate as the previous one. " +
+			"Mac packages (.pkg), flat, built with pkgbuild or productbuild: the Forest agent installs them on Macs it runs on; on Macs managed only by MDM, Forest installs them only when they are signed with a Developer ID Installer certificate and put an app in /Applications. " +
+			"Mac disk images (.dmg) holding one app (copied to /Applications) or one package, installed by the Forest agent; MDM cannot install disk images. " +
+			"Forest reads images compressed with zlib or bzip2 or not at all; for images compressed with LZFSE or LZMA, or encrypted, the upload answers 422 details_needed and you send the file again with identifier and version. " +
 			"Forest reads the bundle identifier or package name and the version from the file. The first upload of an identifier creates the app; later uploads add versions, and every device whose policies list the app moves to the newest version unless a policy pins one."},
 		func(ctx context.Context, in uploadIn) (uploadOut, error) {
 			var body io.Reader
@@ -64,7 +72,7 @@ func registerApps(a *app.App, r *op.Registry) {
 			default:
 				return uploadOut{}, op.Invalid("file", "send the app file as the request body, or give a source_url")
 			}
-			x, v, err := a.AddAppVersion(ctx, name, body)
+			x, v, err := a.AddAppVersion(ctx, name, body, app.AppDetails{Identifier: in.Identifier, Version: in.Version, Build: in.Build, Name: in.Name})
 			if err != nil {
 				return uploadOut{}, err
 			}

@@ -341,7 +341,7 @@ export interface paths {
         put?: never;
         /**
          * Upload an app or a new version of one
-         * @description Send the file as the raw request body (filename query parameter for its name), or give source_url. Accepted: iPhone and iPad apps (.ipa) signed for Enterprise (in-house) or Ad Hoc distribution; App Store and TestFlight builds cannot be installed by MDM and are refused. Android apps (.apk), signed, installed by the Forest agent on Android devices it manages as device owner; app bundles (.aab), split and test-only APKs are refused, and a new version must be signed with the same certificate as the previous one. Forest reads the bundle identifier or package name and the version from the file. The first upload of an identifier creates the app; later uploads add versions, and every device whose policies list the app moves to the newest version unless a policy pins one.
+         * @description Send the file as the raw request body (filename query parameter for its name), or give source_url. Accepted: iPhone and iPad apps (.ipa) signed for Enterprise (in-house) or Ad Hoc distribution; App Store and TestFlight builds cannot be installed by MDM and are refused. Android apps (.apk), signed, installed by the Forest agent on Android devices it manages as device owner; app bundles (.aab), split and test-only APKs are refused, and a new version must be signed with the same certificate as the previous one. Mac packages (.pkg), flat, built with pkgbuild or productbuild: the Forest agent installs them on Macs it runs on; on Macs managed only by MDM, Forest installs them only when they are signed with a Developer ID Installer certificate and put an app in /Applications. Mac disk images (.dmg) holding one app (copied to /Applications) or one package, installed by the Forest agent; MDM cannot install disk images. Forest reads images compressed with zlib or bzip2 or not at all; for images compressed with LZFSE or LZMA, or encrypted, the upload answers 422 details_needed and you send the file again with identifier and version. Forest reads the bundle identifier or package name and the version from the file. The first upload of an identifier creates the app; later uploads add versions, and every device whose policies list the app moves to the newest version unless a policy pins one.
          */
         post: operations["apps.upload"];
         delete?: never;
@@ -2378,9 +2378,9 @@ export interface operations {
                     "application/json": {
                         items: null | (null | {
                             id: string;
-                            /** @description file format: ipa or apk */
+                            /** @description file format: ipa, apk, pkg or dmg */
                             kind: string;
-                            /** @description bundle identifier (Apple) or package name (Android) */
+                            /** @description bundle identifier (Apple; for a Mac package with several apps, its product or package identifier) or package name (Android) */
                             identifier: string;
                             name: string;
                             /** @description platforms the app runs on */
@@ -2419,6 +2419,29 @@ export interface operations {
                                     cert_sha256?: string;
                                     devices?: null | string[];
                                 };
+                                mac?: null | {
+                                    /** @description apps installed under /Applications, which is how Forest checks that a Mac has this version */
+                                    apps?: null | {
+                                        bundle_id: string;
+                                        /** @description where the app ends up, e.g. /Applications/Example.app */
+                                        path: string;
+                                        /** @description CFBundleShortVersionString */
+                                        short_version?: string;
+                                        /** @description CFBundleVersion */
+                                        version?: string;
+                                        /** @description version as the Mac reports it, e.g. 1.2 (34) */
+                                        label: string;
+                                    }[];
+                                    /** @description identifiers of the component packages (the receipts pkgutil lists) */
+                                    packages?: null | string[];
+                                    image?: null | {
+                                        /** @description app: an app copied to /Applications; pkg: a package inside the image, installed with installer */
+                                        kind: string;
+                                        /** @description the app or package inside the image, e.g. Example.app */
+                                        path: string;
+                                        read: boolean;
+                                    };
+                                };
                                 /** Format: date-time */
                                 created_at: null | string;
                             };
@@ -2451,6 +2474,29 @@ export interface operations {
                                     /** @description Android: SHA-256 of the signing certificate, in hex */
                                     cert_sha256?: string;
                                     devices?: null | string[];
+                                };
+                                mac?: null | {
+                                    /** @description apps installed under /Applications, which is how Forest checks that a Mac has this version */
+                                    apps?: null | {
+                                        bundle_id: string;
+                                        /** @description where the app ends up, e.g. /Applications/Example.app */
+                                        path: string;
+                                        /** @description CFBundleShortVersionString */
+                                        short_version?: string;
+                                        /** @description CFBundleVersion */
+                                        version?: string;
+                                        /** @description version as the Mac reports it, e.g. 1.2 (34) */
+                                        label: string;
+                                    }[];
+                                    /** @description identifiers of the component packages (the receipts pkgutil lists) */
+                                    packages?: null | string[];
+                                    image?: null | {
+                                        /** @description app: an app copied to /Applications; pkg: a package inside the image, installed with installer */
+                                        kind: string;
+                                        /** @description the app or package inside the image, e.g. Example.app */
+                                        path: string;
+                                        read: boolean;
+                                    };
                                 };
                                 /** Format: date-time */
                                 created_at: null | string;
@@ -2486,6 +2532,10 @@ export interface operations {
         parameters: {
             query?: {
                 source_url?: string;
+                identifier?: string;
+                version?: string;
+                build?: string;
+                name?: string;
                 filename?: string;
             };
             header?: never;
@@ -2508,9 +2558,9 @@ export interface operations {
                     "application/json": {
                         app: {
                             id: string;
-                            /** @description file format: ipa or apk */
+                            /** @description file format: ipa, apk, pkg or dmg */
                             kind: string;
-                            /** @description bundle identifier (Apple) or package name (Android) */
+                            /** @description bundle identifier (Apple; for a Mac package with several apps, its product or package identifier) or package name (Android) */
                             identifier: string;
                             name: string;
                             /** @description platforms the app runs on */
@@ -2549,6 +2599,29 @@ export interface operations {
                                     cert_sha256?: string;
                                     devices?: null | string[];
                                 };
+                                mac?: null | {
+                                    /** @description apps installed under /Applications, which is how Forest checks that a Mac has this version */
+                                    apps?: null | {
+                                        bundle_id: string;
+                                        /** @description where the app ends up, e.g. /Applications/Example.app */
+                                        path: string;
+                                        /** @description CFBundleShortVersionString */
+                                        short_version?: string;
+                                        /** @description CFBundleVersion */
+                                        version?: string;
+                                        /** @description version as the Mac reports it, e.g. 1.2 (34) */
+                                        label: string;
+                                    }[];
+                                    /** @description identifiers of the component packages (the receipts pkgutil lists) */
+                                    packages?: null | string[];
+                                    image?: null | {
+                                        /** @description app: an app copied to /Applications; pkg: a package inside the image, installed with installer */
+                                        kind: string;
+                                        /** @description the app or package inside the image, e.g. Example.app */
+                                        path: string;
+                                        read: boolean;
+                                    };
+                                };
                                 /** Format: date-time */
                                 created_at: null | string;
                             };
@@ -2581,6 +2654,29 @@ export interface operations {
                                     /** @description Android: SHA-256 of the signing certificate, in hex */
                                     cert_sha256?: string;
                                     devices?: null | string[];
+                                };
+                                mac?: null | {
+                                    /** @description apps installed under /Applications, which is how Forest checks that a Mac has this version */
+                                    apps?: null | {
+                                        bundle_id: string;
+                                        /** @description where the app ends up, e.g. /Applications/Example.app */
+                                        path: string;
+                                        /** @description CFBundleShortVersionString */
+                                        short_version?: string;
+                                        /** @description CFBundleVersion */
+                                        version?: string;
+                                        /** @description version as the Mac reports it, e.g. 1.2 (34) */
+                                        label: string;
+                                    }[];
+                                    /** @description identifiers of the component packages (the receipts pkgutil lists) */
+                                    packages?: null | string[];
+                                    image?: null | {
+                                        /** @description app: an app copied to /Applications; pkg: a package inside the image, installed with installer */
+                                        kind: string;
+                                        /** @description the app or package inside the image, e.g. Example.app */
+                                        path: string;
+                                        read: boolean;
+                                    };
                                 };
                                 /** Format: date-time */
                                 created_at: null | string;
@@ -2615,6 +2711,29 @@ export interface operations {
                                 /** @description Android: SHA-256 of the signing certificate, in hex */
                                 cert_sha256?: string;
                                 devices?: null | string[];
+                            };
+                            mac?: null | {
+                                /** @description apps installed under /Applications, which is how Forest checks that a Mac has this version */
+                                apps?: null | {
+                                    bundle_id: string;
+                                    /** @description where the app ends up, e.g. /Applications/Example.app */
+                                    path: string;
+                                    /** @description CFBundleShortVersionString */
+                                    short_version?: string;
+                                    /** @description CFBundleVersion */
+                                    version?: string;
+                                    /** @description version as the Mac reports it, e.g. 1.2 (34) */
+                                    label: string;
+                                }[];
+                                /** @description identifiers of the component packages (the receipts pkgutil lists) */
+                                packages?: null | string[];
+                                image?: null | {
+                                    /** @description app: an app copied to /Applications; pkg: a package inside the image, installed with installer */
+                                    kind: string;
+                                    /** @description the app or package inside the image, e.g. Example.app */
+                                    path: string;
+                                    read: boolean;
+                                };
                             };
                             /** Format: date-time */
                             created_at: null | string;
@@ -2662,9 +2781,9 @@ export interface operations {
                 content: {
                     "application/json": null | {
                         id: string;
-                        /** @description file format: ipa or apk */
+                        /** @description file format: ipa, apk, pkg or dmg */
                         kind: string;
-                        /** @description bundle identifier (Apple) or package name (Android) */
+                        /** @description bundle identifier (Apple; for a Mac package with several apps, its product or package identifier) or package name (Android) */
                         identifier: string;
                         name: string;
                         /** @description platforms the app runs on */
@@ -2703,6 +2822,29 @@ export interface operations {
                                 cert_sha256?: string;
                                 devices?: null | string[];
                             };
+                            mac?: null | {
+                                /** @description apps installed under /Applications, which is how Forest checks that a Mac has this version */
+                                apps?: null | {
+                                    bundle_id: string;
+                                    /** @description where the app ends up, e.g. /Applications/Example.app */
+                                    path: string;
+                                    /** @description CFBundleShortVersionString */
+                                    short_version?: string;
+                                    /** @description CFBundleVersion */
+                                    version?: string;
+                                    /** @description version as the Mac reports it, e.g. 1.2 (34) */
+                                    label: string;
+                                }[];
+                                /** @description identifiers of the component packages (the receipts pkgutil lists) */
+                                packages?: null | string[];
+                                image?: null | {
+                                    /** @description app: an app copied to /Applications; pkg: a package inside the image, installed with installer */
+                                    kind: string;
+                                    /** @description the app or package inside the image, e.g. Example.app */
+                                    path: string;
+                                    read: boolean;
+                                };
+                            };
                             /** Format: date-time */
                             created_at: null | string;
                         };
@@ -2735,6 +2877,29 @@ export interface operations {
                                 /** @description Android: SHA-256 of the signing certificate, in hex */
                                 cert_sha256?: string;
                                 devices?: null | string[];
+                            };
+                            mac?: null | {
+                                /** @description apps installed under /Applications, which is how Forest checks that a Mac has this version */
+                                apps?: null | {
+                                    bundle_id: string;
+                                    /** @description where the app ends up, e.g. /Applications/Example.app */
+                                    path: string;
+                                    /** @description CFBundleShortVersionString */
+                                    short_version?: string;
+                                    /** @description CFBundleVersion */
+                                    version?: string;
+                                    /** @description version as the Mac reports it, e.g. 1.2 (34) */
+                                    label: string;
+                                }[];
+                                /** @description identifiers of the component packages (the receipts pkgutil lists) */
+                                packages?: null | string[];
+                                image?: null | {
+                                    /** @description app: an app copied to /Applications; pkg: a package inside the image, installed with installer */
+                                    kind: string;
+                                    /** @description the app or package inside the image, e.g. Example.app */
+                                    path: string;
+                                    read: boolean;
+                                };
                             };
                             /** Format: date-time */
                             created_at: null | string;
@@ -2884,9 +3049,9 @@ export interface operations {
                 content: {
                     "application/json": null | {
                         id: string;
-                        /** @description file format: ipa or apk */
+                        /** @description file format: ipa, apk, pkg or dmg */
                         kind: string;
-                        /** @description bundle identifier (Apple) or package name (Android) */
+                        /** @description bundle identifier (Apple; for a Mac package with several apps, its product or package identifier) or package name (Android) */
                         identifier: string;
                         name: string;
                         /** @description platforms the app runs on */
@@ -2925,6 +3090,29 @@ export interface operations {
                                 cert_sha256?: string;
                                 devices?: null | string[];
                             };
+                            mac?: null | {
+                                /** @description apps installed under /Applications, which is how Forest checks that a Mac has this version */
+                                apps?: null | {
+                                    bundle_id: string;
+                                    /** @description where the app ends up, e.g. /Applications/Example.app */
+                                    path: string;
+                                    /** @description CFBundleShortVersionString */
+                                    short_version?: string;
+                                    /** @description CFBundleVersion */
+                                    version?: string;
+                                    /** @description version as the Mac reports it, e.g. 1.2 (34) */
+                                    label: string;
+                                }[];
+                                /** @description identifiers of the component packages (the receipts pkgutil lists) */
+                                packages?: null | string[];
+                                image?: null | {
+                                    /** @description app: an app copied to /Applications; pkg: a package inside the image, installed with installer */
+                                    kind: string;
+                                    /** @description the app or package inside the image, e.g. Example.app */
+                                    path: string;
+                                    read: boolean;
+                                };
+                            };
                             /** Format: date-time */
                             created_at: null | string;
                         };
@@ -2957,6 +3145,29 @@ export interface operations {
                                 /** @description Android: SHA-256 of the signing certificate, in hex */
                                 cert_sha256?: string;
                                 devices?: null | string[];
+                            };
+                            mac?: null | {
+                                /** @description apps installed under /Applications, which is how Forest checks that a Mac has this version */
+                                apps?: null | {
+                                    bundle_id: string;
+                                    /** @description where the app ends up, e.g. /Applications/Example.app */
+                                    path: string;
+                                    /** @description CFBundleShortVersionString */
+                                    short_version?: string;
+                                    /** @description CFBundleVersion */
+                                    version?: string;
+                                    /** @description version as the Mac reports it, e.g. 1.2 (34) */
+                                    label: string;
+                                }[];
+                                /** @description identifiers of the component packages (the receipts pkgutil lists) */
+                                packages?: null | string[];
+                                image?: null | {
+                                    /** @description app: an app copied to /Applications; pkg: a package inside the image, installed with installer */
+                                    kind: string;
+                                    /** @description the app or package inside the image, e.g. Example.app */
+                                    path: string;
+                                    read: boolean;
+                                };
                             };
                             /** Format: date-time */
                             created_at: null | string;

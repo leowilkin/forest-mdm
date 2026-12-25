@@ -88,10 +88,27 @@ func (c *channel) nextApp(ctx context.Context, d *core.Device, s *deviceState) (
 		s.Apps[t.App.ID] = st
 		return c.a.ReportAppInstall(ctx, d.ID, t.App.ID, st.VersionID, st.Status, detail)
 	}
+	mac := d.Platform == core.MacOS
+	agentToo := mac && hasAgent(d)
 	for _, t := range targets {
 		want[t.App.ID] = true
 		st, v := s.Apps[t.App.ID], t.Version
-		if installed[t.App.Identifier] == v.Label {
+		if mac {
+			if agentToo {
+				// The agent installs Mac apps on this Mac and reports them itself.
+				delete(s.Apps, t.App.ID)
+				continue
+			}
+			if reason := macRefusal(t.App, v); reason != "" {
+				if st.VersionID != v.ID || st.Status != core.AppFailed {
+					if err := set(t, appState{VersionID: v.ID, Status: core.AppFailed}, reason); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+		}
+		if (mac && macHas(installed, v)) || (!mac && installed[t.App.Identifier] == v.Label) {
 			if st.VersionID != v.ID || st.Status != core.AppInstalled {
 				if err := set(t, appState{VersionID: v.ID, Status: core.AppInstalled}, ""); err != nil {
 					return nil, err
@@ -112,6 +129,14 @@ func (c *channel) nextApp(ctx context.Context, d *core.Device, s *deviceState) (
 					}
 					st.Status, st.RetryAt = core.AppFailed, now.Add(appRetry)
 					detail := fmt.Sprintf("The device accepted the install but still %s. On a device that is not supervised the person using it must agree to the install; otherwise check that the device can reach %s. Forest tries again in %d hours.", have, c.a.PublicURL(ctx), int(appRetry.Hours()))
+					if mac {
+						if have = "does not have the app"; v.Mac != nil && len(v.Mac.Apps) > 0 {
+							if l := installed[v.Mac.Apps[0].BundleID]; l != "" {
+								have = "reports version " + l
+							}
+						}
+						detail = fmt.Sprintf("The Mac accepted the install but still %s. macOS does not tell MDM why an install failed: check that the package installs on a Mac by hand and that the Mac can reach %s. Forest tries again in %d hours.", have, c.a.PublicURL(ctx), int(appRetry.Hours()))
+					}
 					if err := set(t, st, detail); err != nil {
 						return nil, err
 					}
@@ -121,7 +146,13 @@ func (c *channel) nextApp(ctx context.Context, d *core.Device, s *deviceState) (
 					check = &job{}
 				}
 				check.AppIDs = append(check.AppIDs, t.App.ID)
-				check.AppCheck = append(check.AppCheck, t.App.Identifier)
+				if mac {
+					for _, a := range v.Mac.Apps {
+						check.AppCheck = append(check.AppCheck, a.BundleID)
+					}
+				} else {
+					check.AppCheck = append(check.AppCheck, t.App.Identifier)
+				}
 				continue
 			case core.AppFailed:
 				if st.RetryAt.IsZero() || now.Before(st.RetryAt) {
@@ -138,13 +169,21 @@ func (c *channel) nextApp(ctx context.Context, d *core.Device, s *deviceState) (
 			continue
 		}
 		if v.MinOS != "" && d.OSVersion != "" && app.CompareVersions(d.OSVersion, v.MinOS) < 0 {
-			detail := fmt.Sprintf("Version %s needs iOS %s or later and the device runs %s.", v.Label, v.MinOS, d.OSVersion)
+			osName := "iOS"
+			if mac {
+				osName = "macOS"
+			}
+			detail := fmt.Sprintf("Version %s needs %s %s or later and the device runs %s.", v.Label, osName, v.MinOS, d.OSVersion)
 			if err := set(t, appState{VersionID: v.ID, Status: core.AppFailed}, detail); err != nil {
 				return nil, err
 			}
 			continue
 		}
 		j := &job{AppIDs: []string{t.App.ID}, AppVersionID: v.ID}
+		if mac {
+			// Installed as an ordinary app: it stays when the Mac leaves Forest.
+			return j, j.encode(dict{"RequestType": "InstallEnterpriseApplication", "ManifestURL": c.manifestURL(ctx, v.ID)})
+		}
 		return j, j.encode(dict{"RequestType": "InstallApplication",
 			"ManifestURL": c.manifestURL(ctx, v.ID),
 			// Remove the app with its data when the device leaves management.
@@ -154,7 +193,7 @@ func (c *channel) nextApp(ctx context.Context, d *core.Device, s *deviceState) (
 		})
 	}
 	for id := range s.Apps {
-		if !want[id] {
+		if !want[id] && !agentToo {
 			delete(s.Apps, id)
 			if err := c.a.Store.DeleteAppInstall(ctx, d.ID, id); err != nil {
 				return nil, err
@@ -216,6 +255,48 @@ func (c *channel) appResult(ctx context.Context, d *core.Device, s *deviceState,
 	return c.a.ReportAppInstall(ctx, d.ID, id, j.AppVersionID, st.Status, detail)
 }
 
+// hasAgent reports whether the Forest agent also manages the device. The
+// channel is named, not imported: channels stay independent.
+func hasAgent(d *core.Device) bool {
+	for _, l := range d.Channels {
+		if l.Channel == "agent" {
+			return true
+		}
+	}
+	return false
+}
+
+// macRefusal says why MDM cannot install a version on a Mac, or "".
+func macRefusal(x *core.App, v *core.AppVersion) string {
+	const agent = " The Forest agent can install it: install the agent on this Mac (Setup, Agent)."
+	switch {
+	case x.Kind == core.AppKindDMG:
+		return "MDM cannot install disk images." + agent
+	case x.Kind != core.AppKindPKG:
+		return "This is not a Mac app."
+	case v.Signing == nil:
+		return "macOS installs a package over MDM only when it is signed with a Developer ID Installer certificate, and this one is not signed. Sign it with productsign and upload it again." + agent
+	case v.Signing.Distribution == "app_store":
+		return "This package is signed for Mac App Store submission, which Macs do not install outside the App Store. Sign it with a Developer ID Installer certificate and upload it again."
+	case v.Mac == nil || len(v.Mac.Apps) == 0:
+		return "This package puts no app in /Applications, so Forest cannot check over MDM whether it is installed." + agent
+	}
+	return ""
+}
+
+// macHas reports whether a Mac has every app a version puts in /Applications.
+func macHas(installed map[string]string, v *core.AppVersion) bool {
+	if v.Mac == nil || len(v.Mac.Apps) == 0 {
+		return false
+	}
+	for _, a := range v.Mac.Apps {
+		if installed[a.BundleID] != a.Label {
+			return false
+		}
+	}
+	return true
+}
+
 func softwareOf(item application) core.Software {
 	return core.Software{Name: first(item.Name, item.Identifier), BundleID: item.Identifier, Version: core.AppVersionLabel(first(item.ShortVersion, item.Version), item.Version), Source: "app"}
 }
@@ -238,15 +319,22 @@ func (c *channel) manifest(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		x, err = c.a.Store.App(ctx, v.AppID)
 	}
-	if err != nil || x.Kind != core.AppKindIPA {
+	if err != nil || (x.Kind != core.AppKindIPA && x.Kind != core.AppKindPKG) {
 		http.Error(w, "This app version is no longer in the library.", http.StatusNotFound)
 		return
 	}
 	asset := dict{"kind": "software-package", "url": c.a.AppDownloadURL(ctx, v)}
-	version := first(v.Version, v.Build)
+	id, version := x.Identifier, first(v.Version, v.Build)
+	if x.Kind == core.AppKindPKG {
+		// The Mac checks the whole package against this before installing it.
+		asset["sha256"] = v.SHA256
+		if v.Mac != nil && len(v.Mac.Apps) > 0 {
+			id, version = v.Mac.Apps[0].BundleID, first(v.Mac.Apps[0].Short, v.Mac.Apps[0].Version)
+		}
+	}
 	body, err := plist.MarshalIndent(dict{"items": []dict{{
 		"assets":   []dict{asset},
-		"metadata": dict{"bundle-identifier": x.Identifier, "bundle-version": version, "kind": "software", "title": x.Name},
+		"metadata": dict{"bundle-identifier": id, "bundle-version": version, "kind": "software", "title": x.Name},
 	}}}, "  ")
 	if err != nil {
 		http.Error(w, "Try again.", 500)

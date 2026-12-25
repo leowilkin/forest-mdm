@@ -137,14 +137,18 @@ func (c *Channel) androidEnrollment(base string, tok *core.EnrollmentToken) *app
 	return m
 }
 
-// androidApps returns the library apps an Android device should have, or nil
-// for a device on another platform.
-func (c *Channel) androidApps(ctx context.Context, deviceID string) ([]wire.App, error) {
+// libraryApps returns the library apps an Android device or a Mac should
+// have, or nil for a device on another platform.
+func (c *Channel) libraryApps(ctx context.Context, deviceID string) ([]wire.App, error) {
 	d, err := c.a.Store.Device(ctx, deviceID)
 	if err != nil {
 		return nil, err
 	}
-	if d.Platform != core.Android {
+	switch d.Platform {
+	case core.Android:
+	case core.MacOS:
+		return c.macApps(ctx, deviceID)
+	default:
 		return nil, nil
 	}
 	targets, err := c.a.DesiredApps(ctx, deviceID, ID)
@@ -169,7 +173,26 @@ func (c *Channel) androidApps(ctx context.Context, deviceID string) ([]wire.App,
 	return out, nil
 }
 
-// storeAppReports records what an Android agent says about library apps.
+// macApps returns the Mac packages and disk images a Mac should have.
+func (c *Channel) macApps(ctx context.Context, deviceID string) ([]wire.App, error) {
+	targets, err := c.a.DesiredApps(ctx, deviceID, ID)
+	if err != nil {
+		return nil, err
+	}
+	out := []wire.App{}
+	for _, t := range targets {
+		if t.App.Kind != core.AppKindPKG && t.App.Kind != core.AppKindDMG {
+			continue
+		}
+		v := t.Version
+		out = append(out, wire.App{ID: t.App.ID, Kind: t.App.Kind, Package: t.App.Identifier, Name: t.App.Name,
+			VersionID: v.ID, Version: v.Version, Label: v.Label, Mac: v.Mac,
+			URL: c.a.AppDownloadURL(ctx, v), SHA256: v.SHA256, Size: v.Size})
+	}
+	return out, nil
+}
+
+// storeAppReports records what an agent says about library apps.
 func (c *Channel) storeAppReports(ctx context.Context, deviceID string, reports []wire.AppReport) error {
 	for _, r := range reports {
 		switch r.Status {

@@ -4,14 +4,16 @@ package core
 const (
 	AppKindIPA = "ipa" // iPhone and iPad app, signed for in-house or ad-hoc distribution
 	AppKindAPK = "apk" // Android app, installed by the Forest agent on devices it manages as device owner
+	AppKindPKG = "pkg" // macOS installer package
+	AppKindDMG = "dmg" // macOS disk image
 )
 
 // App is an app in Forest's library: uploaded once, installed on devices by
 // policies that list it, and updated whenever a newer version is uploaded.
 type App struct {
 	ID         string     `json:"id"`
-	Kind       string     `json:"kind" jsonschema:"file format: ipa or apk"`
-	Identifier string     `json:"identifier" jsonschema:"bundle identifier (Apple) or package name (Android)"`
+	Kind       string     `json:"kind" jsonschema:"file format: ipa, apk, pkg or dmg"`
+	Identifier string     `json:"identifier" jsonschema:"bundle identifier (Apple; for a Mac package with several apps, its product or package identifier) or package name (Android)"`
 	Name       string     `json:"name"`
 	Platforms  []Platform `json:"platforms" jsonschema:"platforms the app runs on"`
 	CreatedAt  Time       `json:"created_at"`
@@ -24,17 +26,19 @@ type App struct {
 
 // AppVersion is one uploaded build of an app.
 type AppVersion struct {
-	ID        string      `json:"id"`
-	AppID     string      `json:"app_id"`
-	Version   string      `json:"version" jsonschema:"the version people see (CFBundleShortVersionString, versionName)"`
-	Build     string      `json:"build,omitempty" jsonschema:"the build number (CFBundleVersion, versionCode)"`
-	Label     string      `json:"label" jsonschema:"version and build as devices report them, e.g. 1.2 (34)"`
-	MinOS     string      `json:"min_os,omitempty" jsonschema:"oldest OS version the app supports; for Android the API level (minSdkVersion)"`
-	FileName  string      `json:"file_name"`
-	Size      int64       `json:"size" jsonschema:"bytes"`
-	SHA256    string      `json:"sha256"`
-	Signing   *AppSigning `json:"signing,omitempty"`
-	CreatedAt Time        `json:"created_at"`
+	ID       string      `json:"id"`
+	AppID    string      `json:"app_id"`
+	Version  string      `json:"version" jsonschema:"the version people see (CFBundleShortVersionString, versionName)"`
+	Build    string      `json:"build,omitempty" jsonschema:"the build number (CFBundleVersion, versionCode)"`
+	Label    string      `json:"label" jsonschema:"version and build as devices report them, e.g. 1.2 (34)"`
+	MinOS    string      `json:"min_os,omitempty" jsonschema:"oldest OS version the app supports; for Android the API level (minSdkVersion)"`
+	FileName string      `json:"file_name"`
+	Size     int64       `json:"size" jsonschema:"bytes"`
+	SHA256   string      `json:"sha256"`
+	Signing  *AppSigning `json:"signing,omitempty"`
+	// Mac is set for macOS packages and disk images.
+	Mac       *MacContents `json:"mac,omitempty"`
+	CreatedAt Time         `json:"created_at"`
 }
 
 // AppSigning is what the provisioning profile inside an iOS app says about
@@ -50,6 +54,34 @@ type AppSigning struct {
 	CertSHA256 string `json:"cert_sha256,omitempty" jsonschema:"Android: SHA-256 of the signing certificate, in hex"`
 	// Devices lists the UDIDs an ad-hoc or development profile allows. Empty for enterprise.
 	Devices []string `json:"devices,omitempty"`
+}
+
+// MacContents is what a Mac package (.pkg) or disk image (.dmg) installs.
+// Forest checks that a Mac has a version by the apps it puts under
+// /Applications; a package without such an app can only be checked by the
+// Forest agent, through the package receipts.
+type MacContents struct {
+	Apps     []MacApp `json:"apps,omitempty" jsonschema:"apps installed under /Applications, which is how Forest checks that a Mac has this version"`
+	Packages []string `json:"packages,omitempty" jsonschema:"identifiers of the component packages (the receipts pkgutil lists)"`
+	// Image is set for a disk image: what to install from it.
+	Image *MacImage `json:"image,omitempty"`
+}
+
+type MacApp struct {
+	BundleID string `json:"bundle_id"`
+	Path     string `json:"path" jsonschema:"where the app ends up, e.g. /Applications/Example.app"`
+	Short    string `json:"short_version,omitempty" jsonschema:"CFBundleShortVersionString"`
+	Version  string `json:"version,omitempty" jsonschema:"CFBundleVersion"`
+	Label    string `json:"label" jsonschema:"version as the Mac reports it, e.g. 1.2 (34)"`
+}
+
+// MacImage says what a disk image holds.
+type MacImage struct {
+	Kind string `json:"kind" jsonschema:"app: an app copied to /Applications; pkg: a package inside the image, installed with installer"`
+	Path string `json:"path" jsonschema:"the app or package inside the image, e.g. Example.app"`
+	// Read is false when Forest could not read the image and the
+	// administrator gave the identifier and version at upload.
+	Read bool `json:"read"`
 }
 
 // AppVersionLabel is how a version is shown and compared with what devices

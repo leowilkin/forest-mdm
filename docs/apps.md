@@ -11,7 +11,7 @@ What works today:
 | iPhone, iPad | `.ipa` | Apple MDM `InstallApplication` with a manifest Forest serves | Supported |
 | Android | `.apk` | The Forest agent for Android, as device owner (no Google needed) | Supported |
 | Android | `.apk` | The Forest companion app beside Google's Android Device Policy (Android Enterprise, fully managed) | Supported |
-| Mac | `.pkg`, `.dmg` | Apple MDM for signed `.pkg`, the Forest agent for `.dmg` | Planned |
+| Mac | `.pkg`, `.dmg` | The Forest agent installs both; Apple MDM `InstallEnterpriseApplication` installs signed `.pkg` files on Macs without the agent | Supported |
 
 ## iPhone and iPad apps
 
@@ -221,6 +221,118 @@ What to know:
 - The companion uses Google's AMAPI SDK, which brings Google Play services
   libraries and Google's data transport library with it.
 
+## Mac apps
+
+Macs get library apps in one of two ways:
+
+- through the Forest agent ([agent.md](agent.md)), which installs packages
+  and disk images on every Mac it runs on;
+- through Apple MDM, on Macs enrolled with Apple MDM that do not run the
+  agent, for signed packages only.
+
+On a Mac that has both, the agent installs every Mac app and MDM leaves them
+alone, so nothing is installed twice.
+
+### What Forest accepts
+
+**Packages (`.pkg`).** Flat packages, as `pkgbuild` and `productbuild` make
+them, signed or not. Forest reads the Distribution file and every component's
+PackageInfo: the apps the package puts in `/Applications` (bundle identifier
+and version), the component package identifiers (the receipts `pkgutil`
+lists), the title, the oldest macOS it allows, and the signature. A signature
+is checked against the package's table of contents, so a package changed
+after signing is refused; whether the certificate is one Apple issued is left
+to the Mac, which checks that itself.
+
+Which identifier and version the library uses:
+
+- a package that installs one app is that app: its bundle identifier and
+  `CFBundleShortVersionString` (build: `CFBundleVersion`);
+- otherwise the product identifier and version from the Distribution file;
+- otherwise the first component's identifier and version.
+
+A package that states no version anywhere is refused, because Forest could
+not tell one upload from the next. Old bundle-style packages (folders) cannot
+be uploaded; build a flat package.
+
+**Disk images (`.dmg`).** An image with one app at its top level (copied to
+`/Applications`) or one package (installed with `installer`). The usual link
+to `/Applications` beside the app is fine. Forest opens the image itself and
+reads the app's `Info.plist` or the package inside:
+
+- images compressed with zlib (`UDZO`, the default), bzip2 (`UDBZ`), or not at
+  all, with an HFS+ or APFS volume, are read;
+- images compressed with LZFSE (`ULFO`) or LZMA (`ULMO`), and encrypted
+  images, cannot be read. The upload then asks for the bundle identifier and
+  version (over the API: the answer is `422 details_needed`; send the file
+  again with `identifier` and `version`, and optionally `build` and `name`).
+  The agent finds the app or package when it opens the image, and checks the
+  installed app against what you gave. Re-making the image with
+  `hdiutil convert in.dmg -format UDZO -o out.dmg` avoids the question.
+
+An image with several apps, or with the app inside a folder, is refused: put
+each app in its own image, at the top level.
+
+### How the agent installs them
+
+The agent downloads the version from Forest and checks its size and SHA-256
+against what the server sent with the policies before it runs anything.
+
+- A package: `installer -pkg ... -target /`.
+- A disk image: attached read-only and hidden (`hdiutil attach -nobrowse`),
+  the app copied with `ditto` next to the old copy and moved into place
+  (owned by root, group admin), or the package inside installed; then the
+  image is detached.
+
+Afterwards it reads the `Info.plist` of every app the version puts in
+`/Applications` and compares the bundle identifier and version. A package
+that puts no app there is checked by its receipts and by the agent's record
+that the installer finished for this version.
+
+The agent checks every hour. An app someone deleted, or replaced with
+another version, is installed again. An install that fails is tried again
+after an hour, three times; after that the agent waits for a new version.
+Taking an app out of every policy leaves it installed.
+
+Apps copied from a disk image are not quarantined, so Gatekeeper does not
+check them when they first open. Only upload apps you trust; Forest does not
+check the code signature of an app inside an image.
+
+### How Apple MDM installs them
+
+On a Mac without the agent, Forest sends `InstallEnterpriseApplication` with
+a manifest that names the package and its SHA-256, for packages that:
+
+- are signed with a **Developer ID Installer** certificate (macOS refuses
+  unsigned packages over MDM; packages signed for Mac App Store submission
+  never install outside the App Store);
+- put at least one app in `/Applications`, because Forest checks the install
+  by asking the Mac for that app's version (`InstalledApplicationList`).
+
+macOS accepts the command before it downloads anything and never reports why
+an install failed, so Forest asks for the app's version a few times over the
+next hours and calls the install failed if it never shows, with the most
+likely causes. Disk images, unsigned packages and packages without an app
+are marked failed with the reason; the agent can install all of them.
+
+The package is installed as an ordinary app, not as a managed one, so it
+stays when the Mac leaves Forest. Forest needs a public HTTPS address with a
+certificate Macs trust.
+
+### Single-app mode
+
+Not on a Mac: the kiosk setting applies to iPhone, iPad, Apple TV and
+Android only.
+
+### What has been run
+
+The package and disk image readers are tested on packages Forest builds and
+on images made with `hdiutil` (HFS+ and APFS, zlib, bzip2, LZFSE), and they
+were run on real third-party images and packages. The agent's install code
+runs in tests against recorded command output, end to end with a real
+server; it has not installed anything on a real Mac yet. The MDM path is
+tested against a simulated Mac, not a real one.
+
 ## Storage
 
 App files are stored in the database in 4 MB chunks, so every replica can
@@ -232,7 +344,7 @@ cleaned up after a day.
 
 | Operation | What it does |
 |---|---|
-| `apps.upload` | `POST /api/v1/apps/upload?filename=Name.ipa` (or `.apk`) with the file as the raw body, or `?source_url=https://...` to have Forest download it (the only way over MCP). Links to private, loopback and link-local addresses are refused. |
+| `apps.upload` | `POST /api/v1/apps/upload?filename=Name.ipa` (or `.apk`, `.pkg`, `.dmg`) with the file as the raw body, or `?source_url=https://...` to have Forest download it (the only way over MCP). Links to private, loopback and link-local addresses are refused. For a disk image Forest cannot read, add `identifier` and `version` (and optionally `build`, `name`). |
 | `apps.list`, `apps.get` | The library, and one app with all its versions and signing details |
 | `apps.installs` | Every device Forest is installing the app on, with its status |
 | `devices.apps` | Every library app on one device |

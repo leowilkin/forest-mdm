@@ -29,6 +29,7 @@ compliance.
 | `screen_lock` | enforced on GNOME; reported as not met on other desktops; nothing to do without a desktop | checked | enforced |
 | `disk_encryption` | checked (LUKS) | checked (FileVault) | checked (BitLocker) |
 | `passcode` | checked, in part | not handled | checked |
+| `apps` | not handled | library packages and disk images installed and kept at the right version ([apps.md](apps.md#mac-apps)) | not handled |
 
 | Command | Linux | macOS | Windows |
 | --- | --- | --- | --- |
@@ -39,7 +40,8 @@ compliance.
 | `message` | desktop notification, or `wall` | dialog for the signed-in user | message box in every session |
 | `unenroll` | yes | yes | yes |
 
-The agent cannot erase a computer (`wipe`) or install apps on any system.
+The agent cannot erase a computer (`wipe`). It installs apps only on macOS,
+and only apps from Forest's app library; it cannot block apps.
 
 ### The details that matter
 
@@ -517,7 +519,9 @@ explanation. A result that arrives after that is still recorded.
 - macOS: the agent's tests run on a Mac, with the system's commands replaced
   by recorded answers where they would change the computer. The agent has not
   been installed as a LaunchDaemon, and no setting on a real Mac has been
-  changed by it.
+  changed by it. Installing library apps (`installer`, `hdiutil`, `ditto`)
+  is tested end to end with a real server and recorded command output only;
+  no app has been installed on a real Mac by it.
 - Linux: the installer, enrollment, inventory, the dpkg software list,
   scripts, policy scripts and unenroll ran for real on Debian without an init
   system. On Debian 12 with systemd, in a container: the installer with a

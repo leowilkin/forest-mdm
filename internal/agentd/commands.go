@@ -144,7 +144,7 @@ func (a *Agent) unenroll(ctx context.Context, c wire.Command) {
 	a.mu.Lock()
 	a.final = ErrUnenrolled
 	a.mu.Unlock()
-	gone := []string{stateFile, statusFile, "tmp"}
+	gone := []string{stateFile, statusFile, appsFile, "tmp"} // installed apps stay; only the list goes
 	if len(left) == 0 {
 		gone = append(gone, policyFile) // otherwise it still holds what to put back
 	}

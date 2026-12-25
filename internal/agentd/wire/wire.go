@@ -89,7 +89,7 @@ type CheckinRequest struct {
 	Results  []CommandResult `json:"results,omitempty"`
 	Policies []PolicyReport  `json:"policies,omitempty"`
 	// Apps reports where the device stands with library apps it was given.
-	// Only agents that install apps (Android) send it.
+	// Only agents that install apps (Android, macOS) send it.
 	Apps []AppReport `json:"apps,omitempty"`
 	// PolicyHash is the hash the agent last received; the server sends
 	// policies again only when the desired set differs.
@@ -155,16 +155,22 @@ type Policy struct {
 
 // App is a library app the device should have, at the version it should have.
 type App struct {
-	ID          string `json:"id"` // library app id
-	Package     string `json:"package"`
+	ID string `json:"id"` // library app id
+	// Kind is the file: pkg or dmg on a Mac; empty for an Android APK.
+	Kind        string `json:"kind,omitempty"`
+	Package     string `json:"package"` // Android package name, or Mac bundle identifier
 	Name        string `json:"name"`
 	VersionID   string `json:"version_id"`
-	Version     string `json:"version"`      // versionName
+	Version     string `json:"version"`      // versionName, or CFBundleShortVersionString
 	VersionCode int64  `json:"version_code"` // what Android compares
-	MinSDK      int    `json:"min_sdk,omitempty"`
-	URL         string `json:"url"` // download address; needs no credentials
-	SHA256      string `json:"sha256"`
-	Size        int64  `json:"size"`
+	// Label is the Mac version as Info.plist states it, e.g. "1.2 (34)".
+	Label string `json:"label,omitempty"`
+	// Mac says what a package or disk image installs.
+	Mac    *core.MacContents `json:"mac,omitempty"`
+	MinSDK int               `json:"min_sdk,omitempty"`
+	URL    string            `json:"url"` // download address; needs no credentials
+	SHA256 string            `json:"sha256"`
+	Size   int64             `json:"size"`
 	// CertSHA256 is the SHA-256 of the signing certificate, in hex.
 	CertSHA256 string `json:"cert_sha256,omitempty"`
 }
@@ -192,7 +198,7 @@ func Settings(p core.Platform) []string {
 	case core.MacOS:
 		// No passcode: macOS only accepts password rules from an MDM
 		// profile, and the agent has no honest way to check them.
-		return []string{"scripts", "firewall", "os_updates", "screen_lock", "disk_encryption"}
+		return []string{"scripts", "firewall", "os_updates", "screen_lock", "disk_encryption", "apps"}
 	case core.Android:
 		// The Forest Android agent, as device owner.
 		return []string{"apps", "kiosk", "passcode", "screen_lock", "os_updates",

@@ -1,7 +1,7 @@
-// The app library: upload iPhone, iPad and Android apps, see their versions, and see
-// which devices have which version.
+// The app library: upload iPhone, iPad, Android and Mac apps, see their versions, and
+// see which devices have which version.
 import { useRef, useState } from "react";
-import type { ChangeEvent } from "react";
+import type { ChangeEvent, ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, API_BASE, errorFromResponse, messageOf } from "../api/client";
@@ -30,13 +30,24 @@ const DISTRIBUTION: Record<string, string> = {
   development: "Development: installs only on the devices in its profile",
   release: "Release key",
   debug: "Android debug key: fine for testing",
+  developer_id: "Developer ID Installer: Macs install it, also over MDM",
+  app_store: "Mac App Store submission: Macs do not install it outside the App Store",
+  apple: "Apple",
+  other: "A certificate that is not a Developer ID Installer certificate",
 };
 
+/** What the administrator says about a Mac disk image Forest cannot read. */
+type AppDetails = { identifier: string; version: string; build: string; name: string };
+
 /** Sends a file as the raw request body, reporting progress, the way apps.upload expects it. */
-function uploadApp(file: File, onProgress: (fraction: number) => void): Promise<AppUpload> {
+function uploadApp(file: File, onProgress: (fraction: number) => void, details?: AppDetails): Promise<AppUpload> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${API_BASE}/apps/upload?filename=${encodeURIComponent(file.name)}`);
+    const q = new URLSearchParams({ filename: file.name });
+    if (details) {
+      for (const [k, v] of Object.entries(details)) if (v.trim()) q.set(k, v.trim());
+    }
+    xhr.open("POST", `${API_BASE}/apps/upload?${q.toString()}`);
     xhr.withCredentials = true;
     xhr.setRequestHeader("X-Forest-Request", "1");
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
@@ -66,29 +77,41 @@ function UploadButton({ label = "Upload an app", variant = "primary" }: { label?
   const [progress, setProgress] = useState<number | null>(null);
   const [name, setName] = useState("");
   const [error, setError] = useState<unknown>(null);
+  // A Mac disk image Forest could not read: the file waits here while the administrator fills in its details.
+  const [asking, setAsking] = useState<{ file: File; reason: string } | null>(null);
+  const [details, setDetails] = useState<AppDetails>({ identifier: "", version: "", build: "", name: "" });
 
-  const pick = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
+  const send = async (file: File, d?: AppDetails) => {
     setName(file.name);
     setError(null);
     setProgress(0);
     try {
-      const r = await uploadApp(file, setProgress);
+      const r = await uploadApp(file, setProgress, d);
       await qc.invalidateQueries({ queryKey: ["apps"] });
       toast.ok(`${r.app.name} ${r.version.label} is in the library`);
       setProgress(null);
+      setAsking(null);
       navigate(`/apps/${r.app.id}`);
     } catch (err) {
       setProgress(null);
+      if (err instanceof ApiError && err.code === "details_needed") {
+        setDetails({ identifier: "", version: "", build: "", name: file.name.replace(/\.dmg$/i, "") });
+        setAsking({ file, reason: err.message });
+        return;
+      }
       setError(err);
     }
   };
 
+  const pick = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (file) void send(file);
+  };
+
   return (
     <>
-      <input ref={input} type="file" accept=".ipa,.apk" hidden onChange={(e) => void pick(e)} aria-label="App file" />
+      <input ref={input} type="file" accept=".ipa,.apk,.pkg,.mpkg,.dmg" hidden onChange={pick} aria-label="App file" />
       <Button variant={variant} icon="upload" blocked={can("admin")} busy={progress !== null} onClick={() => input.current?.click()}>
         {label}
       </Button>
@@ -99,6 +122,66 @@ function UploadButton({ label = "Upload an app", variant = "primary" }: { label?
       <Dialog open={error !== null} onClose={() => setError(null)} title={`${name} was not added`} size="sm" footer={<Button variant="primary" onClick={() => setError(null)}>Close</Button>}>
         <p>{messageOf(error)}</p>
       </Dialog>
+      <Dialog
+        open={asking !== null && progress === null}
+        onClose={() => setAsking(null)}
+        title={`What is in ${asking?.file.name ?? "the image"}?`}
+        size="sm"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (asking) void send(asking.file, details);
+        }}
+        footer={
+          <>
+            <Button onClick={() => setAsking(null)}>Cancel</Button>
+            <Button type="submit" variant="primary">
+              Upload again
+            </Button>
+          </>
+        }
+      >
+        <p>{asking?.reason}</p>
+        <p className="muted">Open the image on a Mac and read the app&apos;s Contents/Info.plist, or run <code className="mono">mdls -name kMDItemCFBundleIdentifier -name kMDItemVersion</code> on the app. The Forest agent checks these against the app it installs.</p>
+        <TextField label="Bundle identifier" value={details.identifier} onChange={(e) => setDetails({ ...details, identifier: e.target.value })} required autoFocus placeholder="com.example.app" help="CFBundleIdentifier" />
+        <TextField label="Version" value={details.version} onChange={(e) => setDetails({ ...details, version: e.target.value })} required placeholder="1.2" help="CFBundleShortVersionString" />
+        <TextField label="Build" value={details.build} onChange={(e) => setDetails({ ...details, build: e.target.value })} help="CFBundleVersion, if it differs from the version. Optional." />
+        <TextField label="Name" value={details.name} onChange={(e) => setDetails({ ...details, name: e.target.value })} help="Shown in Forest. Optional." />
+      </Dialog>
+    </>
+  );
+}
+
+/** What a Mac package or disk image installs, and how it gets onto Macs. */
+function MacFacts({ app, latest }: { app: App; latest: AppVersion | null | undefined }) {
+  const mac = latest?.mac;
+  const image = mac?.image;
+  const apps = arr(mac?.apps);
+  const viaMDM = app.kind === "pkg" && latest?.signing?.distribution === "developer_id" && apps.length > 0;
+  const rows: [string, ReactNode][] = [
+    ["Version", latest?.label ?? "None"],
+    ["Identifier", app.identifier],
+    ["Needs at least", latest?.min_os ? `macOS ${latest.min_os}` : "Not stated"],
+    ["Installs", apps.length ? apps.map((a) => `${a.path} (${a.label})`).join(", ") : "No app in /Applications"],
+  ];
+  if (image) {
+    rows.push(["From the image", image.read ? `${image.kind === "pkg" ? "Package" : "App"} ${image.path}` : "Not read by Forest: the agent finds the app or package when it opens the image"]);
+  }
+  if (arr(mac?.packages).length) rows.push(["Package receipts", arr(mac?.packages).join(", ")]);
+  if (app.kind === "pkg" || latest?.signing) {
+    rows.push(["Signed with", latest?.signing ? (DISTRIBUTION[latest.signing.distribution] ?? latest.signing.distribution) : "Not signed"]);
+    if (latest?.signing?.team) rows.push(["Signed by", `${latest.signing.team}${latest.signing.team_id ? ` (${latest.signing.team_id})` : ""}`]);
+  }
+  return (
+    <>
+      <Facts rows={rows} />
+      <p className="muted">
+        The <Link to="/setup/agent">Forest agent</Link> installs this on Macs it runs on and checks it every hour.{" "}
+        {viaMDM
+          ? "Macs managed only by MDM install it too; macOS does not report install errors to MDM, so Forest checks the app's version afterwards."
+          : app.kind === "dmg"
+            ? "MDM cannot install disk images, so Macs without the agent do not get it."
+            : "Macs managed only by MDM do not install it: MDM needs a package signed with a Developer ID Installer certificate that puts an app in /Applications."}
+      </p>
     </>
   );
 }
@@ -119,7 +202,7 @@ export function AppsPage() {
   const items = apps.data?.items ?? [];
   return (
     <>
-      <PageHeader title="Apps" lead="Upload your own iPhone, iPad and Android apps, put them on devices with a policy, and Forest keeps every device on the newest version." actions={<UploadButton />} />
+      <PageHeader title="Apps" lead="Upload your own iPhone, iPad, Android and Mac apps, put them on devices with a policy, and Forest keeps every device on the newest version." actions={<UploadButton />} />
       {apps.isPending ? (
         <Loading label="Loading apps" />
       ) : apps.isError ? (
@@ -131,6 +214,9 @@ export function AppsPage() {
           </p>
           <p>
             Or upload a signed Android <strong>.apk</strong>. It installs on Android devices enrolled with the Forest agent, and on fully managed Android Enterprise devices once the <Link to="/setup/android">companion app</Link> is set up. Both install every new version silently.
+          </p>
+          <p>
+            For Macs, upload a <strong>.pkg</strong> or a <strong>.dmg</strong> that holds one app or one package. The <Link to="/setup/agent">Forest agent</Link> installs both on Macs it runs on. Macs managed only by MDM install a package when it is signed with a Developer ID Installer certificate and puts an app in /Applications.
           </p>
           <p>Then add the app to a policy under Apps, or as the kiosk app for single-app mode.</p>
         </EmptyState>
@@ -287,6 +373,8 @@ export function AppPage() {
               />
               <p className="muted">Android installs an update only when it is signed with the same certificate, so Forest refuses uploads signed with another one. Installs on Android devices enrolled with the Forest agent, and on fully managed Android Enterprise devices through the <Link to="/setup/android">companion app</Link>.</p>
             </>
+          ) : app.kind === "pkg" || app.kind === "dmg" ? (
+            <MacFacts app={app} latest={latest} />
           ) : (
             <>
               <Facts

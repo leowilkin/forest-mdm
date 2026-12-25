@@ -572,13 +572,13 @@ func (c *Channel) work(ctx context.Context, deviceID, policyHash string, reportO
 		pols = append(pols, p)
 	}
 	b, _ := json.Marshal(pols)
-	apps, err := c.androidApps(ctx, deviceID)
+	apps, err := c.libraryApps(ctx, deviceID)
 	if err != nil {
 		return nil, err
 	}
 	hashed := b
 	if apps != nil {
-		// Android: a new app version changes the hash as a policy change does.
+		// A new app version changes the hash as a policy change does.
 		ab, _ := json.Marshal(apps)
 		hashed = append(append(append([]byte{}, b...), '\n'), ab...)
 	}

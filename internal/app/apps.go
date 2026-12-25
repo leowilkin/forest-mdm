@@ -24,21 +24,33 @@ import (
 // MaxAppSize is the largest app file Forest accepts.
 const MaxAppSize int64 = 4 << 30
 
+// AppDetails is what the administrator says about a Mac disk image Forest
+// cannot read (compressed with LZFSE or LZMA, or encrypted). It is ignored
+// for every file Forest can read.
+type AppDetails struct {
+	Identifier, Version, Build, Name string
+}
+
 // AddAppVersion stores an uploaded app file, reads what it is, and adds it to
 // the library as a new version (creating the app on its first upload).
 // Devices that should have the app are woken so they move to it.
-func (a *App) AddAppVersion(ctx context.Context, fileName string, r io.Reader) (*core.App, *core.AppVersion, error) {
+func (a *App) AddAppVersion(ctx context.Context, fileName string, r io.Reader, details AppDetails) (*core.App, *core.AppVersion, error) {
 	fileName = path.Base(strings.ReplaceAll(strings.TrimSpace(fileName), `\`, "/"))
 	if fileName == "." || fileName == "/" || fileName == "" {
 		fileName = "app.ipa"
 	}
 	kind := strings.TrimPrefix(strings.ToLower(path.Ext(fileName)), ".")
+	if kind == "mpkg" {
+		kind = core.AppKindPKG // a flat .mpkg is a product archive like any other
+	}
 	switch kind {
-	case core.AppKindIPA, core.AppKindAPK:
+	case core.AppKindIPA, core.AppKindAPK, core.AppKindPKG, core.AppKindDMG:
 	case "aab":
 		return nil, nil, op.Invalid("file", "this is an Android App Bundle, which only Google Play can install. Build an APK instead (Build, Generate Signed App Bundle or APK, APK)")
+	case "zip":
+		return nil, nil, op.Invalid("file", "Forest does not unpack zip files. Upload the app inside as a disk image (.dmg) or package (.pkg); hdiutil create -srcfolder Example.app Example.dmg makes an image")
 	default:
-		return nil, nil, op.Invalid("file", "Forest accepts iPhone and iPad apps (.ipa) and Android apps (.apk). Mac apps are planned")
+		return nil, nil, op.Invalid("file", "Forest accepts iPhone and iPad apps (.ipa), Android apps (.apk), and Mac packages (.pkg) and disk images (.dmg)")
 	}
 	blobID := NewID()
 	size, sum, err := a.Store.WriteBlob(ctx, blobID, r, MaxAppSize)
@@ -61,8 +73,12 @@ func (a *App) AddAppVersion(ctx context.Context, fileName string, r io.Reader) (
 	if err != nil {
 		return nil, nil, err
 	}
-	u, err := readUpload(kind, blob, size)
+	u, err := readUpload(kind, blob, size, details)
 	if err != nil {
+		var oe *op.Error
+		if errors.As(err, &oe) {
+			return nil, nil, oe
+		}
 		return nil, nil, op.Invalid("file", "%s", err.Error())
 	}
 	now := core.Now()
@@ -92,7 +108,7 @@ func (a *App) AddAppVersion(ctx context.Context, fileName string, r io.Reader) (
 	}
 	x.Platforms, x.UpdatedAt = u.Platforms, now
 	v := &core.AppVersion{ID: NewID(), AppID: x.ID, Version: u.Version, Build: u.Build, MinOS: u.MinOS,
-		FileName: fileName, Size: size, SHA256: sum, Signing: u.Signing, CreatedAt: now}
+		FileName: fileName, Size: size, SHA256: sum, Signing: u.Signing, Mac: u.Mac, CreatedAt: now}
 	v.Label = core.AppVersionLabel(v.Version, v.Build)
 	if err := a.Store.AddAppVersion(ctx, x, v, blobID); err != nil {
 		return nil, nil, err
@@ -108,10 +124,23 @@ type upload struct {
 	Identifier, Name, Version, Build, MinOS string
 	Platforms                               []core.Platform
 	Signing                                 *core.AppSigning
+	Mac                                     *core.MacContents
 	raiseBuild                              string // how to make the next upload a new version
 }
 
-func readUpload(kind string, r io.ReaderAt, size int64) (*upload, error) {
+func readUpload(kind string, r io.ReaderAt, size int64, details AppDetails) (*upload, error) {
+	switch kind {
+	case core.AppKindPKG:
+		info, err := readPkg(r, size)
+		if err != nil {
+			return nil, err
+		}
+		return &upload{Identifier: info.Identifier, Name: info.Name, Version: info.Version, Build: info.Build,
+			MinOS: info.MinOS, Platforms: []core.Platform{core.MacOS}, Signing: info.Signing, Mac: info.Contents,
+			raiseBuild: "Give the package a new version (pkgbuild or productbuild --version)"}, nil
+	case core.AppKindDMG:
+		return readDMGUpload(r, size, details)
+	}
 	if kind == core.AppKindAPK {
 		info, err := readAPK(r, size)
 		if err != nil {
@@ -128,6 +157,28 @@ func readUpload(kind string, r io.ReaderAt, size int64) (*upload, error) {
 	return &upload{Identifier: info.Identifier, Name: info.Name, Version: info.Version, Build: info.Build,
 		MinOS: info.MinOS, Platforms: info.Platforms, Signing: info.Signing,
 		raiseBuild: "Raise the build number (CFBundleVersion) in Xcode"}, nil
+}
+
+func readDMGUpload(r io.ReaderAt, size int64, d AppDetails) (*upload, error) {
+	const raise = "Raise the app's version (CFBundleShortVersionString or CFBundleVersion)"
+	info, err := readDMG(r, size)
+	var unread *dmgUnreadable
+	switch {
+	case errors.As(err, &unread):
+		d.Identifier, d.Version = strings.TrimSpace(d.Identifier), strings.TrimSpace(d.Version)
+		if d.Identifier == "" || d.Version == "" {
+			e := op.Errorf(422, "details_needed", "%s. Give the bundle identifier and version of the app (or package) in the image, and upload it again", unread.reason)
+			e.Fields = map[string]string{"identifier": "the bundle identifier, e.g. com.example.app", "version": "the version, e.g. 1.2"}
+			return nil, e
+		}
+		return &upload{Identifier: d.Identifier, Name: strings.TrimSpace(d.Name), Version: d.Version, Build: strings.TrimSpace(d.Build),
+			Platforms: []core.Platform{core.MacOS}, Mac: &core.MacContents{Image: &core.MacImage{Read: false}},
+			raiseBuild: "Give the new version a different version number"}, nil
+	case err != nil:
+		return nil, err
+	}
+	return &upload{Identifier: info.Identifier, Name: info.Name, Version: info.Version, Build: info.Build,
+		MinOS: info.MinOS, Platforms: []core.Platform{core.MacOS}, Signing: info.Signing, Mac: info.Contents, raiseBuild: raise}, nil
 }
 
 // AppTarget is a library app a device should have, at the version it should have.

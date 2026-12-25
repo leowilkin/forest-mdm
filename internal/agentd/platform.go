@@ -124,6 +124,7 @@ const (
 	setScreenLock     = "screen_lock"
 	setDiskEncryption = "disk_encryption"
 	setPasscode       = "passcode"
+	setApps           = "apps" // library apps; the agent installs them itself, not through the platform's Apply
 )
 
 // SettingsFor lists the setting keys the agent's own code handles on a
@@ -133,7 +134,7 @@ func SettingsFor(p core.Platform) []string {
 	case core.Linux:
 		return append([]string{setScripts}, (&linuxOS{}).Settings()...)
 	case core.MacOS:
-		return append([]string{setScripts}, (&darwinOS{}).Settings()...)
+		return append(append([]string{setScripts}, (&darwinOS{}).Settings()...), setApps)
 	case core.Windows:
 		return append([]string{setScripts}, (&windowsOS{}).Settings()...)
 	}
@@ -155,6 +156,8 @@ func specHas(s *core.PolicySpec, key string) bool {
 		return s.DiskEncryption != nil
 	case setPasscode:
 		return s.Passcode != nil
+	case setApps:
+		return s.Apps != nil && (len(s.Apps.Required) > 0 || len(s.Apps.Blocked) > 0)
 	}
 	return false
 }
@@ -163,7 +166,7 @@ func specHas(s *core.PolicySpec, key string) bool {
 // native payloads meant for other channels are never written to disk here.
 func trimSpec(s core.PolicySpec) core.PolicySpec {
 	return core.PolicySpec{Passcode: s.Passcode, DiskEncryption: s.DiskEncryption, Firewall: s.Firewall,
-		ScreenLock: s.ScreenLock, OSUpdates: s.OSUpdates, Scripts: s.Scripts}
+		ScreenLock: s.ScreenLock, OSUpdates: s.OSUpdates, Scripts: s.Scripts, Apps: s.Apps}
 }
 
 // collectFacts gathers the full inventory: what the platform knows plus the

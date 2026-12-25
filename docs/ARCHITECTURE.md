@@ -66,7 +66,7 @@ channel translates:
 | Inventory | `core.Facts` | each channel fills the fields it can see |
 | Policy | `core.PolicySpec` | configuration profiles / DDM, CSP SyncML, Android policy JSON, agent checks |
 | Command | `core.Command` (`lock`, `wipe`, `run_script` ...) | MDM commands, SyncML Exec, AMAPI commands, agent actions |
-| Library app | `core.App` / `core.AppVersion` | `InstallApplication` with a manifest (iOS); see docs/apps.md |
+| Library app | `core.App` / `core.AppVersion` | `InstallApplication` with a manifest (iOS), `InstallEnterpriseApplication` (signed Mac packages), the agents' own installers (Android, macOS), AMAPI custom apps; see docs/apps.md |
 | Setup | `app.Guide` | steps and blocks rendered as a wizard |
 | Enrollment | `app.EnrollmentMethod` | profile download, QR code, install command |
 
@@ -237,9 +237,10 @@ connections close before the schema is dropped.
   `install_app`, `wipe`, `unenroll`) need the administrator role. Operators
   can run scripts an administrator saved, not ones they type.
 - Library app files are downloaded at `/dl/apps/{version}/{token}/...`
-  (and the iOS manifest at `/mdm/apple/apps/...`). The token is an HMAC of
+  (and the Apple manifest at `/mdm/apple/apps/...`). The token is an HMAC of
   the version id with the instance key, because the iOS installer presents
-  no device identity. Uploading and deleting apps needs the administrator
+  no device identity. Agents check every download against the size and
+  SHA-256 they received over their authenticated check-in. Uploading and deleting apps needs the administrator
   role; `apps.upload` with a `source_url` only reaches public HTTPS addresses.
 - Changing a password ends every other session of that user.
 - Failed sign-ins are limited per address and per email (10 in 15 minutes),

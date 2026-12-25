@@ -204,13 +204,19 @@ func scanApp(sc scanner) (*core.App, error) {
 	return &x, nil
 }
 
-const versionCols = `id, app_id, version, build, min_os, file_name, size, sha256, signing, created_at`
+const versionCols = `id, app_id, version, build, min_os, file_name, size, sha256, signing, mac, created_at`
 
 func scanVersion(sc scanner) (*core.AppVersion, error) {
 	var v core.AppVersion
-	var signing string
-	if err := sc.Scan(&v.ID, &v.AppID, &v.Version, &v.Build, &v.MinOS, &v.FileName, &v.Size, &v.SHA256, &signing, &v.CreatedAt); err != nil {
+	var signing, mac string
+	if err := sc.Scan(&v.ID, &v.AppID, &v.Version, &v.Build, &v.MinOS, &v.FileName, &v.Size, &v.SHA256, &signing, &mac, &v.CreatedAt); err != nil {
 		return nil, err
+	}
+	if mac != "" {
+		v.Mac = &core.MacContents{}
+		if json.Unmarshal([]byte(mac), v.Mac) != nil {
+			v.Mac = nil
+		}
 	}
 	if signing != "" {
 		v.Signing = &core.AppSigning{}
@@ -325,8 +331,13 @@ func (s *Store) InsertAppVersion(ctx context.Context, v *core.AppVersion, blobID
 		b, _ := json.Marshal(v.Signing)
 		signing = string(b)
 	}
-	_, err := s.Exec(ctx, `INSERT INTO app_versions (id, app_id, version, build, min_os, file_name, size, sha256, blob_id, signing, created_at)
-		VALUES (`+placeholders(11)+`)`, v.ID, v.AppID, v.Version, v.Build, v.MinOS, v.FileName, v.Size, v.SHA256, blobID, signing, v.CreatedAt)
+	mac := ""
+	if v.Mac != nil {
+		b, _ := json.Marshal(v.Mac)
+		mac = string(b)
+	}
+	_, err := s.Exec(ctx, `INSERT INTO app_versions (id, app_id, version, build, min_os, file_name, size, sha256, blob_id, signing, mac, created_at)
+		VALUES (`+placeholders(12)+`)`, v.ID, v.AppID, v.Version, v.Build, v.MinOS, v.FileName, v.Size, v.SHA256, blobID, signing, mac, v.CreatedAt)
 	return err
 }
 
