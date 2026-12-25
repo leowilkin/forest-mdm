@@ -142,6 +142,10 @@ type EnrollRequest struct {
 	Manufacturer string        `json:"manufacturer,omitempty"`
 	OSVersion    string        `json:"os_version,omitempty"`
 	AgentVersion string        `json:"agent_version,omitempty"`
+	// PreviousSecret proves that an install id which is already enrolled
+	// belongs to this agent. Without it the server refuses to re-enroll the
+	// id, because an install id alone could be copied.
+	PreviousSecret string `json:"previous_secret,omitempty"`
 }
 
 type EnrollResponse struct {
@@ -238,11 +242,22 @@ func (c *Channel) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "bad_token", "this enrollment link is not valid any more")
 		return
 	}
+	reenroll := false
+	if link, err := c.a.Store.ChannelLink(r.Context(), ID, req.InstallID); err == nil {
+		var st linkState
+		_ = json.Unmarshal(link.State, &st)
+		if req.PreviousSecret == "" || st.SecretHash == "" ||
+			subtle.ConstantTimeCompare([]byte(st.SecretHash), []byte(app.HashSecret(req.PreviousSecret))) != 1 {
+			fail(w, 409, "already_enrolled", "this install id is already enrolled; a reinstalled agent must start with a new install id")
+			return
+		}
+		reenroll = true
+	}
 	secret := app.NewSecret(32)
 	state, _ := json.Marshal(linkState{SecretHash: app.HashSecret(secret)})
 	d, err := c.a.Enroll(r.Context(), app.EnrollRequest{Channel: ID, ExternalID: req.InstallID, Platform: req.Platform,
 		Name: req.Hostname, Serial: req.Serial, HardwareUUID: req.HardwareUUID, Model: req.Model, Manufacturer: req.Manufacturer,
-		OSVersion: req.OSVersion, Token: tok, State: state})
+		OSVersion: req.OSVersion, Token: tok, State: state, Reenroll: reenroll})
 	if err != nil {
 		var oe *op.Error
 		if errors.As(err, &oe) {

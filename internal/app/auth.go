@@ -99,16 +99,18 @@ func (a *App) CreateFirstAdmin(ctx context.Context, code, email, name, password 
 }
 
 // loginLimiter slows down password guessing: 10 failures per address or email per 15 minutes.
+// It lives in memory, so each replica counts on its own.
 type loginLimiter struct {
 	mu    sync.Mutex
 	fails map[string][]time.Time
 }
 
-var limiter = loginLimiter{fails: map[string][]time.Time{}}
-
 func (l *loginLimiter) blocked(keys ...string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.fails == nil {
+		l.fails = map[string][]time.Time{}
+	}
 	cut := time.Now().Add(-15 * time.Minute)
 	for _, k := range keys {
 		recent := l.fails[k][:0]
@@ -128,6 +130,9 @@ func (l *loginLimiter) blocked(keys ...string) bool {
 func (l *loginLimiter) fail(keys ...string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.fails == nil {
+		l.fails = map[string][]time.Time{}
+	}
 	for _, k := range keys {
 		l.fails[k] = append(l.fails[k], time.Now())
 	}
@@ -136,31 +141,68 @@ func (l *loginLimiter) fail(keys ...string) {
 // Login checks credentials and returns the user and a new session token.
 func (a *App) Login(ctx context.Context, email, password string) (*core.User, string, error) {
 	ip := op.ActorFrom(ctx).IP
-	keys := []string{"ip:" + ip, "email:" + strings.ToLower(email)}
-	if limiter.blocked(keys...) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	keys := []string{"ip:" + ip, "email:" + email}
+	if a.logins.blocked(keys...) {
 		return nil, "", op.Errorf(429, "too_many_attempts", "too many failed sign-ins; wait a few minutes")
 	}
-	u, err := a.Store.UserByEmail(ctx, strings.TrimSpace(email))
+	u, err := a.Store.UserByEmail(ctx, email)
 	if errors.Is(err, store.ErrNotFound) {
 		CheckPassword(HashPassword("x"), password) // keep timing similar for unknown emails
-		limiter.fail(keys...)
+		a.logins.fail(keys...)
 		return nil, "", op.Errorf(401, "bad_credentials", "wrong email or password")
 	} else if err != nil {
 		return nil, "", err
 	}
 	if u.Disabled || !CheckPassword(u.PasswordHash, password) {
-		limiter.fail(keys...)
+		a.logins.fail(keys...)
 		return nil, "", op.Errorf(401, "bad_credentials", "wrong email or password")
 	}
+	// The session is only stored while the hash that was just checked is still
+	// the user's password, so a sign-in racing a password change cannot outlive it.
 	token := NewSecret(32)
-	if err := a.Store.InsertSession(ctx, HashSecret(token), u.ID, core.Now().After(SessionTTL)); err != nil {
+	ok, err := a.Store.StartSession(ctx, HashSecret(token), u.ID, u.PasswordHash, core.Now().After(SessionTTL))
+	if err != nil {
 		return nil, "", err
 	}
+	if !ok {
+		return nil, "", op.Errorf(401, "bad_credentials", "wrong email or password")
+	}
 	u.LastLoginAt = core.Now()
-	_ = a.Store.UpdateUser(ctx, u)
 	actx := op.WithActor(ctx, &op.Actor{Type: "user", ID: u.ID, Name: u.Email, IP: ip})
 	a.Audit(actx, "auth.login", "user", u.ID, nil)
 	return u, token, nil
+}
+
+// NewSession starts a console session for a user without asking for a
+// password. It is for the first administrator, right after they are created.
+func (a *App) NewSession(ctx context.Context, userID string) (string, error) {
+	token := NewSecret(32)
+	return token, a.Store.InsertSession(ctx, HashSecret(token), userID, core.Now().After(SessionTTL))
+}
+
+// ChangePassword replaces a user's password after checking the current one,
+// ends all their sessions and returns the token of one new session.
+func (a *App) ChangePassword(ctx context.Context, userID, current, next string) (string, error) {
+	u, err := a.Store.User(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	if !CheckPassword(u.PasswordHash, current) {
+		return "", op.Invalid("current", "that is not your current password")
+	}
+	if len(next) < 10 {
+		return "", op.Invalid("new", "use at least 10 characters")
+	}
+	token := NewSecret(32)
+	ok, err := a.Store.ChangePassword(ctx, u.ID, u.PasswordHash, HashPassword(next), HashSecret(token), core.Now().After(SessionTTL))
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", op.Conflict("your password was changed a moment ago; sign in again")
+	}
+	return token, nil
 }
 
 // ActorForSession resolves a session cookie value to an actor.

@@ -83,9 +83,11 @@ type Restrictions struct {
 type WiFiNetwork struct {
 	SSID     string `json:"ssid"`
 	Security string `json:"security" jsonschema:"none, wpa2, wpa3 or wpa2_enterprise"`
-	Password string `json:"password,omitempty"`
-	Hidden   bool   `json:"hidden,omitempty"`
-	AutoJoin bool   `json:"auto_join,omitempty"`
+	Password string `json:"password,omitempty" jsonschema:"write-only: never returned. Leave empty when updating to keep the stored password"`
+	// PasswordSet is output only: true when a password is stored.
+	PasswordSet bool `json:"password_set,omitempty" jsonschema:"read-only: a password is stored for this network"`
+	Hidden      bool `json:"hidden,omitempty"`
+	AutoJoin    bool `json:"auto_join,omitempty"`
 }
 
 // AppRef names an app in whatever way its platform needs.
@@ -124,6 +126,8 @@ type CustomPolicy struct {
 	AppleDeclarations []json.RawMessage `json:"apple_declarations,omitempty" jsonschema:"declarative device management declarations (JSON)"`
 	WindowsCSP        []WindowsCSP      `json:"windows_csp,omitempty"`
 	AndroidPolicy     json.RawMessage   `json:"android_policy,omitempty" jsonschema:"Android Management API policy JSON merged over the generated one"`
+	// Redacted is output only: custom payloads exist but the caller's role may not read them.
+	Redacted bool `json:"redacted,omitempty" jsonschema:"read-only: payloads exist but only administrators can read them"`
 }
 
 type WindowsCSP struct {
@@ -142,6 +146,45 @@ var PolicySettings = []string{
 	"restrictions.factory_reset", "restrictions.add_accounts", "restrictions.developer_options",
 	"restrictions.tethering", "restrictions.voice_assistant", "restrictions.remove_management",
 	"custom.apple_mobileconfig", "custom.apple_declarations", "custom.windows_csp", "custom.android_policy",
+}
+
+// ForReading returns a copy of the spec that is safe to return from the API:
+// Wi-Fi passwords are never sent back (PasswordSet says one is stored), and
+// custom native payloads, which often embed credentials, are withheld unless
+// the caller is an administrator.
+func (s PolicySpec) ForReading(admin bool) PolicySpec {
+	if len(s.WiFi) > 0 {
+		nets := make([]WiFiNetwork, len(s.WiFi))
+		for i, n := range s.WiFi {
+			n.PasswordSet, n.Password = n.Password != "", ""
+			nets[i] = n
+		}
+		s.WiFi = nets
+	}
+	if s.Custom != nil && !admin {
+		s.Custom = &CustomPolicy{Redacted: true}
+	}
+	return s
+}
+
+// KeepSecrets prepares a spec received from the API for storing: a Wi-Fi
+// network sent without a password keeps the password stored for the same SSID
+// in old, and output-only fields are cleared.
+func (s *PolicySpec) KeepSecrets(old *PolicySpec) {
+	for i := range s.WiFi {
+		n := &s.WiFi[i]
+		if n.Password == "" && old != nil {
+			for _, o := range old.WiFi {
+				if o.SSID == n.SSID {
+					n.Password = o.Password
+				}
+			}
+		}
+		n.PasswordSet = false
+	}
+	if s.Custom != nil {
+		s.Custom.Redacted = false
+	}
 }
 
 // UsedSettings returns the setting keys a spec actually sets.

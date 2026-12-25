@@ -77,6 +77,8 @@ type App struct {
 
 	setupMu   sync.Mutex
 	setupCode string
+
+	logins loginLimiter
 }
 
 // New opens the store, loads the instance key and seeds built-in data.
@@ -88,6 +90,14 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 	a := &App{Config: cfg, Store: st, Log: log, wake: wakeHub{waiters: map[string][]chan struct{}{}}}
 	if err := a.loadKey(); err != nil {
 		return nil, err
+	}
+	st.Seal = func(plain []byte) string { return base64.StdEncoding.EncodeToString(a.Encrypt(plain)) }
+	st.Open = func(sealed string) ([]byte, error) {
+		raw, err := base64.StdEncoding.DecodeString(sealed)
+		if err != nil {
+			return nil, err
+		}
+		return a.Decrypt(raw)
 	}
 	if _, err := st.Group(ctx, core.AllDevicesGroupID); errors.Is(err, store.ErrNotFound) {
 		err = st.InsertGroup(ctx, &core.Group{ID: core.AllDevicesGroupID, Name: "All devices",

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ type idIn struct {
 func registerCore(s *Server) {
 	a, r := s.App, s.Registry
 	registerSetupAndAuth(s)
+	registerPassword(s)
 	registerDevices(a, r)
 	registerGroups(a, r)
 	registerPolicies(a, r)
@@ -73,9 +75,11 @@ func registerSetupAndAuth(s *Server) {
 				return nil, err
 			}
 			if h := op.HTTPFrom(ctx); h != nil {
-				if _, token, err := a.Login(ctx, in.Email, in.Password); err == nil {
-					s.setSession(h.W, h.R, token)
+				token, err := a.NewSession(ctx, u.ID)
+				if err != nil {
+					return nil, err
 				}
+				s.setSession(h.W, h.R, token)
 			}
 			return u, nil
 		})
@@ -178,12 +182,58 @@ func registerSetupAndAuth(s *Server) {
 		})
 }
 
+func registerPassword(s *Server) {
+	a, r := s.App, s.Registry
+	type passwordIn struct {
+		Current string `json:"current"`
+		New     string `json:"new" jsonschema:"at least 10 characters"`
+	}
+	op.Register(r, op.Meta{ID: "auth.change_password", Method: "POST", Path: "/auth/password", Tag: "auth", Role: op.Viewer, NoMCP: true,
+		Summary: "Change your own password", Description: "Signs you out everywhere else."},
+		func(ctx context.Context, in passwordIn) (op.Empty, error) {
+			actor := op.ActorFrom(ctx)
+			if actor.Type != "user" {
+				return op.Empty{}, op.BadRequest("only signed-in people have a password")
+			}
+			// Every existing session ends, including a thief's; the caller gets a new one.
+			token, err := a.ChangePassword(ctx, actor.ID, in.Current, in.New)
+			if err != nil {
+				return op.Empty{}, err
+			}
+			if h := op.HTTPFrom(ctx); h != nil {
+				s.setSession(h.W, h.R, token)
+			}
+			return op.Empty{}, nil
+		})
+}
+
 // ---- devices and commands ----
+
+// commandRole is the role needed to send a command type directly. Commands
+// that run arbitrary code or native payloads, erase a device or release it
+// from management are for administrators; operators run saved scripts
+// (scripts.run), whose content an administrator approved.
+func commandRole(cmdType string) op.Role {
+	switch cmdType {
+	case core.CmdWipe, core.CmdUnenroll, core.CmdRunScript, core.CmdRaw, core.CmdInstallApp:
+		return op.Admin
+	}
+	return op.Operator
+}
+
+func checkCommandRole(ctx context.Context, cmdType string) error {
+	if need := commandRole(cmdType); !op.ActorFrom(ctx).Role.Allows(need) {
+		return op.Forbidden("sending %s needs the %s role", cmdType, need)
+	}
+	return nil
+}
 
 type deviceOut struct {
 	*core.Device
 	Online            bool     `json:"online" jsonschema:"seen in the last 15 minutes"`
 	SupportedCommands []string `json:"supported_commands" jsonschema:"command types this device accepts"`
+	// SameHardware is filled by devices.get only.
+	SameHardware []string `json:"same_hardware,omitempty" jsonschema:"ids of other devices reporting the same serial or hardware UUID: probably this machine enrolled through another channel, which an administrator can combine with devices.merge"`
 }
 
 func registerDevices(a *app.App, r *op.Registry) {
@@ -228,6 +278,23 @@ func registerDevices(a *app.App, r *op.Registry) {
 		Summary: "Get one device with its inventory"},
 		func(ctx context.Context, in idIn) (deviceOut, error) {
 			d, err := a.Store.Device(ctx, in.ID)
+			if err != nil {
+				return deviceOut{}, err
+			}
+			out := wrap(d)
+			out.SameHardware, err = a.Store.SameHardware(ctx, d)
+			return out, err
+		})
+
+	type mergeIn struct {
+		ID     string `json:"id" path:"id" jsonschema:"the device to keep"`
+		Source string `json:"source_id" jsonschema:"the device to fold into it; its record is removed"`
+	}
+	op.Register(r, op.Meta{ID: "devices.merge", Method: "POST", Path: "/devices/{id}/merge", Tag: "devices", Role: op.Admin, Destructive: true,
+		Summary:     "Combine two records of the same machine",
+		Description: "When one machine is enrolled through two channels (for example Apple MDM and the Forest agent) it first appears as two devices, because Forest does not trust a device's own word for its serial number. After checking they really are the same machine, merge them: the source's channels, software and command history move to the kept device and the source record is removed. devices.get lists likely matches in same_hardware."},
+		func(ctx context.Context, in mergeIn) (deviceOut, error) {
+			d, err := a.MergeDevices(ctx, in.Source, in.ID)
 			if err != nil {
 				return deviceOut{}, err
 			}
@@ -313,10 +380,10 @@ func registerDevices(a *app.App, r *op.Registry) {
 	}
 	op.Register(r, op.Meta{ID: "devices.command", Method: "POST", Path: "/devices/{id}/commands", Tag: "devices", Role: op.Operator, Destructive: true,
 		Summary:     "Send a command to a device",
-		Description: "Queues the command and wakes the device where the platform allows. Returns immediately; read the command later to see the result. wipe erases the device and cannot be undone."},
+		Description: "Queues the command and wakes the device where the platform allows. Returns immediately; read the command later to see the result. wipe erases the device and cannot be undone. Operators may send lock, restart, shutdown, refresh, message, clear_passcode, lost mode and locate; wipe, unenroll, run_script, install_app and raw need the admin role (operators run saved scripts with scripts.run)."},
 		func(ctx context.Context, in commandIn) (*core.Command, error) {
-			if (in.Type == core.CmdWipe || in.Type == core.CmdUnenroll) && !op.ActorFrom(ctx).Role.Allows(op.Admin) {
-				return nil, op.Forbidden("%s needs the admin role", in.Type)
+			if err := checkCommandRole(ctx, in.Type); err != nil {
+				return nil, err
 			}
 			return a.QueueCommand(ctx, in.ID, in.Type, in.Payload, in.Channel)
 		})
@@ -338,6 +405,9 @@ func registerDevices(a *app.App, r *op.Registry) {
 			out := bulkOut{Queued: []*core.Command{}, Skipped: map[string]string{}}
 			if in.Type == core.CmdWipe || in.Type == core.CmdUnenroll {
 				return out, op.BadRequest("%s cannot be sent in bulk; send it to one device at a time", in.Type)
+			}
+			if err := checkCommandRole(ctx, in.Type); err != nil {
+				return out, err
 			}
 			ids := in.DeviceIDs
 			if in.GroupID != "" {
@@ -547,16 +617,30 @@ func registerGroups(a *app.App, r *op.Registry) {
 // ---- policies ----
 
 func registerPolicies(a *app.App, r *op.Registry) {
+	// Policies leave the API through read(): secrets inside specs are withheld.
+	read := func(ctx context.Context, p *core.Policy, err error) (*core.Policy, error) {
+		if err != nil {
+			return nil, err
+		}
+		p.Spec = p.Spec.ForReading(op.ActorFrom(ctx).Role.Allows(op.Admin))
+		return p, nil
+	}
 	op.Register(r, op.Meta{ID: "policies.list", Method: "GET", Path: "/policies", Tag: "policies", Role: op.Viewer,
 		Summary: "List policies"},
 		func(ctx context.Context, _ op.Empty) (op.Page[*core.Policy], error) {
-			p, err := a.Store.Policies(ctx)
-			return op.Page[*core.Policy]{Items: p, Total: len(p)}, err
+			ps, err := a.Store.Policies(ctx)
+			for _, p := range ps {
+				_, _ = read(ctx, p, nil)
+			}
+			return op.Page[*core.Policy]{Items: ps, Total: len(ps)}, err
 		})
 
 	op.Register(r, op.Meta{ID: "policies.get", Method: "GET", Path: "/policies/{id}", Tag: "policies", Role: op.Viewer,
 		Summary: "Get a policy"},
-		func(ctx context.Context, in idIn) (*core.Policy, error) { return a.Store.Policy(ctx, in.ID) })
+		func(ctx context.Context, in idIn) (*core.Policy, error) {
+			p, err := a.Store.Policy(ctx, in.ID)
+			return read(ctx, p, err)
+		})
 
 	validate := func(ctx context.Context, name, selfID string, groupIDs []string, spec *core.PolicySpec) error {
 		if strings.TrimSpace(name) == "" {
@@ -610,6 +694,7 @@ func registerPolicies(a *app.App, r *op.Registry) {
 			if err := validate(ctx, in.Name, "", in.GroupIDs, &in.Spec); err != nil {
 				return nil, err
 			}
+			in.Spec.KeepSecrets(nil)
 			now := core.Now()
 			p := &core.Policy{ID: app.NewID(), Name: strings.TrimSpace(in.Name), Description: in.Description, Enabled: in.Enabled == nil || *in.Enabled,
 				Priority: in.Priority, Version: 1, Spec: in.Spec, GroupIDs: in.GroupIDs, CreatedAt: now, UpdatedAt: now}
@@ -619,7 +704,7 @@ func registerPolicies(a *app.App, r *op.Registry) {
 			if err := a.PoliciesChanged(ctx); err != nil {
 				return nil, err
 			}
-			return a.Store.Policy(ctx, p.ID)
+			return read(ctx, p, nil)
 		})
 
 	type policyUpdateIn struct {
@@ -632,7 +717,7 @@ func registerPolicies(a *app.App, r *op.Registry) {
 		GroupIDs    *[]string        `json:"group_ids,omitempty" jsonschema:"replaces all assignments"`
 	}
 	op.Register(r, op.Meta{ID: "policies.update", Method: "PATCH", Path: "/policies/{id}", Tag: "policies", Role: op.Admin,
-		Summary: "Change a policy", Description: "Only the fields you send are changed. Changing spec bumps the version and re-applies the policy to its devices."},
+		Summary: "Change a policy", Description: "Only the fields you send are changed. Changing spec bumps the version and re-applies the policy to its devices. Wi-Fi passwords are never returned when reading a policy; send a network without a password to keep the stored one."},
 		func(ctx context.Context, in policyUpdateIn) (*core.Policy, error) {
 			p, err := a.Store.Policy(ctx, in.ID)
 			if err != nil {
@@ -654,6 +739,7 @@ func registerPolicies(a *app.App, r *op.Registry) {
 				p.GroupIDs = *in.GroupIDs
 			}
 			if in.Spec != nil {
+				in.Spec.KeepSecrets(&p.Spec)
 				old, _ := json.Marshal(p.Spec)
 				neu, _ := json.Marshal(in.Spec)
 				if string(old) != string(neu) {
@@ -671,7 +757,7 @@ func registerPolicies(a *app.App, r *op.Registry) {
 			if err := a.PoliciesChanged(ctx); err != nil {
 				return nil, err
 			}
-			return a.Store.Policy(ctx, p.ID)
+			return read(ctx, p, nil)
 		})
 
 	op.Register(r, op.Meta{ID: "policies.delete", Method: "DELETE", Path: "/policies/{id}", Tag: "policies", Role: op.Admin, Destructive: true,
@@ -1016,13 +1102,21 @@ func registerAdmin(a *app.App, r *op.Registry) {
 				if len(*in.Password) < 10 {
 					return nil, op.Invalid("password", "use at least 10 characters")
 				}
-				u.PasswordHash = app.HashPassword(*in.Password)
 			}
-			if err := a.Store.UpdateUser(ctx, u); err != nil {
+			if err := a.Store.UpdateUser(ctx, u); errors.Is(err, store.ErrLastAdmin) {
+				return nil, op.Conflict("this is the last administrator")
+			} else if err != nil {
 				return nil, err
 			}
-			if in.Password != nil || u.Disabled {
-				_ = a.Store.DeleteUserSessions(ctx, u.ID)
+			if in.Password != nil {
+				if err := a.Store.SetPassword(ctx, u.ID, app.HashPassword(*in.Password)); err != nil {
+					return nil, err
+				}
+			}
+			if u.Disabled {
+				if err := a.Store.DeleteUserSessions(ctx, u.ID); err != nil {
+					return nil, err
+				}
 			}
 			return u, nil
 		})
@@ -1041,32 +1135,12 @@ func registerAdmin(a *app.App, r *op.Registry) {
 					return op.Empty{}, op.Conflict("this is the last administrator")
 				}
 			}
-			return op.Empty{}, a.Store.DeleteUser(ctx, in.ID)
-		})
-
-	type passwordIn struct {
-		Current string `json:"current"`
-		New     string `json:"new" jsonschema:"at least 10 characters"`
-	}
-	op.Register(r, op.Meta{ID: "auth.change_password", Method: "POST", Path: "/auth/password", Tag: "auth", Role: op.Viewer, NoMCP: true,
-		Summary: "Change your own password"},
-		func(ctx context.Context, in passwordIn) (op.Empty, error) {
-			actor := op.ActorFrom(ctx)
-			if actor.Type != "user" {
-				return op.Empty{}, op.BadRequest("only signed-in people have a password")
-			}
-			u, err := a.Store.User(ctx, actor.ID)
-			if err != nil {
+			if err := a.Store.DeleteUser(ctx, in.ID); errors.Is(err, store.ErrLastAdmin) {
+				return op.Empty{}, op.Conflict("this is the last administrator")
+			} else if err != nil {
 				return op.Empty{}, err
 			}
-			if !app.CheckPassword(u.PasswordHash, in.Current) {
-				return op.Empty{}, op.Invalid("current", "that is not your current password")
-			}
-			if len(in.New) < 10 {
-				return op.Empty{}, op.Invalid("new", "use at least 10 characters")
-			}
-			u.PasswordHash = app.HashPassword(in.New)
-			return op.Empty{}, a.Store.UpdateUser(ctx, u)
+			return op.Empty{}, nil
 		})
 
 	op.Register(r, op.Meta{ID: "api_tokens.list", Method: "GET", Path: "/api-tokens", Tag: "api_tokens", Role: op.Admin,
