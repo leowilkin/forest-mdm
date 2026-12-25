@@ -173,9 +173,13 @@ type simulator struct {
 }
 
 func (h *harness) device(udid string) *simulator {
+	return h.deviceFor(udid, "")
+}
+
+func (h *harness) deviceFor(udid, target string) *simulator {
 	t := h.t
 	d := &simulator{harness: h, udid: udid}
-	h.api("POST", "/enrollment-tokens", dict{"name": "test", "max_uses": 1}, &d.token)
+	h.api("POST", "/enrollment-tokens", dict{"name": "test", "max_uses": 1, "device_id": target}, &d.token)
 	var info struct{ Methods []app.EnrollmentMethod }
 	h.api("GET", "/enroll/"+d.token.Secret, nil, &info)
 	if len(info.Methods) != 2 {
@@ -421,7 +425,7 @@ func TestIdentityBinding(t *testing.T) {
 	check(t, err)
 	h.request("PUT", "/mdm/apple/connect", raw, outsider.sign(raw), 403)
 	replacement := h.device(b.udid)
-	replacement.auth(403)
+	replacement.auth(409)
 	replacement.update(403)
 	replacement.uses(0)
 	b.send(dict{"MessageType": "CheckOut"}, 200)
@@ -528,4 +532,29 @@ func TestRenewal(t *testing.T) {
 	if guide.Steps[2].State != app.StepDone || guide.Steps[3].State != app.StepCurrent || !strings.Contains(guide.Steps[2].Blocks[0].Text, topic) {
 		t.Fatal(guide)
 	}
+}
+
+func TestDeviceBoundLink(t *testing.T) {
+	h := boot(t)
+	target, err := h.a.Enroll(t.Context(), app.EnrollRequest{Channel: "test", ExternalID: "TEST-INSTALL", Platform: core.IPadOS})
+	check(t, err)
+	wrong := h.deviceFor("TEST-WRONG", target.ID)
+	wrong.send(dict{"MessageType": "Authenticate", "ProductName": "iPhone17,1"}, 200)
+	if msg := wrong.send(dict{"MessageType": "TokenUpdate", "Token": []byte{1}, "PushMagic": "example"}, 409); !bytes.Contains(msg, []byte("ipados")) {
+		t.Fatal("missing platform guidance")
+	}
+	wrong.uses(0)
+	d := h.deviceFor("TEST-TABLET", target.ID)
+	d.auth(200)
+	d.update(200)
+	d.uses(1)
+	var device core.Device
+	h.api("GET", "/devices/"+target.ID, nil, &device)
+	if len(device.Channels) != 2 {
+		t.Fatal("lost target device during enrollment")
+	}
+	duplicate := h.deviceFor("TEST-SECOND", target.ID)
+	duplicate.auth(200)
+	duplicate.update(409)
+	duplicate.uses(0)
 }

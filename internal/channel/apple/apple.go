@@ -113,7 +113,7 @@ func (c *channel) signed(checkin bool) http.HandlerFunc {
 			case errors.Is(err, denied), errors.Is(err, store.ErrNotFound):
 				http.Error(w, "Check device enrollment.", 403)
 			case errors.As(err, &problem):
-				http.Error(w, "Check the enrollment link and any existing device connection.", problem.Status)
+				http.Error(w, problem.Message, problem.Status)
 			case errors.As(err, &e):
 				http.Error(w, "Check the MDM message.", e.Status)
 			default:
@@ -219,8 +219,9 @@ func (c *channel) Authenticate(r *mdm.Request, m *mdm.Authenticate) error {
 	}
 	// A matching identity may repeat Authenticate. A new certificate must
 	// wait for the old link to be removed, even with a valid token.
-	if _, _, err = c.active(r, m.UDID); !errors.Is(err, store.ErrNotFound) {
-		return err
+	_, _, current := c.active(r, m.UDID)
+	if !errors.Is(current, store.ErrNotFound) && !errors.Is(current, denied) {
+		return current
 	}
 	id := r.Certificate.Subject.CommonName
 	return c.a.Store.WithKVLock(ctx, pendingBucket, id, func(ctx context.Context) error {
@@ -230,6 +231,9 @@ func (c *channel) Authenticate(r *mdm.Request, m *mdm.Authenticate) error {
 		}
 		if !bytes.Equal(p.Certificate, r.Certificate.Raw) || p.Auth != nil && p.Auth.UDID != m.UDID {
 			return denied
+		}
+		if errors.Is(current, denied) {
+			return op.Conflict("This device is already managed. Remove the old enrollment before installing a new profile.")
 		}
 		var auth identity
 		if err = plist.Unmarshal(m.Raw, &auth); err != nil {
@@ -272,7 +276,21 @@ func (c *channel) TokenUpdate(r *mdm.Request, m *mdm.TokenUpdate) error {
 	if err != nil {
 		return err
 	}
-	_, err = c.a.Enroll(ctx, app.EnrollRequest{Channel: ID, ExternalID: i.UDID, Platform: i.platform(), Name: i.DeviceName, Serial: i.SerialNumber, HardwareUUID: i.UDID, Model: first(i.ModelName, i.ProductName, i.Model), Manufacturer: "Apple", OSVersion: i.OSVersion, Token: tok, State: state})
+	enroll := func(ctx context.Context) error {
+		_, err := c.a.Enroll(ctx, app.EnrollRequest{
+			Channel: ID, ExternalID: i.UDID, Platform: i.platform(), Name: i.DeviceName,
+			Serial: i.SerialNumber, HardwareUUID: i.UDID, Model: first(i.ModelName, i.ProductName, i.Model),
+			Manufacturer: "Apple", OSVersion: i.OSVersion, Token: tok, State: state,
+		})
+		return err
+	}
+	// Different UDIDs can race for the same target with separate links.
+	// Serialize the existence check as well as the unique channel insert.
+	if tok.DeviceID != "" {
+		err = c.a.Store.WithKVLock(ctx, "apple.target", tok.DeviceID, enroll)
+	} else {
+		err = enroll(ctx)
+	}
 	if err != nil {
 		return err
 	}
