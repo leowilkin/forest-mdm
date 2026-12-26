@@ -1,6 +1,6 @@
 // Package wire holds the JSON types the Forest agent and the server's agent
 // channel exchange. It depends on nothing but core, so the agent binary does
-// not link the server. The protocol is described in docs/agent.md.
+// not link the server. The protocol is described in docs/platforms/agent.md.
 package wire
 
 import (
@@ -190,7 +190,7 @@ type ErrorResponse struct {
 // The server declares exactly this list, so it sends the agent only the
 // policy sections the agent handles; the agent's own code is checked against
 // it in a test. What "acts on" means per key and platform (enforced, or only
-// verified and reported) is in docs/agent.md.
+// verified and reported) is in docs/platforms/agent.md.
 func Settings(p core.Platform) []string {
 	switch p {
 	case core.Linux, core.Windows:

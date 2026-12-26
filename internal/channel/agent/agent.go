@@ -9,7 +9,7 @@
 // particular to it.
 //
 // The computer agent is internal/agentd; the JSON both sides exchange is
-// internal/agentd/wire. docs/agent.md describes the protocol.
+// internal/agentd/wire. docs/platforms/agent.md describes the protocol.
 package agent
 
 import (
@@ -224,7 +224,7 @@ func (c *Channel) Guide(ctx context.Context) (*app.Guide, error) {
 		app.Copy("Windows (elevated)", "& \"$env:ProgramFiles\\Forest\\forest-agent.exe\" status"),
 		app.Text("**Update.** Run the install command again on the computer, with or without a token. An enrolled computer keeps its enrollment and its record; only the program is replaced."),
 		app.Text("**Remove.** Send the *Unenroll* command from the device page, or run the same program with `uninstall` in place of `status` on the computer. Both put back the settings the agent changed where that is safe (a firewall it turned on stays on), say which ones they could not put back, and remove the service. *Unenroll* leaves the program file on the computer; `uninstall` removes it too."),
-		app.Text("What the agent collects, what it enforces on each system and how it talks to this server is written down in `docs/agent.md`."),
+		app.Text("What the agent collects, what it enforces on each system and how it talks to this server is written down in `docs/platforms/agent.md`."),
 	}}
 
 	g.Steps = []app.Step{address, downloads, install, verify}

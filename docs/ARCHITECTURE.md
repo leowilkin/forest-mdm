@@ -27,9 +27,9 @@ internal/app/          the core: enrollment, inventory, commands, policy assignm
 internal/api/          HTTP server: REST binding, OpenAPI, MCP, core operations, tests
 internal/channel/      one package per channel: agent, apple, windows, android
 internal/agentd/       the agent program itself (collectors, executor, service install);
-                       docs/agent.md describes what it does and its protocol
+                       docs/platforms/agent.md describes what it does and its protocol
 android/               app/: the Forest agent for Android, a device-owner app speaking
-                       the agent protocol (docs/android.md); Kotlin, no dependencies.
+                       the agent protocol (docs/platforms/android-agent.md); Kotlin, no dependencies.
                        companion/: the companion app that installs library APKs on
                        Android Enterprise devices through Google's AMAPI SDK
 internal/webui/        embeds the built console (web/ -> internal/webui/dist)
@@ -81,7 +81,7 @@ channel translates:
 | Inventory | `core.Facts` | each channel fills the fields it can see |
 | Policy | `core.PolicySpec` | configuration profiles / DDM, CSP SyncML, Android policy JSON, agent checks |
 | Command | `core.Command` (`lock`, `wipe`, `run_script` ...) | MDM commands, SyncML Exec, AMAPI commands, agent actions |
-| Library app | `core.App` / `core.AppVersion` | `InstallApplication` with a manifest (iOS), `InstallEnterpriseApplication` (signed Mac packages), the agents' own installers (Android, macOS), AMAPI custom apps; see docs/apps.md |
+| Library app | `core.App` / `core.AppVersion` | `InstallApplication` with a manifest (iOS), `InstallEnterpriseApplication` (signed Mac packages), the agents' own installers (Android, macOS), AMAPI custom apps; see docs/manage/apps.md |
 | Setup | `app.Guide` | steps and blocks rendered as a wizard |
 | Enrollment | `app.EnrollmentMethod` | profile download, QR code, install command |
 
@@ -220,7 +220,7 @@ connections close before the schema is dropped.
 ## Security model
 
 - The registry checks roles and the server authorization hook before calling
-  handlers on either transport. See [account security](api.md#sign-in-and-create-a-token).
+  handlers on either transport. See [security](self-hosting/security.md).
   A password creates a restricted session until required factors are verified.
   Encrypted factor data is per user. Challenges and approvals are per session.
   A per-user database lock serializes one-time code and approval consumption.

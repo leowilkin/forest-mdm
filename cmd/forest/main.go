@@ -28,7 +28,7 @@ Usage:
   forest healthcheck   exit 0 if a local server answers /readyz
   forest version       print the version
 
-Configuration is read from FOREST_* environment variables; see docs/configuration.md.
+Configuration is read from FOREST_* environment variables; see docs/self-hosting/configuration.md.
 `
 
 func main() {

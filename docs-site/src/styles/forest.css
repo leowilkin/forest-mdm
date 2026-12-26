@@ -1,0 +1,60 @@
+/* The colors and type of the Forest website (../marketing/style.css). */
+:root {
+  --sl-font: system-ui, sans-serif;
+  --sl-content-width: 46rem;
+  --forest-heading-font: Georgia, 'Times New Roman', serif;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #f6dccb;
+  --sl-color-accent: #9d411d;
+  --sl-color-accent-high: #5c230d;
+  --sl-color-white: #123b31;
+  --sl-color-gray-1: #1c463b;
+  --sl-color-gray-2: #2f574c;
+  --sl-color-gray-3: #55766c;
+  --sl-color-gray-4: #86a097;
+  --sl-color-gray-5: #c9d2c6;
+  --sl-color-gray-6: #ece6d3;
+  --sl-color-gray-7: #f4efdf;
+  --sl-color-black: #faf7eb;
+  --sl-color-bg-nav: #faf7eb;
+  --sl-color-bg-sidebar: #f6f1e0;
+}
+
+:root[data-theme='dark'] {
+  --sl-color-accent-low: #4a1d0b;
+  --sl-color-accent: #dc5427;
+  --sl-color-accent-high: #f7c9b4;
+  --sl-color-white: #faf7eb;
+  --sl-color-gray-1: #e9e6d8;
+  --sl-color-gray-2: #c3cdc2;
+  --sl-color-gray-3: #8fa69c;
+  --sl-color-gray-4: #557267;
+  --sl-color-gray-5: #2c4d42;
+  --sl-color-gray-6: #173a30;
+  --sl-color-black: #0b261f;
+  --sl-color-bg-nav: #0e2d25;
+  --sl-color-bg-sidebar: #0e2d25;
+}
+
+h1,
+h2,
+.sl-markdown-content h3,
+.site-title {
+  font-family: var(--forest-heading-font);
+  font-weight: 400;
+  letter-spacing: -0.03em;
+}
+
+.site-title {
+  font-size: 1.5rem;
+}
+
+.sl-markdown-content table {
+  font-size: var(--sl-text-sm);
+}
+
+.sl-markdown-content :is(th, td) {
+  vertical-align: top;
+}
