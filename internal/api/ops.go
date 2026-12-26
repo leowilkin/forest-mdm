@@ -152,7 +152,7 @@ func registerSetupAndAuth(s *Server) {
 
 	type settingsIn struct {
 		OrgName   *string `json:"org_name,omitempty"`
-		PublicURL *string `json:"public_url,omitempty" jsonschema:"address devices use to reach this server, e.g. https://mdm.example.org"`
+		PublicURL *string `json:"public_url,omitempty" jsonschema:"address devices use to reach this server, e.g. https://forest.example.test"`
 	}
 	op.Register(r, op.Meta{ID: "settings.update", Method: "PATCH", Path: "/settings", Tag: "settings", Role: op.Admin,
 		Summary: "Change instance settings", Description: "Only the fields you send are changed."},
@@ -172,7 +172,7 @@ func registerSetupAndAuth(s *Server) {
 				}
 				u, err := url.Parse(strings.TrimRight(strings.TrimSpace(*in.PublicURL), "/"))
 				if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
-					return settingsOut{}, op.Invalid("public_url", "enter an address like https://mdm.example.org")
+					return settingsOut{}, op.Invalid("public_url", "enter an address like https://forest.example.test")
 				}
 				host := u.Hostname()
 				if u.Scheme == "http" && host != "localhost" && host != "127.0.0.1" && !a.Config.Dev {
@@ -377,7 +377,7 @@ func registerDevices(a *app.App, r *op.Registry) {
 	}
 	op.Register(r, op.Meta{ID: "devices.merge", Method: "POST", Path: "/devices/{id}/merge", Tag: "devices", Role: op.Admin, Destructive: true,
 		Summary:     "Combine two records of the same machine",
-		Description: "When one machine is enrolled through two channels (for example Apple MDM and the Forest agent) it first appears as two devices, because Forest does not trust a device's own word for its serial number. After checking they really are the same machine, merge them: the source's channels, software and command history move to the kept device and the source record is removed. devices.get lists likely matches in same_hardware."},
+		Description: "When one machine is enrolled through two channels (for example Apple MDM and the Forest agent) it first appears as two devices, because Forest does not trust a device's own word for its serial number. After checking they really are the same machine, merge them: the source's channels, software and command history move to the kept device and the source record is removed. devices.get lists likely matches in same_hardware. Two connected Android records are refused: an Android device is managed one way at a time, so they cannot both be live connections of one device."},
 		func(ctx context.Context, in mergeIn) (deviceOut, error) {
 			d, err := a.MergeDevices(ctx, in.Source, in.ID)
 			if err != nil {
@@ -965,17 +965,20 @@ func registerEnrollment(a *app.App, r *op.Registry) {
 	type tokenIn struct {
 		Name          string `json:"name"`
 		GroupID       string `json:"group_id,omitempty" jsonschema:"static group that devices enrolling with this link join"`
-		DeviceID      string `json:"device_id,omitempty" jsonschema:"make the link for one existing device: whatever enrolls with it becomes another channel of that device (for example the agent on a Mac that is already in Apple MDM). Such a link works once and expires after expires_in_days, one day if not given"`
+		DeviceID      string `json:"device_id,omitempty" jsonschema:"make the link for one existing device: whatever enrolls with it becomes another channel of that device (for example the agent on a Mac that is already in Apple MDM). Refused for an Android device that is connected already, because Android can be managed only one way at a time. Such a link works once and expires after expires_in_days, one day if not given"`
 		MaxUses       int    `json:"max_uses,omitempty" jsonschema:"0 means unlimited"`
 		ExpiresInDays int    `json:"expires_in_days,omitempty" jsonschema:"0 means never"`
 	}
 	op.Register(r, op.Meta{ID: "enrollment_tokens.create", Method: "POST", Path: "/enrollment-tokens", Tag: "enrollment", Role: op.Admin,
-		Summary: "Create an enrollment link", Description: "One link works for every platform: opened on a device it shows that platform's steps. With device_id the link is for one existing device and adds a channel to it; use it only on that machine, because whatever enrolls with it will be treated as that device."},
+		Summary: "Create an enrollment link", Description: "One link works for every platform: opened on a device it shows that platform's steps. With device_id the link is for one existing device and adds a channel to it; use it only on that machine, because whatever enrolls with it will be treated as that device. An Android device cannot gain a second channel: Android Enterprise and the Forest agent each take the device during its first setup, so a link for an Android device that is still connected is refused with a conflict. Unenroll or wipe it first."},
 		func(ctx context.Context, in tokenIn) (tokenOut, error) {
 			if in.DeviceID != "" {
 				d, err := a.Store.Device(ctx, in.DeviceID)
 				if err != nil {
 					return tokenOut{}, op.Invalid("device_id", "no such device")
+				}
+				if ch := app.OnlyChannel(d); ch != "" {
+					return tokenOut{}, op.Conflict("%s is already connected through the %s channel, and an Android device can be managed only one way at a time: Android allows one device owner and sets it during the first setup of an erased device. To change how it is managed, unenroll or wipe it first, then enroll it again", d.Name, ch)
 				}
 				if strings.TrimSpace(in.Name) == "" {
 					in.Name = "Connect " + d.Name

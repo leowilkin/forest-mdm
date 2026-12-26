@@ -102,7 +102,7 @@ func fileExists(path string) bool {
 }
 
 func enrollFlags(fs *flag.FlagSet) (url, token *string) {
-	url = fs.String("url", os.Getenv("FOREST_URL"), "address of the Forest server, e.g. https://mdm.example.org")
+	url = fs.String("url", os.Getenv("FOREST_URL"), "address of the Forest server, e.g. https://forest.example.test")
 	token = fs.String("token", os.Getenv("FOREST_TOKEN"), "enrollment token from the Forest console")
 	return
 }

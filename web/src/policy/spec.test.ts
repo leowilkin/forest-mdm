@@ -5,7 +5,7 @@ import { countManaged, emptyForm, emptyWifi, formToSpec, specToForm, withheld } 
 
 const FULL: PolicySpec = {
   passcode: { required: true, min_length: 8, require_alphanumeric: true, require_complex: true, max_age_days: 90, max_failed_attempts: 10, history: 5 },
-  disk_encryption: { required: true, escrow_key: true },
+  disk_encryption: { required: true },
   firewall: { enabled: true, block_incoming: true, stealth_mode: true },
   screen_lock: { max_idle_minutes: 10, grace_seconds: 5 },
   os_updates: { auto_install: true, min_version: { macos: "15.0", windows: "10.0.26100" }, deadline_days: 7, defer_days: 3 },
@@ -46,6 +46,13 @@ describe("spec to form and back", () => {
     const expected = structuredClone(FULL) as Record<string, unknown> & { wifi: Record<string, unknown>[] };
     delete expected.wifi[0].password_set;
     expect(spec).toEqual(expected);
+  });
+
+  it("drops the recovery key request, which no channel can honor, when a policy is saved", () => {
+    const stored = { disk_encryption: { required: true, escrow_key: true } } as PolicySpec;
+    const form = specToForm(stored);
+    expect(form.disk_encryption).toEqual({ on: true, required: true });
+    expect(formToSpec(form)).toEqual({ spec: { disk_encryption: { required: true } }, errors: {} });
   });
 
   it("turns restrictions into three states and back", () => {

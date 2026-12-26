@@ -595,6 +595,46 @@ func TestPolicySecrets(t *testing.T) {
 	}
 }
 
+// No channel stores a recovery key, so a saved policy never claims one is
+// kept: escrow_key is accepted from older callers and cleared, and a policy
+// stored with it before still reads and saves.
+func TestPolicyRecoveryKeyIsNotKept(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	ctx := context.Background()
+
+	var created json.RawMessage
+	var pol core.Policy
+	h.must("POST", "/api/v1/policies", map[string]any{"name": "Disks", "group_ids": []string{"all"},
+		"spec": map[string]any{"disk_encryption": map[string]any{"required": true, "escrow_key": true}}}, &created)
+	_ = json.Unmarshal(created, &pol)
+	if strings.Contains(string(created), "escrow_key") || pol.Spec.DiskEncryption == nil || !pol.Spec.DiskEncryption.Required {
+		t.Fatalf("create should keep the encryption requirement and drop escrow_key: %s", created)
+	}
+
+	// A policy stored before this rule still carries the flag.
+	old, err := h.app.Store.Policy(ctx, pol.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Spec.DiskEncryption.EscrowKey = true
+	if err := h.app.Store.SavePolicy(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ Spec map[string]any }
+	h.must("GET", "/api/v1/policies/"+pol.ID, nil, &got)
+
+	// Saving it back unchanged, as an older client would, clears the flag.
+	h.must("PATCH", "/api/v1/policies/"+pol.ID, map[string]any{"spec": got.Spec}, nil)
+	saved, err := h.app.Store.Policy(ctx, pol.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := saved.Spec.DiskEncryption; d == nil || !d.Required || d.EscrowKey {
+		t.Fatalf("after saving: want required without escrow_key, got %+v", d)
+	}
+}
+
 func TestPasswordChangeEndsSessions(t *testing.T) {
 	h := newHarness(t)
 	h.setup()

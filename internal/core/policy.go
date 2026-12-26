@@ -36,8 +36,10 @@ type PasscodePolicy struct {
 
 type DiskEncryptionPolicy struct {
 	Required bool `json:"required"`
-	// EscrowKey asks the channel to escrow the recovery key with the server where the platform allows it.
-	EscrowKey bool `json:"escrow_key,omitempty"`
+	// EscrowKey is not supported: no channel stores a recovery key. The field
+	// stays so that requests and stored policies that carry it still decode;
+	// KeepSecrets clears it before a policy is stored.
+	EscrowKey bool `json:"escrow_key,omitempty" jsonschema:"not supported: Forest does not keep recovery keys on any platform. Accepted so that older requests keep working, but ignored and cleared when the policy is saved"`
 }
 
 type FirewallPolicy struct {
@@ -271,8 +273,12 @@ func (s PolicySpec) ForReading(admin bool) PolicySpec {
 
 // KeepSecrets prepares a spec received from the API for storing: a Wi-Fi
 // network sent without a password keeps the password stored for the same SSID
-// in old, and output-only fields are cleared.
+// in old, and output-only fields are cleared. So is the recovery key request,
+// which no channel can honor: a saved policy must not claim it.
 func (s *PolicySpec) KeepSecrets(old *PolicySpec) {
+	if s.DiskEncryption != nil {
+		s.DiskEncryption.EscrowKey = false
+	}
 	for i := range s.WiFi {
 		n := &s.WiFi[i]
 		if n.Password == "" && old != nil {

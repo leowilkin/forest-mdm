@@ -77,7 +77,7 @@ function General() {
           onChange={(e) => setUrl(e.target.value)}
           error={fe.public_url}
           readOnly={locked}
-          placeholder="https://mdm.example.org"
+          placeholder="https://forest.example.test"
           help={
             locked
               ? "Set by FOREST_PUBLIC_URL in your deployment. Change it there."

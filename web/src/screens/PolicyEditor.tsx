@@ -512,12 +512,11 @@ function PolicyEditorFor({ id }: { id: string }) {
             on={form.disk_encryption.on}
             onToggle={(v) => sec("disk_encryption", { on: v })}
           >
-            <CheckField label="The disk must be encrypted" checked={form.disk_encryption.required} onChange={(e) => sec("disk_encryption", { required: e.target.checked })} />
             <CheckField
-              label="Keep a recovery key in Forest"
-              help="Where the platform allows it, so a locked-out device can be recovered."
-              checked={form.disk_encryption.escrow_key}
-              onChange={(e) => sec("disk_encryption", { escrow_key: e.target.checked })}
+              label="The disk must be encrypted"
+              help="Forest does not store recovery keys. Keep each device's recovery key somewhere safe."
+              checked={form.disk_encryption.required}
+              onChange={(e) => sec("disk_encryption", { required: e.target.checked })}
             />
           </Section>
 

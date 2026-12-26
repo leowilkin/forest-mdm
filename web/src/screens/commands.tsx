@@ -38,8 +38,43 @@ const INTERPRETERS = [
 
 interface Target {
   /** One device (sent with devices.command) or several (commands.bulk). */
-  devices: (Pick<Device, "id" | "name"> & Partial<Pick<Device, "platform" | "facts">>)[];
+  devices: (Pick<Device, "id" | "name"> & Partial<Pick<Device, "platform" | "facts" | "channels">>)[];
 }
+
+/**
+ * What carries a command to an Android device. Forest sends through Android
+ * management (Google) when the device has that channel and through the Forest
+ * agent otherwise, and the two end a device's management very differently.
+ * Undefined when the device is not Android or its channels are not known.
+ */
+function androidVia(d: Target["devices"][number] | undefined): "android" | "agent" | undefined {
+  if (d?.platform !== "android") return undefined;
+  const channels = arr(d.channels).map((c) => c.channel);
+  return channels.includes("android") ? "android" : channels.includes("agent") ? "agent" : undefined;
+}
+
+/**
+ * How unenrolling an Android device ends:
+ * - "release": the Forest agent gives up device ownership and erases nothing.
+ * - "erase": Android management factory-resets a fully managed device.
+ * - "profile": Android management deletes the work profile of a personally owned device.
+ * - "unsure": Google has not said it is personally owned with a work profile, so the server
+ *   refuses without an explicit erase and the whole device may be erased.
+ */
+function androidUnenroll(d: Target["devices"][number] | undefined): "release" | "erase" | "profile" | "unsure" | undefined {
+  const via = androidVia(d);
+  if (via === "agent") return "release";
+  if (via !== "android") return undefined;
+  if (d?.facts?.supervised === true) return "erase";
+  return d?.facts?.supervised === false && personallyOwned(d) ? "profile" : "unsure";
+}
+
+function personallyOwned(d: Target["devices"][number]): boolean {
+  return asRecord(d.facts?.extra)?.android_ownership === "PERSONALLY_OWNED";
+}
+
+/** The three ways the Apple channel accepts an app to install. It uses one, so the dialog asks for one. */
+type AppSource = "store" | "bundle" | "manifest";
 
 function targetText(devices: Target["devices"]): string {
   return devices.length === 1 ? devices[0].name : plural(devices.length, "device");
@@ -157,44 +192,87 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
   if (!info?.form) {
     const wipe = type === "wipe";
     const one = devices.length === 1 ? devices[0] : undefined;
-    // A fully managed Android device can only leave management by being erased.
-    const erases = type === "unenroll" && one?.platform === "android" && one.facts?.supervised === true;
-    const profile = one?.platform === "android" && one.facts?.supervised === false;
+    const name = devices[0]?.name;
+    // Android management removes a device at Google; the Forest agent on Android only steps down as device owner.
+    const leaving = type === "unenroll" ? androidUnenroll(one) : undefined;
+    const erases = leaving === "erase" || leaving === "unsure";
+    // Wiping a device with a work profile removes the profile; only on a personally owned one is the rest certainly kept.
+    const workProfile = wipe && one !== undefined && androidVia(one) === "android" && one.facts?.supervised === false;
+    const profile = workProfile && personallyOwned(one);
+    const typed = wipe || erases || leaving === "profile";
     return (
       <ConfirmDialog
         open
         onClose={onClose}
         title={`${label} ${devices.length === 1 ? devices[0].name : who}?`}
-        confirmLabel={wipe ? (profile ? "Remove the work profile" : "Wipe this device") : erases ? "Unenroll and erase" : type === "unenroll" ? "Unenroll" : label}
+        confirmLabel={
+          wipe
+            ? profile
+              ? "Remove the work profile"
+              : "Wipe this device"
+            : leaving === "erase"
+              ? "Unenroll and erase"
+              : leaving === "unsure"
+                ? "Unenroll, even if it erases"
+                : leaving === "profile"
+                  ? "Unenroll and remove the work profile"
+                  : type === "unenroll"
+                    ? "Unenroll"
+                    : label
+        }
         danger={info?.danger}
-        typeToConfirm={wipe || erases ? devices[0]?.name : undefined}
-        typeLabel={wipe || erases ? `Type the device name (${devices[0]?.name}) to confirm` : undefined}
+        typeToConfirm={typed ? name : undefined}
+        typeLabel={typed ? `Type the device name (${name}) to confirm` : undefined}
         onConfirm={() => send(type, erases ? { erase: true } : undefined)}
       >
         <p>{info?.description ?? `Sends the ${type} command.`}</p>
         {wipe && profile ? (
           <Note tone="danger">
             <p>
-              <strong>{devices[0]?.name}</strong> is a personal device with a work profile. The work profile and everything in it will be removed. Personal apps and data are not touched; Forest cannot erase the whole phone. This cannot be
+              <strong>{name}</strong> is a personal device with a work profile. The work profile and everything in it will be removed. Personal apps and data are not touched; Forest cannot erase the whole phone. This cannot be
               undone.
+            </p>
+          </Note>
+        ) : wipe && workProfile ? (
+          <Note tone="danger">
+            <p>
+              <strong>{name}</strong> has a work profile, but Google does not report it as personally owned. The work profile and everything in it will be removed, and Forest cannot promise that the rest of the device is kept. This cannot
+              be undone.
             </p>
           </Note>
         ) : wipe ? (
           <Note tone="danger">
             <p>
-              Everything on <strong>{devices[0]?.name}</strong> will be erased. This cannot be undone or canceled once the device receives it.
+              Everything on <strong>{name}</strong> will be erased. This cannot be undone or canceled once the device receives it.
             </p>
           </Note>
         ) : null}
-        {erases ? (
+        {leaving === "erase" ? (
           <Note tone="danger">
             <p>
-              <strong>{devices[0]?.name}</strong> is a fully managed Android device. It can only leave management by being erased, so unenrolling it factory-resets it. This cannot be undone.
+              <strong>{name}</strong> is a fully managed Android device. It can only leave management by being erased, so unenrolling it factory-resets it. This cannot be undone.
             </p>
           </Note>
+        ) : leaving === "unsure" ? (
+          <Note tone="danger">
+            <p>
+              Google has not told Forest that <strong>{name}</strong> is a personally owned device with a work profile, so unenrolling it may erase the whole device and not only a work profile. This cannot be undone.
+            </p>
+          </Note>
+        ) : leaving === "profile" ? (
+          <Note tone="danger">
+            <p>
+              <strong>{name}</strong> is a personal device with a work profile. Unenrolling it removes the work profile and everything in it. Personal apps and data are not touched. This cannot be undone.
+            </p>
+          </Note>
+        ) : leaving === "release" ? (
+          <p>
+            <strong>{name}</strong> will stop being managed: the Forest agent lifts its restrictions and kiosk mode and gives up device ownership. Nothing on the device is erased, and the apps Forest installed stay on it. To manage it
+            with the Forest agent again, the device has to be factory-reset and enrolled from its first setup screen.
+          </p>
         ) : type === "unenroll" ? (
           <p>
-            <strong>{devices[0]?.name}</strong> will stop being managed: policies are removed and it no longer accepts commands. To manage it again it has to be enrolled again.
+            <strong>{name}</strong> will stop being managed: policies are removed and it no longer accepts commands. To manage it again it has to be enrolled again.
           </p>
         ) : null}
         <p className="muted">The command is delivered the next time the device checks in.</p>
@@ -226,34 +304,83 @@ export function CommandDialog({ type, devices, onClose }: { type: string | null;
     );
     build = () => (f("new_passcode") ? { payload: { new_passcode: f("new_passcode") }, reveal: f("new_passcode") } : {});
   } else if (type === "lost_mode_on") {
+    // Apple needs a message or a phone number. Android management needs neither: it shows a standard message.
+    const needsContact = !devices.every((d) => d.platform === "android");
     body = (
       <>
-        <TextArea label="Message on the lock screen" value={f("message")} onChange={set("message")} rows={2} autoFocus />
+        <TextArea
+          label="Message on the lock screen"
+          optional
+          value={f("message")}
+          onChange={set("message")}
+          rows={2}
+          autoFocus
+          help={needsContact ? "Enter a message, a phone number, or both." : "Leave empty to show a standard message that asks for the device to be returned to your organization."}
+        />
         <TextField label="Phone number to call" optional type="tel" value={f("phone")} onChange={set("phone")} />
         <TextField label="Footnote" optional value={f("footnote")} onChange={set("footnote")} />
       </>
     );
     build = () => {
-      if (!f("message").trim()) return "Write the message to show on the lock screen.";
-      const p: Record<string, string> = { message: f("message").trim() };
+      if (needsContact && !f("message").trim() && !f("phone").trim()) return "Enter a message or a phone number to show on the lock screen.";
+      const p: Record<string, string> = {};
+      if (f("message").trim()) p.message = f("message").trim();
       if (f("phone").trim()) p.phone = f("phone").trim();
       if (f("footnote").trim()) p.footnote = f("footnote").trim();
       return { payload: p };
     };
   } else if (type === "install_app") {
+    const source = (f("source") || "store") as AppSource;
     body = (
       <>
-        <TextField label="App identifier" value={f("id")} onChange={set("id")} autoFocus className="input--mono" help="Bundle identifier, package name, or winget or package id, depending on the platform." />
-        <TextField label="Name" optional value={f("name")} onChange={set("name")} />
-        <TextField label="Installer address" optional type="url" value={f("url")} onChange={set("url")} help="A pkg, msi, apk, deb or rpm the device downloads." />
+        <p>Only devices managed with Apple MDM accept this command: Mac, iPhone, iPad and Apple TV. The device may first ask the person to agree, and an App Store app may need a license.</p>
+        <Segmented
+          legend="Which app"
+          value={source}
+          onChange={(v) => setFields((cur) => ({ ...cur, source: v }))}
+          options={[
+            { value: "store", label: "By App Store ID" },
+            { value: "bundle", label: "By bundle identifier" },
+            { value: "manifest", label: "From an app manifest" },
+          ]}
+        />
+        {source === "store" ? (
+          <TextField
+            label="App Store ID"
+            value={f("itunes_store_id")}
+            onChange={set("itunes_store_id")}
+            autoFocus
+            inputMode="numeric"
+            className="input--mono"
+            help="The number after “id” in the app's App Store address, for example 1234567890."
+          />
+        ) : source === "bundle" ? (
+          <TextField label="Bundle identifier" value={f("id")} onChange={set("id")} autoFocus className="input--mono" help="The App Store app's bundle identifier, for example test.example.notes." />
+        ) : (
+          <TextField
+            label="Manifest address"
+            type="url"
+            value={f("url")}
+            onChange={set("url")}
+            autoFocus
+            placeholder="https://files.example.test/notes/manifest.plist"
+            help="The https address of an app manifest: a property list that points to the .ipa for iPhone and iPad, or to the signed .pkg for a Mac. The address of the installer itself does not work."
+          />
+        )}
       </>
     );
     build = () => {
-      if (!f("id").trim()) return "Enter the app identifier.";
-      const p: Record<string, string> = { id: f("id").trim() };
-      if (f("name").trim()) p.name = f("name").trim();
-      if (f("url").trim()) p.url = f("url").trim();
-      return { payload: p };
+      if (source === "store") {
+        const n = f("itunes_store_id").trim();
+        if (!/^[0-9]+$/.test(n) || !Number.isSafeInteger(Number(n)) || Number(n) < 1) return "Enter the App Store ID as a number, for example 1234567890.";
+        return { payload: { itunes_store_id: Number(n) } };
+      }
+      if (source === "bundle") return f("id").trim() ? { payload: { id: f("id").trim() } } : "Enter the bundle identifier.";
+      const address = f("url").trim();
+      // The same check the server makes: https, a host, and no sign-in details in the address.
+      const u = URL.canParse(address) ? new URL(address) : null;
+      const ok = u !== null && u.protocol === "https:" && u.hostname !== "" && u.username === "" && u.password === "";
+      return ok ? { payload: { url: address } } : "Enter the https address of the app manifest.";
     };
   } else if (type === "raw") {
     body = (

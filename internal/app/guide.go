@@ -177,7 +177,7 @@ func (a *App) InstanceGuide(ctx context.Context) *Guide {
 		{ID: "address", Title: "Set the server address", State: doneIf(publicURL != ""), Blocks: []Block{
 			Text("Devices reach Forest at this address, from wherever they are. It must be **https** with a certificate devices trust, and it should not change later: enrolled devices keep using it."),
 			FormBlock(Form{Operation: "settings.update", Method: "PATCH", Path: "/api/v1/settings", Submit: "Save address", Fields: []Field{
-				{Name: "public_url", Label: "Public address", Type: "url", Required: true, Default: publicURL, Placeholder: "https://mdm.example.org",
+				{Name: "public_url", Label: "Public address", Type: "url", Required: true, Default: publicURL, Placeholder: "https://forest.example.test",
 					Help: "Set FOREST_PUBLIC_URL instead to manage this from your deployment."},
 			}}),
 			Note("info", "Trying Forest on your own computer? `http://localhost:8080` works for the Forest agent. Apple, Windows and Android need a public https address."),

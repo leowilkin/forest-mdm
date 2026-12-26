@@ -8,6 +8,7 @@ import { api } from "../api/endpoints";
 import type { ChannelInfo, Device, EnrollmentToken } from "../api/types";
 import { arr } from "../api/types";
 import { QRCode } from "../guide/QR";
+import { canBeOneDevice, connectableChannels } from "../lib/channels";
 import { COMMANDS, POLICY_STATUS, actionLabel, channelLabel, commandLabel } from "../lib/labels";
 import { formatBytes, formatDateTime, formatDuration, plural, relativeTime } from "../lib/format";
 import { platformIcon, platformLabel } from "../lib/platform";
@@ -134,6 +135,17 @@ function SameHardware({ device, otherId }: { device: Device; otherId: string }) 
   const [confirm, setConfirm] = useState(false);
   const other = useQuery({ queryKey: ["devices", "one", otherId], queryFn: () => api.device(otherId) });
   const name = other.data?.name ?? "another device record";
+  if (other.data && !canBeOneDevice(device, other.data)) {
+    // Android is managed one way at a time, so two connected records are never two channels of one device.
+    return (
+      <Note tone="warning" title="Another record reports the same hardware">
+        <p>
+          <Link to={`/devices/${otherId}`}>{name}</Link> (managed through {arr(other.data.channels).map((c) => channelLabel(c.channel)).join(" and ")}) has the same serial number or hardware identifier as this device. An{" "}
+          {platformLabel(device.platform)} device is managed one way at a time, so these cannot both be connections of one device and Forest does not merge them. If the device was erased and set up again, delete the record it no longer uses.
+        </p>
+      </Note>
+    );
+  }
   return (
     <Note tone="warning" title="Another record reports the same hardware">
       <p>
@@ -626,8 +638,7 @@ export function DevicePage() {
     ...(isAdmin ? [{ id: "delete", label: "Delete this record", icon: "trash" as const, danger: true, onSelect: () => setDeleting(true) }] : []),
   ];
 
-  const have = new Set(arr(device.channels).map((c) => c.channel));
-  const missing = (channels.data?.items ?? []).filter((c) => c.ready && arr(c.platforms).includes(device.platform as never) && !have.has(c.id));
+  const missing = connectableChannels(device, channels.data?.items ?? []);
 
   return (
     <>
