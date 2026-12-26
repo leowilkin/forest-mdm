@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM --platform=$BUILDPLATFORM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS console
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS console
 WORKDIR /src
 # A source checkout may predate the console. Keep the embed directory valid.
 RUN --mount=type=bind,target=/source \
@@ -11,7 +11,7 @@ RUN --mount=type=bind,target=/source \
       pnpm install --store-dir=/pnpm/store --frozen-lockfile && pnpm build && cp -R dist/. /dist/; \
     fi
 
-FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
