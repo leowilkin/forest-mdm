@@ -40,6 +40,24 @@ type EnrollRequest struct {
 	Reenroll bool
 }
 
+// OnlyChannel returns the id of the channel an Android device is connected
+// through, or "" for a device that can still gain a channel.
+//
+// A Mac can have Apple MDM and the agent side by side. Android has no such
+// pair. Both ways in take the device at first setup: Android Enterprise makes
+// Google's policy app the device owner, or adds a work profile, and the
+// Forest agent becomes device owner itself and does nothing unless it is.
+// Android allows one device owner, sets it only during the first setup of an
+// erased device, and does not add a work profile to a device that has one. So
+// reaching the other channel always ends the first, and a record with both
+// would have one connection that is dead.
+func OnlyChannel(d *core.Device) string {
+	if d.Platform != core.Android || len(d.Channels) == 0 {
+		return ""
+	}
+	return d.Channels[0].Channel
+}
+
 // Enroll records that a device joined through a channel.
 //
 // Identifiers a device reports about itself (serial, hardware UUID, its id in
@@ -92,6 +110,9 @@ func (a *App) Enroll(ctx context.Context, r EnrollRequest) (*core.Device, error)
 				return nil, op.Conflict("that device is already connected this way; remove the old connection first")
 			} else if !errors.Is(err, store.ErrNotFound) {
 				return nil, err
+			}
+			if ch := OnlyChannel(target); ch != "" {
+				return nil, op.Conflict("that device is already connected through the %s channel, and an Android device can be managed only one way at a time; unenroll it or delete its record in Forest first", ch)
 			}
 			d = target
 		}
@@ -211,6 +232,9 @@ func (a *App) MergeDevices(ctx context.Context, sourceID, targetID string) (*cor
 				return nil, op.Conflict("both devices are connected through the %s channel, so they are two different enrollments", sl.Channel)
 			}
 		}
+	}
+	if sc, dc := OnlyChannel(src), OnlyChannel(dst); sc != "" && dc != "" {
+		return nil, op.Conflict("these records are connected through different channels (%s and %s), and an Android device can be managed only one way at a time, so they cannot both be live connections of one device. If the device was erased and set up again, delete the record it no longer uses", sc, dc)
 	}
 	err = a.Store.Tx(ctx, func(tx *store.Tx) error {
 		stmts := []string{

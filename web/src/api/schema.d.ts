@@ -764,7 +764,7 @@ export interface paths {
         put?: never;
         /**
          * Combine two records of the same machine
-         * @description When one machine is enrolled through two channels (for example Apple MDM and the Forest agent) it first appears as two devices, because Forest does not trust a device's own word for its serial number. After checking they really are the same machine, merge them: the source's channels, software and command history move to the kept device and the source record is removed. devices.get lists likely matches in same_hardware.
+         * @description When one machine is enrolled through two channels (for example Apple MDM and the Forest agent) it first appears as two devices, because Forest does not trust a device's own word for its serial number. After checking they really are the same machine, merge them: the source's channels, software and command history move to the kept device and the source record is removed. devices.get lists likely matches in same_hardware. Two connected Android records are refused: an Android device is managed one way at a time, so they cannot both be live connections of one device.
          */
         post: operations["devices.merge"];
         delete?: never;
@@ -822,7 +822,7 @@ export interface paths {
         put?: never;
         /**
          * Create an enrollment link
-         * @description One link works for every platform: opened on a device it shows that platform's steps. With device_id the link is for one existing device and adds a channel to it; use it only on that machine, because whatever enrolls with it will be treated as that device.
+         * @description One link works for every platform: opened on a device it shows that platform's steps. With device_id the link is for one existing device and adds a channel to it; use it only on that machine, because whatever enrolls with it will be treated as that device. An Android device cannot gain a second channel: Android Enterprise and the Forest agent each take the device during its first setup, so a link for an Android device that is still connected is refused with a conflict. Unenroll or wipe it first.
          */
         post: operations["enrollment_tokens.create"];
         delete?: never;
@@ -5208,7 +5208,7 @@ export interface operations {
                     name: string;
                     /** @description static group that devices enrolling with this link join */
                     group_id?: string;
-                    /** @description make the link for one existing device: whatever enrolls with it becomes another channel of that device (for example the agent on a Mac that is already in Apple MDM). Such a link works once and expires after expires_in_days, one day if not given */
+                    /** @description make the link for one existing device: whatever enrolls with it becomes another channel of that device (for example the agent on a Mac that is already in Apple MDM). Refused for an Android device that is connected already, because Android can be managed only one way at a time. Such a link works once and expires after expires_in_days, one day if not given */
                     device_id?: string;
                     /** @description 0 means unlimited */
                     max_uses?: number;
@@ -6303,6 +6303,7 @@ export interface operations {
                                 };
                                 disk_encryption?: null | {
                                     required: boolean;
+                                    /** @description not supported: Forest does not keep recovery keys on any platform. Accepted so that older requests keep working, but ignored and cleared when the policy is saved */
                                     escrow_key?: boolean;
                                 };
                                 firewall?: null | {
@@ -6485,6 +6486,7 @@ export interface operations {
                         };
                         disk_encryption?: null | {
                             required: boolean;
+                            /** @description not supported: Forest does not keep recovery keys on any platform. Accepted so that older requests keep working, but ignored and cleared when the policy is saved */
                             escrow_key?: boolean;
                         };
                         firewall?: null | {
@@ -6640,6 +6642,7 @@ export interface operations {
                             };
                             disk_encryption?: null | {
                                 required: boolean;
+                                /** @description not supported: Forest does not keep recovery keys on any platform. Accepted so that older requests keep working, but ignored and cleared when the policy is saved */
                                 escrow_key?: boolean;
                             };
                             firewall?: null | {
@@ -6830,6 +6833,7 @@ export interface operations {
                             };
                             disk_encryption?: null | {
                                 required: boolean;
+                                /** @description not supported: Forest does not keep recovery keys on any platform. Accepted so that older requests keep working, but ignored and cleared when the policy is saved */
                                 escrow_key?: boolean;
                             };
                             firewall?: null | {
@@ -7050,6 +7054,7 @@ export interface operations {
                         };
                         disk_encryption?: null | {
                             required: boolean;
+                            /** @description not supported: Forest does not keep recovery keys on any platform. Accepted so that older requests keep working, but ignored and cleared when the policy is saved */
                             escrow_key?: boolean;
                         };
                         firewall?: null | {
@@ -7205,6 +7210,7 @@ export interface operations {
                             };
                             disk_encryption?: null | {
                                 required: boolean;
+                                /** @description not supported: Forest does not keep recovery keys on any platform. Accepted so that older requests keep working, but ignored and cleared when the policy is saved */
                                 escrow_key?: boolean;
                             };
                             firewall?: null | {
@@ -7857,7 +7863,7 @@ export interface operations {
             content: {
                 "application/json": {
                     org_name?: null | string;
-                    /** @description address devices use to reach this server, e.g. https://mdm.example.org */
+                    /** @description address devices use to reach this server, e.g. https://forest.example.test */
                     public_url?: null | string;
                 };
             };

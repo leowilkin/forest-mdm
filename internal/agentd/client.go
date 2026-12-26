@@ -58,7 +58,7 @@ func normalizeServerURL(raw string) (string, error) {
 	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return "", fmt.Errorf("%q is not a server address; it should look like https://mdm.example.org", raw)
+		return "", fmt.Errorf("%q is not a server address; it should look like https://forest.example.test", raw)
 	}
 	if u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 		return "", fmt.Errorf("the server address must not contain a query, a fragment or a password")

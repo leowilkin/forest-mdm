@@ -49,7 +49,7 @@ export interface CspForm {
 
 export interface PolicyForm {
   passcode: { on: boolean; required: boolean; min_length: string; require_alphanumeric: boolean; require_complex: boolean; max_age_days: string; max_failed_attempts: string; history: string };
-  disk_encryption: { on: boolean; required: boolean; escrow_key: boolean };
+  disk_encryption: { on: boolean; required: boolean };
   firewall: { on: boolean; enabled: boolean; block_incoming: boolean; stealth_mode: boolean };
   screen_lock: { on: boolean; max_idle_minutes: string; grace_seconds: string };
   os_updates: { on: boolean; auto_install: boolean; deadline_days: string; defer_days: string; min_version: Record<string, string> };
@@ -143,7 +143,7 @@ export function specToForm(spec: PolicySpec): PolicyForm {
       max_failed_attempts: num(p?.max_failed_attempts),
       history: num(p?.history),
     },
-    disk_encryption: { on: Boolean(d), required: d ? d.required : true, escrow_key: Boolean(d?.escrow_key) },
+    disk_encryption: { on: Boolean(d), required: d ? d.required : true },
     firewall: { on: Boolean(f), enabled: f ? f.enabled : true, block_incoming: Boolean(f?.block_incoming), stealth_mode: Boolean(f?.stealth_mode) },
     screen_lock: { on: Boolean(s), max_idle_minutes: s ? String(s.max_idle_minutes) : "5", grace_seconds: num(s?.grace_seconds) },
     os_updates: {
@@ -228,9 +228,8 @@ export function formToSpec(form: PolicyForm): SpecResult {
     spec.passcode = p;
   }
   if (form.disk_encryption.on) {
-    const d = { required: form.disk_encryption.required };
-    flag(d, "escrow_key", form.disk_encryption.escrow_key);
-    spec.disk_encryption = d;
+    // escrow_key is never sent: no channel stores a recovery key.
+    spec.disk_encryption = { required: form.disk_encryption.required };
   }
   if (form.firewall.on) {
     const f = { enabled: form.firewall.enabled };
