@@ -56,6 +56,22 @@ jobs:
           pnpm run --if-present test
           pnpm build
 
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+      # Builds the website and the docs; fails on a link in docs/ to a page or
+      # heading that does not exist.
+      - working-directory: docs-site
+        run: |
+          corepack enable
+          corepack install --global pnpm@10.28.0
+          pnpm install --frozen-lockfile
+          pnpm build
+
   helm:
     runs-on: ubuntu-latest
     steps:

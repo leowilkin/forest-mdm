@@ -31,7 +31,7 @@ import (
 // Version is set at build time with -ldflags "-X forestmdm/internal/app.Version=...".
 var Version = "dev"
 
-// Config is read from the environment; see docs/configuration.md.
+// Config is read from the environment; see docs/self-hosting/configuration.md.
 type Config struct {
 	Addr        string // FOREST_ADDR, default :8080
 	DatabaseURL string // FOREST_DATABASE_URL, default sqlite:<data>/forest.db

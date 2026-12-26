@@ -1,0 +1,4 @@
+# Copied from ../docs by scripts/sync.mjs.
+/src/content/docs/
+/.astro/
+/dist/

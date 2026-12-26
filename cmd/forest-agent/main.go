@@ -1,5 +1,5 @@
 // Command forest-agent is the program Forest installs on Linux, macOS and
-// Windows computers. See docs/agent.md.
+// Windows computers. See docs/platforms/agent.md.
 package main
 
 import (

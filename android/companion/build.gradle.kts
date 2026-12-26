@@ -1,7 +1,7 @@
 // The Forest companion app for Android Enterprise devices. It installs APKs
 // from Forest's app library as custom apps through Google's AMAPI SDK, the
 // only way an app outside Google Play reaches a device managed with the
-// Android Management API. See docs/android.md.
+// Android Management API. See docs/platforms/android.md.
 //
 // Signing works as for the agent, with FOREST_COMPANION_KEYSTORE,
 // FOREST_COMPANION_KEYSTORE_PASSWORD, FOREST_COMPANION_KEY_ALIAS and
